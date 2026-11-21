@@ -1,0 +1,30 @@
+[project]
+name = "eda-agent"
+version = "0.1.0"
+description = "A LangGraph workflow for designing and verifying small KiCad boards"
+requires-python = ">=3.12"
+dependencies = [
+    "easyeda2kicad>=1.0.1,<2",
+    "langgraph>=1,<2",
+    "pydantic>=2.10,<3",
+    "sexpdata>=1,<2",
+    "shapely>=2.1,<3",
+]
+
+[project.scripts]
+eda-agent = "eda_agent.cli:main"
+
+[project.optional-dependencies]
+kicad-plugin = [
+    "kicad-python>=0.8,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eda_agent"]
+
+[tool.uv]
+cache-dir = ".uv-cache"

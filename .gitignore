@@ -1,0 +1,13 @@
+.venv/
+.venv-kicad-plugin/
+.uv-cache/
+.uv-python/
+.eda-tools/
+__pycache__/
+*.py[cod]
+*.kicad_prl
+*.lck
+*-backups/
+/runs/
+/.local-archive/
+/dist/

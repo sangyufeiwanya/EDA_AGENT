@@ -1,0 +1,30 @@
+# 元器件与封装的强制来源规则见 AGENTS.md。工作流调用 easyeda2kicad 导入，
+# 并在 schematic_review 中核查来源。以下配置控制各阶段的 AI 后端。
+# 全局默认后端，可选 codexcli 或 qodercli。
+backend = "qodercli"
+
+# executable 和 model 可省略，使用 PATH 中的 CLI 和该 CLI 的默认模型。
+[backends.codexcli]
+# executable = 'C:\path\to\codex.exe'
+# model = "your-codex-model"
+
+[backends.qodercli]
+# executable = "qodercli"
+# model = "auto"
+
+# 阶段可分别覆盖 backend 和 model。省略 model 时使用该阶段所选后端的默认模型。
+[stages.design_plan]
+# backend = "codexcli"
+# model = "your-codex-model"
+
+[stages.schematic_layout]
+# backend = "codexcli"
+# model = "your-codex-model"
+
+[stages.schematic_design]
+# backend = "codexcli"
+# model = "your-codex-model"
+
+[stages.schematic_review]
+# backend = "qodercli"
+# model = "auto"
