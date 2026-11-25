@@ -15,7 +15,8 @@ from pydantic import ValidationError
 from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
-from eda_agent.proposal_batches import ModuleSelection, ProposalOutline, _select_module, _verify_module_selection, draft_proposal
+from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalOutline, _select_module,
+                                        _verify_module_selection, _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
 from eda_agent.spec import AgentOutputLimit, DesignError
@@ -591,6 +592,25 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual(checked, [("R1", "电阻"), ("J2", "2.54-1x6P"), ("J2", "2.54-1x6P直针")])
         self.assertEqual(set(pins), {"R1", "J2"})
         self.assertEqual(repaired.circuit, "R1限流，2.54-1x6P直针为J2接口。")
+
+    def test_proposal_wiring_drops_sibling_fragments_and_keeps_unknown_refs_for_validation(self):
+        def endpoint(ref, pin="1"):
+            return {"ref": ref, "pin": pin}
+
+        wiring = ModuleWiring(
+            critical_connections=[
+                {"name": "GND", "endpoints": [endpoint("C112"), endpoint("U2")], "purpose": "地"},
+                {"name": "POWER", "endpoints": [endpoint("C112", "2")], "purpose": "电源"},
+                {"name": "UNKNOWN", "endpoints": [endpoint("D99")], "purpose": "待查"},
+            ],
+            intentional_no_connects=[{**endpoint("J79"), "reason": "保留"}],
+            interface_pins=[], controller_pins=[],
+        )
+        local, ignored = _without_sibling_pins(wiring, {"C112", "J79"})
+        self.assertEqual(ignored, {"C112", "J79"})
+        self.assertEqual([(net.name, [pin.ref for pin in net.endpoints]) for net in local.critical_connections],
+                         [("GND", ["U2"]), ("UNKNOWN", ["D99"])])
+        self.assertEqual(local.intentional_no_connects, [])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from lxml import etree
 from pydantic import ValidationError
 
 from eda_agent.design_document_sections import ProposalDraft, validate_proposal_completeness
-from eda_agent.design_plan import ManufacturerEvidence, PinEndpoint
+from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence, PinEndpoint
 from eda_agent.document_review import RequirementItem
 from eda_agent.schematic_analysis import (CircuitAnalysis, CircuitComponent, CircuitNet, CircuitPin, SourceComponent,
                                           verify_planned_connectivity)
@@ -21,6 +21,24 @@ class ProposalCompletenessTests(TestCase):
         self.assertEqual(ManufacturerEvidence(datasheet_url=pdf, **details).datasheet_url, pdf)
         with self.assertRaises(ValidationError):
             ManufacturerEvidence(datasheet_url="https://www.lcsc.com/product-detail/C25804.html", **details)
+
+    def test_component_reply_accepts_observed_field_aliases_and_keeps_canonical_schema(self):
+        row = {
+            "reference": "U3", "manufacturerPartNumber": "ADS8588SIPM", "value": "ADS8588S",
+            "lcscPartNumber": "C1543171", "rationale": "同步采样",
+            "manufacturerEvidence": {
+                "datasheet": "https://www.ti.com/lit/ds/symlink/ads8588s.pdf", "package": "LQFP-64",
+                "ratingsReference": "Section 7.3", "pinoutReference": "Section 6",
+                "packageReference": "Package Outline",
+            },
+        }
+        part = ComponentSelection.model_validate(row)
+        self.assertEqual((part.ref, part.part, part.lcsc_part), ("U3", "ADS8588SIPM", "C1543171"))
+        fields = ComponentSelection.model_json_schema()["properties"]
+        self.assertEqual(set(fields), set(part.model_dump()))
+        self.assertEqual(part.evidence.pinout_reference, "Section 6")
+        with self.assertRaises(ValidationError):
+            ComponentSelection.model_validate({**row, "lcscPartNumber": "unknown"})
 
     def records(self) -> tuple[ProposalDraft, CircuitAnalysis, dict[str, RequirementItem]]:
         evidence = {"datasheet_url": "https://manufacturer.example/data/part.pdf", "package": "SMD2",

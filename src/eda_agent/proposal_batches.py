@@ -157,6 +157,27 @@ def _pin_assignments(wiring: ModuleWiring, expected: set[tuple[str, str]]) -> li
     return problems
 
 
+def _without_sibling_pins(wiring: ModuleWiring, sibling_refs: set[str]) -> tuple[ModuleWiring, set[str]]:
+    ignored = set()
+
+    def assigned(pin) -> bool:
+        if pin.ref in sibling_refs:
+            ignored.add(pin.ref)
+            return False
+        return True
+
+    connections = []
+    for net in wiring.critical_connections:
+        if endpoints := [pin for pin in net.endpoints if assigned(pin)]:
+            connections.append(net.model_copy(update={"endpoints": endpoints}))
+    return wiring.model_copy(update={
+        "critical_connections": connections,
+        "intentional_no_connects": [pin for pin in wiring.intentional_no_connects if assigned(pin)],
+        "controller_pins": [pin for pin in wiring.controller_pins if assigned(pin)],
+        "interface_pins": [pin for pin in wiring.interface_pins if assigned(pin)],
+    }), ignored
+
+
 def _source_inventory(xml: str | None) -> tuple[set[str], dict[str, list[dict]]]:
     if not xml:
         return set(), {}
@@ -425,6 +446,7 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
 
         def write_pins(parts: Sequence[ComponentSelection], part: str, label: str) -> ModuleWiring:
             local_refs = {component.ref for component in parts}
+            sibling_refs = set(refs) - local_refs
             prompt = instructions + """
 
 Step 2 of 3. Develop the pin and network content for this module chapter. Assign nets and intentional
@@ -450,13 +472,21 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                            "function and whether a pin may be left open against the manufacturer source.\n")
             if any(component.lcsc_part == "C1543171" for component in parts):
                 pin_context["manufacturer_pin_notes"] = ADS8588S_PIN_GUIDANCE
-            result = calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label)
+            def keep_owned(wiring: ModuleWiring) -> ModuleWiring:
+                wiring, ignored = _without_sibling_pins(wiring, sibling_refs)
+                if ignored:
+                    calls.notify(f"{label} · 由所属分段处理器件 {'、'.join(sorted(ignored))}")
+                return wiring
+
+            result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label))
             if expected_pins and (problems := _pin_assignments(result, expected_pins)):
                 calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")
-                result = calls.call(author, ModuleWiring, "draft", prompt +
-                                    "Correct the listed pin assignments and keep other verified connections.\n",
-                                    {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
-                                    part=f"{part}-repair", title=f"{label} · 修正引脚覆盖")
+                result = keep_owned(calls.call(
+                    author, ModuleWiring, "draft", prompt +
+                    "Correct the listed pin assignments and keep other verified connections.\n",
+                    {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
+                    part=f"{part}-repair", title=f"{label} · 修正引脚覆盖",
+                ))
                 if problems := _pin_assignments(result, expected_pins):
                     raise DesignError(f"{label}：{'；'.join(problems)}")
             used = {pin.ref for net in result.critical_connections for pin in net.endpoints}

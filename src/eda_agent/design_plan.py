@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from .board import load_netlist_xml
 from .materials import LCSC_FIELD, LCSC_PATTERN, ImportedPart, MaterialLibrary
@@ -18,11 +18,11 @@ class PlanRecord(BaseModel):
 
 
 class ManufacturerEvidence(PlanRecord):
-    datasheet_url: Text
+    datasheet_url: Text = Field(validation_alias=AliasChoices("datasheet_url", "datasheet"))
     package: Text
-    ratings_reference: Text
-    pinout_reference: Text
-    package_reference: Text
+    ratings_reference: Text = Field(validation_alias=AliasChoices("ratings_reference", "ratingsReference"))
+    pinout_reference: Text = Field(validation_alias=AliasChoices("pinout_reference", "pinoutReference"))
+    package_reference: Text = Field(validation_alias=AliasChoices("package_reference", "packageReference"))
 
     @field_validator("datasheet_url")
     @classmethod
@@ -40,12 +40,16 @@ class ManufacturerEvidence(PlanRecord):
 
 
 class ComponentSelection(PlanRecord):
-    ref: Text
-    part: Text
+    ref: Text = Field(validation_alias=AliasChoices("ref", "reference"))
+    part: Text = Field(validation_alias=AliasChoices("part", "manufacturerPartNumber"))
     value: Text
-    lcsc_part: Annotated[str, StringConstraints(strip_whitespace=True, pattern=LCSC_PATTERN)]
-    reason: Text
-    evidence: ManufacturerEvidence | None = None
+    lcsc_part: Annotated[str, StringConstraints(strip_whitespace=True, pattern=LCSC_PATTERN)] = Field(
+        validation_alias=AliasChoices("lcsc_part", "lcscPartNumber"),
+    )
+    reason: Text = Field(validation_alias=AliasChoices("reason", "rationale"))
+    evidence: ManufacturerEvidence | None = Field(
+        default=None, validation_alias=AliasChoices("evidence", "manufacturerEvidence"),
+    )
 
 
 class ModuleCircuit(PlanRecord):
