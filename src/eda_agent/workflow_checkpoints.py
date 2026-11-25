@@ -86,7 +86,7 @@ def restore_state(saved: dict, inputs: RunInputs) -> State:
     library = Library(library_root, None, kicad)
     library.symbol_paths = {key: rebase(path) for key, path in saved["library"]["symbols"].items()}
     library.footprint_paths = {key: rebase(path) for key, path in saved["library"]["footprints"].items()}
-    materials = MaterialLibrary(output, library)
+    materials = MaterialLibrary(output, library, include_3d=not inputs.schematic_only)
     for code, mpn, symbol_id, footprint_id, symbol_file, footprint_file, report in saved["materials"]:
         symbol_path, footprint_path = rebase(symbol_file), rebase(footprint_file)
         _, symbol_name = library_parts(symbol_id)

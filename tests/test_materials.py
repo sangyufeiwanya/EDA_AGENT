@@ -1,6 +1,9 @@
+import subprocess
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 from eda_agent import sexp
 from eda_agent.library import Library
@@ -17,6 +20,37 @@ def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
 
 
 class MaterialTests(unittest.TestCase):
+    def test_schematic_import_retries_transient_error_without_fetching_3d(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "reports").mkdir()
+            materials = MaterialLibrary(root, Library(root, None), include_3d=False)
+            commands = []
+
+            def export(args, **kwargs):
+                commands.append(args)
+                base = Path(args[args.index("--output") + 1])
+                sexp.write(base.with_suffix(".kicad_sym"), sexp.parse(
+                    '(kicad_symbol_lib (symbol "part" (property "LCSC Part" "C1234") '
+                    '(property "Value" "part") (property "Footprint" "lcsc_C1234:pkg")))'))
+                if len(commands) == 1:
+                    return subprocess.CompletedProcess(args, 1, b"TimeoutError: The read operation timed out")
+                footprint = base.with_suffix(".pretty") / "pkg.kicad_mod"
+                footprint.parent.mkdir()
+                sexp.write(footprint, sexp.parse('(footprint "pkg" (property "LCSC Part" "C1234"))'))
+                return subprocess.CompletedProcess(args, 0, b"exported")
+
+            with patch("eda_agent.materials.subprocess.run", side_effect=export):
+                self.assertEqual(materials.import_part("C1234").mpn, "part")
+            self.assertEqual(len(commands), 2)
+            for command in commands:
+                self.assertIn("--symbol", command)
+                self.assertIn("--footprint", command)
+                self.assertNotIn("--full", command)
+            self.assertNotIn("--overwrite", commands[0])
+            self.assertIn("--overwrite", commands[1])
+            self.assertIn("[Attempt 2", (root / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
+
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(
             pin(number, name) for number, name in enumerate(STM32F103C8_PIN_NAMES, 1))))

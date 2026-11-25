@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
 
@@ -21,6 +22,8 @@ from .spec import DesignError
 
 LCSC_FIELD = "LCSC Part"
 LCSC_PATTERN = r"^C[0-9]+$"
+_RETRYABLE_EXPORT = re.compile(rb"(?:TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|HTTP Error (?:429|50[0234]))",
+                               re.IGNORECASE)
 
 # ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
 STM32F103C8_PIN_NAMES = """
@@ -51,25 +54,31 @@ class ImportedPart:
 
 
 class MaterialLibrary:
-    def __init__(self, output: Path, library: Library):
+    def __init__(self, output: Path, library: Library, *, include_3d: bool = True):
         self.output = output
         self.library = library
+        self.include_3d = include_3d
         self.parts: dict[str, ImportedPart] = {}
         self.errors: dict[str, str] = {}
+        self._import_locks = {}
+        self._import_locks_guard = Lock()
 
     def import_part(self, code: str) -> ImportedPart:
         if not re.fullmatch(LCSC_PATTERN, code):
             raise DesignError(f"无效的立创商城料号 {code!r}")
-        if code in self.errors:
-            raise DesignError(self.errors[code])
-        if code not in self.parts:
-            try:
-                self.parts[code] = self.export_part(code)
-            except (DesignError, OSError, ValueError, IndexError, TypeError, ExpectClosingBracket, ExpectNothing) as error:
-                message = f"{code} 导入验证失败（见 reports/easyeda2kicad-{code}.log）：{error}"
-                self.errors[code] = message
-                raise DesignError(message) from error
-        return self.parts[code]
+        with self._import_locks_guard:
+            lock = self._import_locks.setdefault(code, Lock())
+        with lock:
+            if code in self.errors:
+                raise DesignError(self.errors[code])
+            if code not in self.parts:
+                try:
+                    self.parts[code] = self.export_part(code)
+                except (DesignError, OSError, ValueError, IndexError, TypeError, ExpectClosingBracket, ExpectNothing) as error:
+                    message = f"{code} 导入验证失败（见 reports/easyeda2kicad-{code}.log）：{error}"
+                    self.errors[code] = message
+                    raise DesignError(message) from error
+            return self.parts[code]
 
     def export_part(self, code: str) -> ImportedPart:
         folder = self.output / "libraries"
@@ -78,27 +87,36 @@ class MaterialLibrary:
         base = folder / f"lcsc_{code}"
         folder.mkdir(parents=True, exist_ok=True)
         log = self.output / "reports" / f"easyeda2kicad-{code}.log"
-        command = [sys.executable, "-m", "easyeda2kicad", "--full", "--lcsc_id", code,
+        targets = ["--full"] if self.include_3d else ["--symbol", "--footprint"]
+        command = [sys.executable, "-m", "easyeda2kicad", *targets, "--lcsc_id", code,
                    "--output", str(base), "--project-relative"]
         runtime = current_runtime.get()
-        if runtime:
-            runtime.wait_if_paused()
-            runtime.event("tool", f"导入立创器件 {code}", f"reports/{log.name}")
-        try:
-            result = subprocess.run(command, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-        except subprocess.TimeoutExpired as error:
-            log.write_bytes(error.output or b"")
-            if runtime:
-                runtime.event("tool_result", f"导入立创器件 {code} 超时", f"reports/{log.name}")
-            raise DesignError("easyeda2kicad 执行超时") from error
-        log.write_bytes(result.stdout)
-        if runtime:
-            runtime.event("tool_result", f"立创器件 {code} 导入退出码 {result.returncode}",
-                          result.stdout.decode("utf-8", errors="replace"))
-        if result.returncode:
-            raise DesignError(f"easyeda2kicad 退出码 {result.returncode}")
         symbol_path = base.with_suffix(".kicad_sym")
+        with log.open("wb") as transcript:
+            for attempt in range(1, 4):
+                if runtime:
+                    runtime.wait_if_paused()
+                    runtime.event("tool", f"导入立创器件 {code} · 第 {attempt} 次", f"reports/{log.name}")
+                # An aborted export may have already written this code's symbol. Refresh it together with its footprint.
+                args = [*command, "--overwrite"] if attempt > 1 and symbol_path.is_file() else command
+                try:
+                    result = subprocess.run(args, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                    data, status = result.stdout, f"退出码 {result.returncode}"
+                    success = result.returncode == 0
+                    retryable = bool(_RETRYABLE_EXPORT.search(data))
+                except subprocess.TimeoutExpired as error:
+                    data, status, success, retryable = error.output or b"", "执行超时", False, True
+                transcript.write(f"\n[Attempt {attempt}: {status}]\n".encode("utf-8") + data)
+                transcript.flush()
+                retry = not success and retryable and attempt < 3
+                if runtime:
+                    runtime.event("tool_result", f"导入立创器件 {code} · {status}{'，将重试' if retry else ''}",
+                                  data.decode("utf-8", errors="replace"))
+                if success:
+                    break
+                if not retry:
+                    raise DesignError(f"easyeda2kicad {status}")
         symbol_library = sexp.read(symbol_path)
         symbols = [symbol for symbol in sexp.children(symbol_library, "symbol")
                    if properties(symbol).get(LCSC_FIELD) == code]

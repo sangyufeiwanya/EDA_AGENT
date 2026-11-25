@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from .board import load_netlist_xml
-from .materials import LCSC_FIELD, LCSC_PATTERN, MaterialLibrary
+from .materials import LCSC_FIELD, LCSC_PATTERN, ImportedPart, MaterialLibrary
 from .spec import DesignError
 
 
@@ -146,6 +146,16 @@ designs specify inter-sheet interfaces. Respect the board limits for PCB runs.
 """
 
 
+def import_selected_part(component: ComponentSelection, materials: MaterialLibrary) -> ImportedPart:
+    try:
+        imported = materials.import_part(component.lcsc_part)
+    except DesignError as error:
+        raise DesignError(f"{component.ref}: {error}") from error
+    if component.part.casefold() != imported.mpn.casefold():
+        raise DesignError(f"{component.ref}: {component.lcsc_part} 对应型号 {imported.mpn!r}，方案填入 {component.part!r}")
+    return imported
+
+
 def validate_plan_parts(plan: DesignProposal, materials: MaterialLibrary) -> None:
     memberships = [ref for module in plan.modules for ref in module.component_refs]
     assigned = set(memberships)
@@ -154,12 +164,7 @@ def validate_plan_parts(plan: DesignProposal, materials: MaterialLibrary) -> Non
     if len(memberships) != len(assigned) or len(plan.modules) != len({module.name for module in plan.modules}):
         raise DesignError("design proposal must use distinct module names and one module per component")
     for component in plan.components:
-        try:
-            imported = materials.import_part(component.lcsc_part)
-        except DesignError as error:
-            raise DesignError(f"{component.ref}: {error}") from error
-        if component.part.casefold() != imported.mpn.casefold():
-            raise DesignError(f"{component.ref}: {component.lcsc_part} 对应型号 {imported.mpn!r}，方案填入 {component.part!r}")
+        import_selected_part(component, materials)
 
 
 def verify_design_plan(plan: DesignProposal, netlist: Path, materials: MaterialLibrary) -> None:

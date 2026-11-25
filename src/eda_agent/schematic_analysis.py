@@ -161,6 +161,16 @@ def _component_pins(symbol: list, unit: int, convert: int, ref: str,
     return tuple(pins.values())
 
 
+def _symbol_units(symbol: list) -> list[int]:
+    return sorted({unit for unit, _, _ in _symbol_sections(symbol) if unit}) or [1]
+
+
+def imported_symbol_pins(symbol: list) -> list[dict]:
+    """Expose the same default body-style pins used by the new schematic analysis."""
+    return [{"unit": unit, "number": pin.number, "name": pin.name, "type": pin.pin_type}
+            for unit in _symbol_units(symbol) for pin in _component_pins(symbol, unit, 1, "", {}, {}, set())]
+
+
 def analyze_circuit(project: SchematicProject, snapshot: SchematicSnapshot, proposal: DesignProposal,
                     materials: MaterialLibrary, *, source_netlist: Path | None = None) -> CircuitAnalysis:
     trees = {file: sexp.parse(page.source) for file, page in snapshot.files.items()}
@@ -223,8 +233,7 @@ def analyze_circuit(project: SchematicProject, snapshot: SchematicSnapshot, prop
         if selection.ref in placed_refs:
             continue
         part = materials.parts[selection.lcsc_part]
-        units = sorted({unit for unit, _, _ in _symbol_sections(part.symbol) if unit}) or [1]
-        for unit in units:
+        for unit in _symbol_units(part.symbol):
             components[selection.ref, unit] = CircuitComponent(
                 ref=selection.ref, unit=unit, symbol_id=part.symbol_id, footprint_id=part.footprint_id,
                 value=selection.value, lcsc_part=part.code,

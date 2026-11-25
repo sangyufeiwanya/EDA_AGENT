@@ -6,10 +6,12 @@ import time
 import unittest
 from pathlib import Path
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from pydantic import ValidationError
 
+from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
 from eda_agent.proposal_batches import ProposalOutline, _select_module, draft_proposal
@@ -424,9 +426,19 @@ class DocumentBatchTests(unittest.TestCase):
             if model.__name__ == "ModuleWiring":
                 ref = payload["assigned_parts"][0]["ref"]
                 self.assertEqual(payload["known_nets"], {"SIGNAL": "接口"})
-                wiring_started.wait(timeout=5)
+                if "pin_issues" in payload:
+                    self.assertEqual(ref, "R1")
+                    self.assertEqual(payload["pin_issues"], ["缺少连接或 NC R1.1", "符号中没有这些引脚 R1.99"])
+                else:
+                    wiring_started.wait(timeout=5)
+                pin = "1"
+                if "imported_symbol_pins" in payload:
+                    self.assertEqual(payload["imported_symbol_pins"][ref],
+                                     [{"unit": 1, "number": "1", "name": "Signal", "type": "passive"}])
+                    if ref == "R1" and "pin_issues" not in payload:
+                        pin = "99"
                 return model(critical_connections=[{"name": "SIGNAL", "purpose": "接口", "endpoints": [
-                    {"ref": "D1" if wrong_ref else ref, "pin": "1"},
+                    {"ref": "D1" if wrong_ref else ref, "pin": pin},
                 ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[])
             if model.__name__ == "ProposalSynthesis":
                 if "简要汇总" in kwargs["label"]:
@@ -458,6 +470,12 @@ class DocumentBatchTests(unittest.TestCase):
                 wrong_ref, synthesis_limit = False, True
                 self.assertEqual(draft_proposal(calls, self.backend, "draft", context), proposal)
                 self.assertIn("简要汇总", labels[-1])
+                synthesis_limit = False
+                symbol = sexp.parse('(symbol "demo" (symbol "demo_1_1" '
+                                    '(pin passive line (at 0 0 0) (name "Signal") (number "1"))))')
+                with patch("eda_agent.proposal_batches.import_selected_part", return_value=SimpleNamespace(symbol=symbol)):
+                    self.assertEqual(draft_proposal(calls, self.backend, "draft", context, materials=object()), proposal)
+                self.assertTrue(any("修正引脚覆盖" in label for label in labels))
 
     def test_module_selection_limit_uses_numbered_bom_batches_on_resume(self):
         refs = [f"R{i}" for i in range(1, 7)]

@@ -284,7 +284,8 @@ def load_schematic(state: State) -> dict:
                  "rules": project_file.with_suffix(".kicad_dru").name}
     snapshot = project.snapshot()
     return {"schematic_project": project, "snapshot": snapshot, "source_snapshot": snapshot, "library": library,
-            "kicad": kicad, "materials": MaterialLibrary(inputs.output, library), "artifacts": artifacts}
+            "kicad": kicad, "materials": MaterialLibrary(inputs.output, library, include_3d=not inputs.schematic_only),
+            "artifacts": artifacts}
 
 
 def document_context(inputs: RunInputs, fields: dict[str, str]) -> dict:
@@ -627,7 +628,9 @@ def write_design_proposal(state: State) -> dict:
                     progress=inputs.review_progress, previous=prior, feedback=revision,
                     attempt_number=attempt_number, autonomous=autonomous,
                     max_rounds=max_rounds - state.get("proposal_rounds_used", 0),
-                    rounds_used=state.get("proposal_rounds_used", 0), compose=draft_proposal,
+                    rounds_used=state.get("proposal_rounds_used", 0),
+                    compose=lambda calls, author, instructions, context: draft_proposal(
+                        calls, author, instructions, context, materials=materials if inputs.schematic is None else None),
                     max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
                     sections=lambda candidate: proposal_sections(candidate, inputs.project, materials),
                     resume=inputs.resume_document == "write_design_proposal",
