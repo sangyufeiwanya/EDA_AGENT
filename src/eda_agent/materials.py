@@ -22,8 +22,10 @@ from .spec import DesignError
 
 LCSC_FIELD = "LCSC Part"
 LCSC_PATTERN = r"^C[0-9]+$"
-_RETRYABLE_EXPORT = re.compile(rb"(?:TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|HTTP Error (?:429|50[0234]))",
-                               re.IGNORECASE)
+_RETRYABLE_EXPORT = re.compile(
+    rb"TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|UNEXPECTED_EOF_WHILE_READING|HTTP Error (?:429|50[0234])",
+    re.IGNORECASE,
+)
 
 # ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
 STM32F103C8_PIN_NAMES = """

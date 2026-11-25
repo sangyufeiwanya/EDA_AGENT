@@ -49,6 +49,8 @@ class MaterialTests(unittest.TestCase):
                     '(property "Value" "part") (property "Footprint" "lcsc_C1234:pkg")))'))
                 if len(commands) == 1:
                     return subprocess.CompletedProcess(args, 1, b"TimeoutError: The read operation timed out")
+                if len(commands) == 2:
+                    return subprocess.CompletedProcess(args, 1, b"[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred")
                 footprint = base.with_suffix(".pretty") / "pkg.kicad_mod"
                 footprint.parent.mkdir()
                 sexp.write(footprint, sexp.parse('(footprint "pkg" (property "LCSC Part" "C1234"))'))
@@ -56,14 +58,16 @@ class MaterialTests(unittest.TestCase):
 
             with patch("eda_agent.materials.subprocess.run", side_effect=export):
                 self.assertEqual(materials.import_part("C1234").mpn, "part")
-            self.assertEqual(len(commands), 2)
+            self.assertEqual(len(commands), 3)
             for command in commands:
                 self.assertIn("--symbol", command)
                 self.assertIn("--footprint", command)
                 self.assertNotIn("--full", command)
             self.assertNotIn("--overwrite", commands[0])
             self.assertIn("--overwrite", commands[1])
-            self.assertIn("[Attempt 2", (root / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
+            self.assertIn("--overwrite", commands[2])
+            self.assertIn("[Attempt 3: 退出码 0]",
+                          (root / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
 
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(
