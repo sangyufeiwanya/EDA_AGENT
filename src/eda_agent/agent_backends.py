@@ -440,10 +440,16 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             progress(f"{attempt}已收到有效响应")
             return parsed
         except ValidationError as error:
-            details = " | ".join(item["msg"] for item in error.errors(include_input=False, include_url=False))
+            details = " | ".join(
+                f"{'.'.join(map(str, item['loc'])) or '$'}: {item['msg']}"
+                for item in error.errors(include_input=False, include_url=False)
+            )
             failure = DesignError(f"invalid {backend.name} response in {result_name}: {details}")
             failure_kind = "validation"
             progress(f"{attempt}结构校验失败 · {details}")
+            payload_bytes = (payload + "\n\nThe last response failed schema validation. Correct the listed fields "
+                             "while preserving the requested engineering decisions. Return only the corrected "
+                             f"JSON object. Validation errors: {details[:1800]}").encode("utf-8")
 
     if failure_kind == "timeout":
         raise AgentError(f"{backend.name} timed out after {max_attempts} attempts of {timeout:g}s, "

@@ -143,6 +143,7 @@ class RunStructuredTests(unittest.TestCase):
         result, run, cwd = self.run_backend(backend, lambda *args, **kwargs: completed())
         self.assertTrue(result.ok)
         self.assertEqual(run.call_count, 2)
+        self.assertIn(b"$: Invalid JSON", run.call_args_list[1].kwargs["input"])
         self.assertEqual(backend.replies, [])
         self.assertEqual(json.loads((cwd / "draft.json").read_text(encoding="utf-8")), {"ok": True})
 

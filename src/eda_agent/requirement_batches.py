@@ -58,6 +58,12 @@ class RequirementDetails(PlanRecord):
     items: list[RequirementDetail] = Field(min_length=1)
 
 
+class RequirementContent(PlanRecord):
+    target: Text
+    verification: Text
+    function: Text | None = None
+
+
 class RequirementEdit(PlanRecord):
     requirement_id: Text
     field: Literal["name", "target", "verification", "function"]
@@ -154,22 +160,47 @@ explicit in open_questions. Use the task and review feedback to set chapter scop
 
     def write_chapter(group: Sequence[str], key: str, title: str) -> RequirementDetails:
         chapter = chapter_by_id[group[0]]
+        chapter_context = {**base, "chapter": chapter.title, "chapter_scope": chapter.scope, "shared_baseline": shared,
+                           "generated_bound_ids": generated_ids,
+                           "requirement_index": {identifier: item["name"] for identifier, item in entries.items()},
+                           "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]}
+                                                     for identifier in group],
+                           "previous_rows": {identifier: prior_items[identifier] for identifier in group
+                                             if identifier in prior_items}}
         result = calls.call(author, RequirementDetails, "draft", instructions + """
 
 Step 2 of 3. Draft only the assigned chapter and return one detailed row per assigned REQ. Keep the
 shared engineering assumptions and numerical limits. Preserve applicable requirements in previous_rows.
 Resolve assigned review findings and account for related chapters without modifying their rows. Target
 and verification must be measurable and consistent. Use only the identifiers assigned by the program.
-""", {**base, "chapter": chapter.title, "chapter_scope": chapter.scope, "shared_baseline": shared,
-       "generated_bound_ids": generated_ids,
-       "requirement_index": {identifier: item["name"] for identifier, item in entries.items()},
-       "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]} for identifier in group],
-       "previous_rows": {identifier: prior_items[identifier] for identifier in group if identifier in prior_items}},
-                            part=key, title=title)
-        identifiers = [item.requirement_id for item in result.items]
-        if len(identifiers) != len(group) or set(identifiers) != set(group):
-            raise DesignError(f"{title} 必须逐项且唯一填写指定需求编号")
-        return result
+""", chapter_context, part=key, title=title)
+
+        assigned, accepted, conflicts, ignored = set(group), {}, set(), set()
+        for item in result.items:
+            match = _REQUIREMENT_ID.fullmatch(item.requirement_id)
+            identifier = f"REQ-{int(match[1]):02d}" if match else item.requirement_id
+            if identifier not in assigned:
+                ignored.add(identifier)
+                continue
+            item = item.model_copy(update={"requirement_id": identifier})
+            if identifier in accepted and accepted[identifier] != item:
+                conflicts.add(identifier)
+            accepted[identifier] = item
+        if ignored:
+            calls.notify(f"{title} · 忽略未分配条款 {'、'.join(sorted(ignored))}")
+
+        for identifier in group:
+            if identifier in accepted and identifier not in conflicts:
+                continue
+            repaired = calls.call(compact, RequirementContent, "draft", instructions + """
+
+Step 2 of 3. Supply only the complete target, measurable verification and short function label for the one
+assigned requirement. The program assigns its ID. Keep the shared numerical bounds and do not add other rows.
+""", {**chapter_context, "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]}],
+       "previous_rows": {identifier: prior_items[identifier]} if identifier in prior_items else {}},
+                                  part=f"{key}-{identifier.lower()}", title=f"{title} · 补写 {identifier}")
+            accepted[identifier] = RequirementDetail(requirement_id=identifier, **repaired.model_dump())
+        return RequirementDetails(items=[accepted[identifier] for identifier in group])
 
     results = calls.run_batches([
         (identifiers, f"chapter-{index:02d}", f"起草步骤 2/3 · 需求章节 {index}/{len(chapter_index)} · {title}")

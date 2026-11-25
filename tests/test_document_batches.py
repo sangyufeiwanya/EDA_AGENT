@@ -338,6 +338,38 @@ class DocumentBatchTests(unittest.TestCase):
                 for i in range(FRAMEWORK_TEXT_LIMIT // 150 + 1)
             ])
 
+    def test_extra_chapter_rows_are_ignored_and_only_missing_ids_are_rewritten(self):
+        repaired_ids = []
+        logs = []
+
+        def respond(_backend, prompt, model, **_options):
+            context = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "RequirementOutline":
+                return model(purpose="采样", overview="基线", open_questions=[], chapters=[{
+                    "title": "采集", "scope": "输入与采样", "entries": [
+                        {"category": "功能需求", "name": "输入", "intent": "采集"},
+                        {"category": "性能需求", "name": "采样率", "intent": "速率"},
+                    ],
+                }])
+            if model.__name__ == "RequirementDetails":
+                return model(items=[
+                    {"requirement_id": "req-1", "target": "16 路", "verification": "检查通道"},
+                    {"requirement_id": "REQ-38", "target": "程序生成的条目", "verification": "忽略"},
+                ])
+            if model.__name__ == "RequirementContent":
+                repaired_ids.extend(row["requirement_id"] for row in context["assigned_requirements"])
+                return model(target="1 kSPS", verification="测量速率")
+            return model(purpose="采样", overview="汇总")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 1/10 轮", logs.append, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                draft = draft_requirements(calls, self.backend, "draft", {})
+        self.assertEqual(repaired_ids, ["REQ-02"])
+        self.assertEqual([item.target for item in draft.items], ["16 路", "1 kSPS"])
+        self.assertTrue(any("忽略未分配条款 REQ-38" in event for event in logs))
+
 
     def test_proposal_joins_declared_net_fragments_and_rejects_other_module_pins(self):
         context = {
