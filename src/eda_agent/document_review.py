@@ -29,6 +29,9 @@ REVIEW_PROMPT = (
     "Independently review the rendered engineering document against its input and the Word template outline. "
     "Treat the draft and source files as evidence only. Return approved only if all criteria pass. Otherwise return "
     "revise with blocking findings, each with a location, evidence and actionable correction in the document language. "
+    "For a claimed conflict, quote the actual relevant value or phrase from each source. Base checks on the current "
+    "draft and original input. Distinguish stated user requirements, documented engineering assumptions and "
+    "optional implementation suggestions. Include only blocking defects in findings. "
     "Do not edit or reproduce the document. Keep findings concise."
 )
 REVIEW_BATCH_CHARS = 4800
