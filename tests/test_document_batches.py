@@ -460,9 +460,9 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertIn(1 if payload["assigned_module"]["name"] == "A" else 2,
                               payload["new_reference_numbers"]["examples"])
                 selection_started.wait(timeout=5)
-                ref = "R1" if payload["assigned_module"]["name"] == "A" else "C2"
-                return model(circuit="设计说明", components=[
-                    {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234", "reason": "用途"}
+                ref = "R1" if payload["assigned_module"]["name"] == "A" else "C1"
+                return model(circuit=f"{ref}用于接口", components=[
+                    {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234", "reason": f"{ref}用于接口"}
                 ])
             if model.__name__ == "ModuleWiring":
                 ref = payload["assigned_parts"][0]["ref"]
@@ -506,6 +506,9 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertIn("需求覆盖", labels[-2])
                 self.assertIn("起草步骤 3/3", labels[-1])
                 self.assertEqual([pin.ref for pin in proposal.critical_connections[0].endpoints], ["R1", "C2"])
+                self.assertEqual(proposal.modules[1].circuit, "C2用于接口")
+                self.assertEqual(proposal.components[1].reason, "C2用于接口")
+                self.assertEqual(proposal.components[1].part, "C1")
                 wrong_ref = True
                 with self.assertRaisesRegex(DesignError, "未分配"):
                     draft_proposal(calls, self.backend, "draft", context)

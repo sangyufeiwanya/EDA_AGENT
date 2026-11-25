@@ -96,6 +96,44 @@ class CoverageBatch(PlanRecord):
     coverage: list[RequirementCoverage] = Field(min_length=1)
 
 
+REFERENCE_NUMBER = re.compile(r"([A-Z]+)(\d+)")
+REFERENCE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])[A-Z]+\d+(?![A-Za-z0-9_])")
+
+
+def _assign_designators(selection: ModuleSelection, owned: dict[str, str | None], scope: ModuleScope,
+                        first: int, stride: int, title: str) -> tuple[ModuleSelection, dict[str, str]]:
+    refs = [part.ref for part in selection.components]
+    if len(set(refs)) != len(refs):
+        raise DesignError(f"{title} 的器件位号重复")
+
+    occupied = set(owned) | set(refs)
+    replacements = {}
+    for ref in refs:
+        if ref in owned:
+            if owned[ref] != scope.name:
+                raise DesignError(f"{title} 的器件位号 {ref} 不属于本章节")
+            continue
+        if (match := REFERENCE_NUMBER.fullmatch(ref)) is None:
+            raise DesignError(f"{title} 的器件位号 {ref} 格式无效")
+        prefix, index = match[1], int(match[2])
+        if index >= first and (index - first) % stride == 0:
+            continue
+        assigned = first
+        while (new_ref := f"{prefix}{assigned}") in occupied:
+            assigned += stride
+        occupied.add(new_ref)
+        replacements[ref] = new_ref
+    if not replacements:
+        return selection, replacements
+
+    def update_text(value: str) -> str:
+        return REFERENCE_TOKEN.sub(lambda match: replacements.get(match[0], match[0]), value)
+
+    components = [part.model_copy(update={"ref": replacements.get(part.ref, part.ref), "reason": update_text(part.reason)})
+                  for part in selection.components]
+    return ModuleSelection(components=components, circuit=update_text(selection.circuit)), replacements
+
+
 def _pin_assignments(wiring: ModuleWiring, expected: set[tuple[str, str]]) -> list[str]:
     endpoints = [pin for net in wiring.critical_connections for pin in net.endpoints]
     assigned = Counter((pin.ref, pin.pin) for pin in [*endpoints, *wiring.intentional_no_connects])
@@ -263,16 +301,15 @@ requirements. Do not select components, detail electrical calculations, enumerat
     reserved.update((ref, name) for name, module in prior_modules.items() for ref in module["component_refs"]
                     if ref in prior_parts and ref not in source_refs)
     reserved.update(source_owners)
-    reference_number = re.compile(r"[A-Z]+(\d+)")
     fixed = set()
     for scope in scopes:
         for ref in scope.fixed_new_refs:
-            if (ref in fixed or ref in source_refs or not reference_number.fullmatch(ref)
+            if (ref in fixed or ref in source_refs or not REFERENCE_NUMBER.fullmatch(ref)
                     or (ref in reserved and reserved[ref] != scope.name)):
                 raise DesignError(f"方案框架重复或错误分配固定位号 {ref}")
             fixed.add(ref)
             reserved[ref] = scope.name
-    start = 1 + max((int(match[1]) for ref in reserved if (match := reference_number.fullmatch(ref.upper()))),
+    start = 1 + max((int(match[2]) for ref in reserved if (match := REFERENCE_NUMBER.fullmatch(ref.upper()))),
                     default=0)
     plan_context = {**board, "framework": plan.summary, "module_plan": [scope.model_dump() for scope in scopes],
                     "shared_nets": [net.model_dump() for net in plan.shared_nets]}
@@ -300,17 +337,10 @@ Step 2 of 3. Enrich only this module chapter. Use its owned designators for sour
 For other new designators, use the given numeric sequence with the correct KiCad prefix, such as R, C or U.
 Do not take a designator from another chapter. If only adjusting layout, keep exactly the assigned source parts.
 """, module_context, f"{key}-parts", f"{title} · 器件选型")
+        selection, renumbered = _assign_designators(selection, reserved, scope, first, stride, title)
+        if renumbered:
+            calls.notify(f"{title} · 分配新器件位号 · {'、'.join(f'{old}→{new}' for old, new in renumbered.items())}")
         refs = [part.ref for part in selection.components]
-        if len(set(refs)) != len(refs):
-            raise DesignError(f"{title} 的器件位号重复")
-        for ref in refs:
-            if ref in reserved:
-                owned = reserved[ref] == scope.name
-            else:
-                match = reference_number.fullmatch(ref)
-                owned = match is not None and int(match[1]) >= first and (int(match[1]) - first) % stride == 0
-            if not owned:
-                raise DesignError(f"{title} 的器件位号 {ref} 不属于本章节")
         if context["layout_only"] and set(refs) != set(scope.source_refs):
             raise DesignError(f"{scope.name} 在仅调整版面时增删了器件")
         if missing := set(scope.fixed_new_refs) - set(refs):
