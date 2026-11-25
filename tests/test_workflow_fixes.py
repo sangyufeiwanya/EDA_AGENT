@@ -10,8 +10,12 @@ from eda_agent import workflow
 from eda_agent.agent_backends import AgentBackend
 from eda_agent.document_review import RequirementsDraft, draft_and_review
 from eda_agent.schematic import blank_schematic
+from eda_agent.schematic_analysis import CircuitAnalysis, CircuitComponent, CircuitNet, CircuitPin, FunctionalBlock, FunctionalPartition
+from eda_agent.schematic_layout import make_paged_layout, validate_layout
+from eda_agent.schematic_layout_check import check_layout
+from eda_agent.schematic_native import render_native_schematic
 from eda_agent.schematic_preview import PreviewFinding, PreviewPage, PreviewResult
-from eda_agent.schematic_project import SchematicProject, TopSheet
+from eda_agent.schematic_project import SchematicProject, TopSheet, stage_schematic_project
 from eda_agent.schematic_review import ChecklistItem, review_project
 from eda_agent.spec import AgentError, DesignError, TemplateError
 
@@ -70,6 +74,39 @@ class SchematicReviewTests(unittest.TestCase):
             unresolved = next(item for item in report["results"] if item["verdict"] == "unresolved")
             self.assertEqual((unresolved["file"], unresolved["repair_scope"]), ("adc.kicad_sch", "proposal"))
             self.assertTrue((output / unresolved["response"]).is_file())
+
+
+class NativeSchematicTests(unittest.TestCase):
+    def test_paged_drawing_preserves_exact_planned_pins_and_global_nets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder).resolve()
+            project = stage_schematic_project("test", output, None)
+            original = project.snapshot()
+            pins = tuple(CircuitPin(number=str(i), name=str(i), pin_type="passive", x=x, y=0, angle=angle,
+                                    existing_net=None, planned_net=f"NET_{i}", no_connect=False)
+                         for i, x, angle in ((1, -5.08, 0), (2, 5.08, 180)))
+            refs = ("R1", "R2")
+            components = tuple(CircuitComponent(ref=ref, unit=1, symbol_id="lcsc_C101:R", footprint_id="lcsc_C101:R0603",
+                                                value="10k", lcsc_part="C101", pins=pins) for ref in refs)
+            analysis = CircuitAnalysis(sheets=tuple(page.context() for page in original.pages), components=components,
+                                       source_components=(), existing_nets=(), source_no_connects=(),
+                                       planned_nets=tuple(CircuitNet(name=f"NET_{i}", endpoints=[{"ref": ref, "pin": str(i)}
+                                                                                               for ref in refs])
+                                                          for i in (1, 2)))
+            partition = FunctionalPartition(blocks=tuple(FunctionalBlock(name=ref, component_refs=(ref,), circuit="fixture")
+                                                         for ref in refs), connections=(), shared_memberships={})
+            plan = make_paged_layout(project, analysis, partition)
+            self.assertEqual(len(validate_layout(plan, project, analysis, partition, layout_only=False)), 4)
+            materials = MagicMock()
+            materials.embed.side_effect = lambda page: page
+            reports = output / "native.json"
+            result, _ = render_native_schematic(project, original, plan.model_dump(mode="json"), analysis, materials, reports)
+            self.assertEqual(len(result.pages), 3)
+            self.assertEqual(result.files[project.primary].root_id, original.files[project.primary].root_id)
+            self.assertEqual(check_layout(plan, project, result), [])
+            for sheet in plan.sheets[1:]:
+                self.assertEqual({(label.kind, label.name) for label in sheet.labels},
+                                 {("global_label", "NET_1"), ("global_label", "NET_2")})
 
 
 def preview_result(output: Path, findings: tuple[PreviewFinding, ...]) -> PreviewResult:

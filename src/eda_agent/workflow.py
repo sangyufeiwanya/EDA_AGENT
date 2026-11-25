@@ -32,6 +32,7 @@ from .schematic_analysis import (CIRCUIT_ANALYSIS_REPORT, FUNCTIONAL_PARTITION_R
                                  verify_source_connectivity)
 from .schematic_layout import LAYOUT_REPORT, LayoutPlan, plan_schematic_layout
 from .schematic_layout_check import check_layout
+from .schematic_native import render_native_schematic
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_review import REVIEW_REPORT, review_project
@@ -720,8 +721,9 @@ def plan_schematic_geometry(state: State) -> dict:
                                    task=inputs.task, layout_only=inputs.layout_only,
                                    requirements=requirements, proposal=proposal,
                                    round_number=state.get("schematic_draft", 0) + 1,
-                                    feedback=state.get("layout_feedback", []),
-                                    previous=state.get("schematic_layout") if state.get("layout_retry") != "revise_proposal" else None)
+                                   feedback=state.get("layout_feedback", []),
+                                   previous=state.get("schematic_layout") if state.get("layout_retry") != "revise_proposal" else None,
+                                   new_design=inputs.schematic is None)
     return {"schematic_layout": layout, "layout_retry": None,
             "artifacts": {**artifacts, "schematic_layout": LAYOUT_REPORT}}
 
@@ -732,12 +734,18 @@ def edit_schematic_with_ai(state: State) -> dict:
     attempt = state.get("schematic_draft", 0) + 1
     suffix = f"-{attempt:02d}" if state.get("schematic_layout") is not None else ""
     edit_report = f"reports/schematic-edits{suffix}.json"
+    layout = state.get("schematic_layout")
     try:
-        snapshot, summary = edit_schematic(state["schematic_project"], state["snapshot"], inputs.task, state["library"].root,
-                                           state["kicad"].reports, state["agent_backends"]["schematic_design"],
-                                           materials=state["materials"], design_requirements=requirements, design_proposal=proposal,
-                                           layout=state.get("schematic_layout"), feedback=state.get("layout_feedback"),
-                                           layout_only=inputs.layout_only, attempt=attempt)
+        if layout and layout.get("native"):
+            snapshot, summary = render_native_schematic(state["schematic_project"], state["snapshot"], layout,
+                                                        state["circuit_analysis"], state["materials"],
+                                                        inputs.output / edit_report)
+        else:
+            snapshot, summary = edit_schematic(state["schematic_project"], state["snapshot"], inputs.task, state["library"].root,
+                                               state["kicad"].reports, state["agent_backends"]["schematic_design"],
+                                               materials=state["materials"], design_requirements=requirements, design_proposal=proposal,
+                                               layout=layout, feedback=state.get("layout_feedback"),
+                                               layout_only=inputs.layout_only, attempt=attempt)
     except AgentError:
         raise
     except DesignError as error:
@@ -821,7 +829,7 @@ def verify_schematic(state: State) -> dict:
         return {**result, "status": "failed", "failed_stage": "verify_schematic", "reason": reason}
 
     if layout := state.get("schematic_layout"):
-        plan = LayoutPlan.model_validate({key: value for key, value in layout.items() if key != "pin_anchors"})
+        plan = LayoutPlan.model_validate({key: value for key, value in layout.items() if key not in {"pin_anchors", "native"}})
         findings = check_layout(plan, state["schematic_project"], state["snapshot"])
         number = state["schematic_draft"]
         report_path = f"reports/layout-conformance-{number:02d}.json"

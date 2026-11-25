@@ -2,7 +2,7 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from itertools import combinations
-from math import dist, isclose
+from math import ceil, dist, isclose
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -10,10 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, WithJsonSche
 from shapely.geometry import LineString, Point
 
 from .agent_backends import AgentBackend, run_structured
-from .schematic_analysis import CircuitAnalysis, FunctionalPartition
+from .run_runtime import current_runtime
+from .schematic_analysis import CircuitAnalysis, CircuitComponent, FunctionalPartition
 from .schematic_layout_check import pin_pose
 from .schematic_project import SchematicProject, new_sheet_path
-from .spec import AgentError, DesignError
+from .sexp import mm
+from .spec import AgentError, AgentOutputLimit, DesignError
 
 
 LAYOUT_REPORT = "reports/schematic-layout.json"
@@ -249,9 +251,107 @@ def check_routes(sheet: LayoutSheet, anchors: list[PinAnchor], aliases: dict[str
     return [f"{sheet.file}: {problem}" for problem in problems]
 
 
+def sheet_index_size(paper: str) -> tuple[int, int]:
+    width, height = PAPER_MM[paper]
+    return int((width - 25.4) // 86.36), int((height - 53.34) // 27.94)
+
+
+def make_paged_layout(project: SchematicProject, analysis: CircuitAnalysis,
+                      partition: FunctionalPartition, *, spacing: float = 1.0) -> LayoutPlan:
+    """Place imported symbols by module and preserve the approved nets with short labelled leads."""
+    grid = 1.27
+    directions = {0: (1, 0), 90: (0, -1), 180: (-1, 0), 270: (0, 1)}
+    margins = (12.7, 22.86, 406.4, 251.46)
+    by_reference: dict[str, list[CircuitComponent]] = defaultdict(list)
+    routed: list[tuple[LayoutSheet, list[tuple[str, Coordinates, Coordinates, int]]]] = []
+    all_sheets = [LayoutSheet(file=project.primary.as_posix(), paper="A4", orientation="landscape",
+                              blocks=[], wires=[], labels=[], no_connects=[])]
+    for component in analysis.components:
+        by_reference[component.ref].append(component)
+
+    def round_up(distance: float) -> float:
+        return mm(ceil(distance / grid) * grid)
+
+    def extents(part: CircuitComponent) -> tuple[float, float, float, float]:
+        left = right = top = bottom = 6.35
+        origin = LayoutComponent(ref=part.ref, unit=part.unit, at=(0, 0), rotation=0, mirror="none")
+        for pin in part.pins:
+            (x, y), angle = pin_pose(origin, pin.x, pin.y, pin.angle)
+            lead = 5.08 + (min(len(pin.planned_net), 60) * 0.85 + 3.81 if pin.planned_net else 0.0)
+            dx, dy = directions[angle]
+            left, right = max(left, -x - min(dx, 0) * lead), max(right, x + max(dx, 0) * lead)
+            top, bottom = max(top, -y - min(dy, 0) * lead), max(bottom, y + max(dy, 0) * lead)
+        gaps = (left, top + 7.62, right, bottom)
+        return tuple(round_up(value + 2.54 * spacing) for value in gaps)
+
+    for module_index, block in enumerate(partition.blocks, 1):
+        page = 0
+        x0, y0, x1, y1 = margins
+        x, y, row_height = x0, y0, 0.0
+        sheet: LayoutSheet | None = None
+        sheet_block: LayoutBlock | None = None
+        for ref in block.component_refs:
+            for part in by_reference[ref]:
+                left, top, right, bottom = extents(part)
+                width, height = mm(left + right), mm(top + bottom)
+                if width > x1 - x0 or height > y1 - y0:
+                    raise DesignError(f"{part.ref} unit {part.unit} 的符号及网络标签无法放入 A3 图纸")
+                if x + width > x1 + EPSILON:
+                    x, y, row_height = x0, mm(y + row_height), 0.0
+                if sheet is None or y + height > y1 + EPSILON:
+                    x, y, row_height = x0, y0, 0.0
+                    page += 1
+                    filename = f"sheets/module-{module_index:02d}-{page:02d}.kicad_sch"
+                    sheet = LayoutSheet(file=filename, paper="A3", orientation="landscape",
+                                        blocks=[], wires=[], labels=[], no_connects=[])
+                    all_sheets.append(sheet)
+                    routed.append((sheet, []))
+                    # The first placement is assigned below so the block always contains a component.
+                    sheet_block = None
+                pose = LayoutComponent(ref=part.ref, unit=part.unit, at=(mm(x + left), mm(y + top)),
+                                       rotation=0, mirror="none")
+                if sheet_block is None:
+                    sheet_block = LayoutBlock(name=block.name, bounds=(x0, 12.7, x1, y1),
+                                              title_at=(mm(x0 + 2.54), 16.51), components=[pose])
+                    sheet.blocks.append(sheet_block)
+                else:
+                    sheet_block.components.append(pose)
+                x, row_height = mm(x + width), max(row_height, height)
+                for pin in part.pins:
+                    start, angle = pin_pose(pose, pin.x, pin.y, pin.angle)
+                    if pin.planned_net:
+                        dx, dy = directions[angle]
+                        sx, sy = start
+                        end = (mm(round((sx + dx * 5.08) / grid) * grid) if dx else sx,
+                               mm(round((sy + dy * 5.08) / grid) * grid) if dy else sy)
+                        routed[-1][1].append((pin.planned_net, start, end, angle))
+                    elif pin.no_connect:
+                        marker = LayoutNoConnect(at=start)
+                        if marker not in sheet.no_connects:
+                            sheet.no_connects.append(marker)
+
+    usage: dict[str, set[str]] = defaultdict(set)
+    for sheet, leads in routed:
+        for net, _, _, _ in leads:
+            usage[net].add(sheet.file)
+    for sheet, leads in routed:
+        for net, start, end, angle in dict.fromkeys(leads):
+            sheet.wires.append(LayoutWire(net=net, points=[start, end]))
+            sheet.labels.append(LayoutLabel(net=net, name=net,
+                                           kind="global_label" if len(usage[net]) > 1 else "label",
+                                           at=end, rotation=angle))
+    for paper in ("A4", "A3", "A2", "A1", "A0"):
+        columns, rows = sheet_index_size(paper)
+        if len(routed) <= columns * rows:
+            all_sheets[0].paper = paper
+            break
+    return LayoutPlan(grid_mm=grid, min_clearance_mm=1.27, sheets=all_sheets)
+
+
 def plan_schematic_layout(project: SchematicProject, analysis: CircuitAnalysis, partition: FunctionalPartition, *,
                           backend: AgentBackend, reports: Path, task: str, requirements: str, proposal: str,
-                          layout_only: bool, round_number: int, feedback: list[str], previous: dict | None) -> dict:
+                          layout_only: bool, round_number: int, feedback: list[str], previous: dict | None,
+                          new_design: bool = False) -> dict:
     calls = reports / "layout-plans"
     calls.mkdir(exist_ok=True)
     context = {"project": project.name, "primary_file": project.primary.as_posix(), "task": task,
@@ -287,6 +387,23 @@ existing schematic data as the electrical source, and address the visual feedbac
 Return the structured layout only. Do not write files or modify electrical design.
 
 """
+    def save(plan: LayoutPlan, *, native: bool = False) -> dict:
+        anchors = validate_layout(plan, project, analysis, partition, layout_only=layout_only)
+        payload = plan.model_dump(mode="json")
+        payload["pin_anchors"] = [asdict(pin) for pin in anchors]
+        if native:
+            payload["native"] = True
+        (project.output / LAYOUT_REPORT).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return payload
+
+    def paged() -> dict:
+        if runtime := current_runtime.get():
+            runtime.event("tool", "规划原理图功能页", "按已核验的实体器件引脚和网络分配功能页并排布短引线。")
+        return save(make_paged_layout(project, analysis, partition,
+                                      spacing=1.0 + (round_number - 1) * 0.5), native=True)
+
+    if new_design and sum(len(part.pins) for part in analysis.components) > 180:
+        return paged()
     for attempt in range(1, 4):
         stem = f"round-{round_number:02d}-candidate-{attempt:02d}"
         plan = None
@@ -294,15 +411,15 @@ Return the structured layout only. Do not write files or modify electrical desig
             plan = run_structured(backend, prompt + json.dumps(context, ensure_ascii=False), LayoutPlan,
                                   cwd=project.output, schema=calls / "schema.json",
                                   response_file=calls / f"{stem}.json", log=calls / f"{stem}.log")
-            anchors = validate_layout(plan, project, analysis, partition, layout_only=layout_only)
+            return save(plan)
+        except AgentOutputLimit:
+            if new_design:
+                return paged()
+            raise
         except AgentError:
             raise
         except (DesignError, ValidationError) as error:
             (calls / f"{stem}-validation.txt").write_text(str(error), encoding="utf-8")
             context.update(validation_feedback=str(error), rejected_candidate=plan.model_dump(mode="json") if plan else None)
             continue
-        payload = plan.model_dump(mode="json")
-        payload["pin_anchors"] = [asdict(pin) for pin in anchors]
-        (project.output / LAYOUT_REPORT).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return payload
     raise DesignError(f"三次布局候选均未通过校验，见 {calls.relative_to(project.output).as_posix()}")

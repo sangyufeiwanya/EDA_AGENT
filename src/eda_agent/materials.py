@@ -144,6 +144,25 @@ class MaterialLibrary:
                 code, symbol_path, footprint_path, revised_library, revised_footprint,
             )
             symbol, footprint = revised_symbol, revised_footprint
+        elif (revised_symbol := revise_two_terminal_resistor(symbol, footprint)) is not None:
+            raw_directory = self.output / "libraries" / "raw"
+            raw_directory.mkdir(exist_ok=True)
+            raw_symbol = raw_directory / symbol_path.name
+            raw_symbol.write_bytes(symbol_path.read_bytes())
+            sexp.write(symbol_path, [revised_symbol if item is symbol else item for item in symbol_library])
+            revision = f"reports/lcsc-{code}-revision.json"
+            record = {
+                "lcsc_part": code, "mpn": mpn, "lcsc_catalog": fields.get("Datasheet"),
+                "changes": ["将立创双端电阻符号的输入型引脚更正为无源引脚。保留引脚编号、位置、形状及原始封装。"],
+                "raw_symbol": raw_symbol.relative_to(self.output).as_posix(),
+                "raw_symbol_sha256": sha256(raw_symbol.read_bytes()).hexdigest(),
+                "reviewed_symbol": symbol_path.relative_to(self.output).as_posix(),
+                "reviewed_symbol_sha256": sha256(symbol_path.read_bytes()).hexdigest(),
+                "footprint": footprint_path.relative_to(self.output).as_posix(),
+                "footprint_sha256": sha256(footprint_path.read_bytes()).hexdigest(),
+            }
+            (self.output / revision).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            symbol = revised_symbol
         return ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path,
                             footprint_signature(footprint), revision)
 
@@ -283,6 +302,27 @@ class MaterialLibrary:
             raise DesignError(f"封装记录的立创商城料号为 {code}")
         if footprint_signature(footprint) != part.footprint_geometry:
             raise DesignError(f"封装的图形或焊盘与 {part.code} 的导入结果不一致")
+
+
+def revise_two_terminal_resistor(symbol: list, footprint: list) -> list | None:
+    fields = properties(symbol)
+    if fields.get("Reference") != "R" or fields.get("ki_keywords") != "Resistors":
+        return None
+
+    def pins(definition: list) -> list[list]:
+        return [pin for unit in sexp.children(definition, "symbol") for pin in sexp.children(unit, "pin")]
+
+    imported = pins(symbol)
+    types = {str(pin[1]) for pin in imported}
+    pin_numbers = [(sexp.child(pin, "number") or [None, None])[1] for pin in imported]
+    pad_numbers = [pad[1] for pad in sexp.children(footprint, "pad") if pad[1]]
+    if (types not in ({"input"}, {"input", "passive"}) or len(pin_numbers) != 2 or set(pin_numbers) != {"1", "2"}
+            or len(pad_numbers) != 2 or set(pad_numbers) != {"1", "2"}):
+        return None
+    corrected = deepcopy(symbol)
+    for pin in pins(corrected):
+        pin[1] = sexp.Symbol("passive")
+    return corrected
 
 
 def revise_stm32f103c8_library(symbol: list, footprint: list) -> tuple[list, list]:

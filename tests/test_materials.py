@@ -8,7 +8,7 @@ from unittest.mock import patch
 from eda_agent import sexp
 from eda_agent.library import Library
 from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES,
-                                 revise_stm32f103c8_library)
+                                 revise_stm32f103c8_library, revise_two_terminal_resistor)
 from eda_agent.schematic import blank_schematic, parse_schematic
 from eda_agent.spec import DesignError
 
@@ -20,6 +20,20 @@ def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
 
 
 class MaterialTests(unittest.TestCase):
+    def test_resistor_pin_role_revision_preserves_geometry_and_skips_nonresistors(self):
+        part = sexp.node("symbol", "resistor", sexp.node("property", "Reference", "R"),
+                         sexp.node("property", "ki_keywords", "Resistors"),
+                         sexp.node("symbol", "resistor_1_1", pin(1, "1", "input"), pin(2, "2", "input")))
+        package = sexp.node("footprint", "R0603", sexp.node("pad", "1"), sexp.node("pad", "2"))
+        corrected = revise_two_terminal_resistor(part, package)
+        source_pins = sexp.children(sexp.child(part, "symbol"), "pin")
+        result_pins = sexp.children(sexp.child(corrected, "symbol"), "pin")
+        self.assertEqual([str(item[1]) for item in source_pins], ["input", "input"])
+        self.assertEqual([str(item[1]) for item in result_pins], ["passive", "passive"])
+        self.assertEqual([item[2:] for item in result_pins], [item[2:] for item in source_pins])
+        package.append(sexp.node("pad", "3"))
+        self.assertIsNone(revise_two_terminal_resistor(part, package))
+
     def test_schematic_import_retries_transient_error_without_fetching_3d(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
