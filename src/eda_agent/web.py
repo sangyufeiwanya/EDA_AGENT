@@ -648,7 +648,7 @@ class JobManager:
             return job
 
     def retry(self, job_id: str, stage: str, *, resume: bool = False,
-              requirements_candidate: Any = None) -> Job:
+              requirements_candidate: Any = None, agent_config: Path | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -659,6 +659,9 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=Path(next_output_path(previous.output, "retry")), approve=None)
+            if agent_config is not None:
+                read_config(agent_config)
+                request = replace(request, agent_config=agent_config)
             if requirements_candidate is not None:
                 if stage != "write_design_requirements" or not request.task:
                     raise DesignError("只有设计需求阶段可以提交工程修订稿")
@@ -878,7 +881,9 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                         updated = self.manager.control(job.id, _text(payload, "action"))
                     else:
                         updated = self.manager.retry(job.id, _text(payload, "stage"),
-                                                     requirements_candidate=payload.get("requirements_candidate"))
+                                                     requirements_candidate=payload.get("requirements_candidate"),
+                                                     agent_config=_optional_path(payload, "agent_config", kind="file",
+                                                                                 label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)
                 if method == "DELETE" and match[2] is None:
                     self._require_token()
