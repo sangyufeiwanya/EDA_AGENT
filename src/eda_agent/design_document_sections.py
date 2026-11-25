@@ -22,7 +22,13 @@ Draft the circuit board design requirements from the original task and the speci
 Write in Chinese, using plain text fields. Put the purpose and scope in the overview sections and record
 verifiable requirements in items. Include the project deliverables and engineering acceptance criteria.
 Distinguish user facts, workflow defaults, explicitly selected assumptions and open questions. Never present
-an assumption as a user specification. Do not silently expand scope or write files. Supply an unnumbered
+an assumption as a user specification. Preserve explicit timing semantics: parallel or synchronous sampling
+requires a common acquisition event with a verifiable inter-channel timing bound. Serial readout after capture
+is compatible with this requirement. Distinguish required board-level interfaces from peripherals built into
+the named controller. Only assert the latter when supported by manufacturer data for the specified family or
+variant. Allow external circuits to meet the board-level requirements where appropriate. Keep the channel
+count, gain states, reset state and interface behavior consistent with the other chapters and shared framework.
+Do not silently expand scope or write files. Supply an unnumbered
 name for every item; the program assigns REQ numbers. For each performance item, supply a short functional
 object in function, such as 供电, 输入量程, 精度 or 采样, and a specific parameter in name.
 Leave specialized engineering-bound fields empty unless the workflow marks them as required.
@@ -32,7 +38,9 @@ REQUIREMENTS_CRITERIA = """
 Check that every requested function and constraint is covered, each requirement is unambiguous and verifiable,
 and power, mechanical and environmental conditions are addressed at the level needed for the specific task.
 Flag assumed or contradictory requirements, invented specifications and material gaps that would prevent
-safe and correct design. An explicit open question can remain only if it leaves the current scope verifiable.
+safe and correct design. Check that proposed sampling timing preserves requested parallel acquisition and that
+interface counts do not depend on unverified integrated peripherals. An explicit open question can remain only
+if it leaves the current scope verifiable.
 Assess adequacy against this outline:
 """ + REQUIREMENTS_OUTLINE
 
