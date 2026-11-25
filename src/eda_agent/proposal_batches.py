@@ -126,7 +126,8 @@ def _source_inventory(xml: str | None) -> tuple[set[str], dict[str, list[dict]]]
     return refs, nets
 
 
-def _validate_outline(outline: ProposalOutline, required: dict, source_refs: set[str], layout_only: bool) -> None:
+def _validate_outline(outline: ProposalOutline, required: dict, source_refs: set[str], source_nets: dict,
+                      layout_only: bool) -> None:
     modules = [scope.name for scope in outline.modules]
     assigned = [ref for scope in outline.modules for ref in scope.source_refs]
     nets = [net.name for net in outline.shared_nets]
@@ -140,6 +141,10 @@ def _validate_outline(outline: ProposalOutline, required: dict, source_refs: set
         raise DesignError("方案提纲引用了未批准的需求编号")
     if any(set(net.modules) - set(modules) or len(set(net.modules)) != len(net.modules) for net in outline.shared_nets):
         raise DesignError("跨模块网络必须使用已定义且不同的模块名称")
+    grouped = [name for name in nets if name not in source_nets and
+               re.search(r"\.\.|…|(?:^|_)(?:H/L|L/H|TX[/_]RX|RX[/_]TX)$", name, re.IGNORECASE)]
+    if grouped:
+        raise DesignError(f"跨模块网名必须逐根导体定义，不能合并范围、差分对或收发线：{'、'.join(grouped)}")
 
 
 def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict,
@@ -147,6 +152,7 @@ def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str
     select = ("\n\nSelect every physical part for the assigned module and describe the circuit, key calculations "
               "and placement needs. Use exact orderable models, LCSC numbers and applicable manufacturer evidence. "
               "Reuse researched parts when their complete specifications match. Respect designator ownership. "
+              "For repeated identical parts, verify each orderable model only once and reuse its evidence. "
               "Do not enumerate nets, pin maps, or requirement coverage in this response.")
     try:
         return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title)
@@ -194,21 +200,43 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
     prior_parts = {part["ref"]: part for part in previous.get("components", [])}
     prior_modules = {module["name"]: module for module in previous.get("modules", [])}
     compact = compact_drafting_agent(author)
-    plan = calls.call(compact, ProposalOutline, "draft", instructions + f"""
+    framework_prompt = instructions + f"""
 
 Step 1 of 3. Write only a concise proposal framework in Chinese. Use at most {FRAMEWORK_TEXT_LIMIT}
 characters of prose across the summary, module names/scopes and shared-net purposes. Split the board into
-coherent functional chapters that different authors can design independently. Define shared physical net
-names and exact participating chapters, including power/ground. Assign source designators to their modules.
+coherent physical circuit chapters that different authors can design independently. Give each physical
+function one owner and define the shared architecture of repeated channels before assigning their banks.
+Library sourcing, document coverage and final checks are board-wide obligations handled by the relevant
+circuit chapters and the final compilation. Create a circuit chapter only when it owns physical parts.
+For each shared electrical conductor, declare one exact KiCad net name, its direction or electrical role,
+and exactly the chapters that own a physical endpoint. Include power and ground. List each independent
+channel separately (e.g. AIN_CH01, AIN_CH02), each bus clock/data/select/interrupt separately, and each
+differential H and L conductor separately. Put each independent output on its own net unless the agreed
+topology specifically allows them to share. Use a test point chapter as a participant only for an actual
+test point component on that conductor. Use short net purposes. Preserve existing net names as supplied.
 Preserve stable module names and scope of prior work where applicable. Assign approved requirement IDs as
 relevant. Include fixed_new_refs only for new designators explicitly fixed by the input or approved
 requirements. Do not select components, detail electrical calculations, enumerate pins or draft full sections.
-""", {**board, "framework_max_chars": FRAMEWORK_TEXT_LIMIT,
-       "approved_requirement_items": required,
-       "source_refs": sorted(source_refs), "previous_modules": {
-           name: module["component_refs"] for name, module in prior_modules.items()
-       }}, part="framework", title=f"起草步骤 1/3 · 方案框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）")
-    _validate_outline(plan, required, source_refs, bool(context["layout_only"]))
+"""
+    framework_context = {**board, "framework_max_chars": FRAMEWORK_TEXT_LIMIT,
+                         "approved_requirement_items": required, "source_refs": sorted(source_refs),
+                         "existing_shared_net_names": sorted(name for name, pins in source_nets.items()
+                                                             if len({pin["ref"] for pin in pins}) > 1),
+                         "previous_modules": {name: module["component_refs"] for name, module in prior_modules.items()}}
+    framework_title = f"起草步骤 1/3 · 方案框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）"
+    plan = calls.call(compact, ProposalOutline, "draft", framework_prompt, framework_context,
+                      part="framework", title=framework_title)
+    layout_only = bool(context["layout_only"])
+    try:
+        _validate_outline(plan, required, source_refs, source_nets, layout_only)
+    except DesignError as error:
+        calls.notify(f"{framework_title} · 修正接口定义 · {error}")
+        plan = calls.call(compact, ProposalOutline, "draft", framework_prompt +
+                          "Correct the reported framework problem and preserve the verified content.\n",
+                          {**framework_context, "framework_issue": str(error),
+                           "previous_framework": plan.model_dump(mode="json")},
+                          part="framework-repair", title=f"{framework_title} · 修正接口定义")
+        _validate_outline(plan, required, source_refs, source_nets, layout_only)
 
     scopes = plan.modules
     shared_nets = {net.name: set(net.modules) for net in plan.shared_nets}

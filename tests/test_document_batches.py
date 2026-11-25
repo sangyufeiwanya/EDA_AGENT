@@ -448,9 +448,14 @@ class DocumentBatchTests(unittest.TestCase):
             payload = json.loads(prompt.rsplit("\n\n", 1)[1])
             if model.__name__ == "ProposalOutline":
                 self.assertEqual(payload["framework_max_chars"], FRAMEWORK_TEXT_LIMIT)
+                if "framework_issue" in payload:
+                    self.assertIn("SIGNAL_CH1..CH16、CAN1_H/L、CAN1_TX_RX", payload["framework_issue"])
+                    names = ["SIGNAL"]
+                else:
+                    names = ["SIGNAL_CH1..CH16", "CAN1_H/L", "CAN1_TX_RX"]
                 return model(summary="电路框架", modules=[
                     {"name": scope, "scope": "功能", "requirement_ids": ["REQ-01"]} for scope in ("A", "B")
-                ], shared_nets=[{"name": "SIGNAL", "purpose": "接口", "modules": ["A", "B"]}])
+                ], shared_nets=[{"name": name, "purpose": "接口", "modules": ["A", "B"]} for name in names])
             if model.__name__ == "ModuleSelection":
                 self.assertIn(1 if payload["assigned_module"]["name"] == "A" else 2,
                               payload["new_reference_numbers"]["examples"])
@@ -495,8 +500,9 @@ class DocumentBatchTests(unittest.TestCase):
             calls = DocumentRound(root, root, "文档第 1/10 轮", None, False)
             with patch("eda_agent.document_review.run_structured", side_effect=respond):
                 proposal = draft_proposal(calls, self.backend, "draft", context)
-                self.assertEqual(len(labels), 7)
+                self.assertEqual(len(labels), 8)
                 self.assertIn("起草步骤 1/3", labels[0])
+                self.assertIn("修正接口定义", labels[1])
                 self.assertIn("需求覆盖", labels[-2])
                 self.assertIn("起草步骤 3/3", labels[-1])
                 self.assertEqual([pin.ref for pin in proposal.critical_connections[0].endpoints], ["R1", "C2"])
