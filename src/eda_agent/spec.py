@@ -14,6 +14,10 @@ class AgentError(DesignError):
     pass
 
 
+class AgentUnavailable(AgentError):
+    pass
+
+
 class AgentOutputLimit(AgentError):
     pass
 

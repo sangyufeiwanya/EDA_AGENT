@@ -11,7 +11,7 @@ from .document_review import DocumentRound
 from .materials import MaterialLibrary
 from .schematic_ai import TextEdit, apply_edits
 from .schematic_project import SchematicProject, SchematicSnapshot, SheetPage
-from .spec import AgentError, DesignError
+from .spec import AgentError, AgentUnavailable, DesignError
 
 
 REVIEW_REPORT = "reports/schematic-review.json"
@@ -207,6 +207,8 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
                                                  ReviewResponse, cwd=project.output,
                                                  schema=calls / "review-schema.json", response_file=response_file, log=log)
                         break
+                    except AgentUnavailable:
+                        raise
                     except AgentError:
                         if review_attempt == 2:
                             raise

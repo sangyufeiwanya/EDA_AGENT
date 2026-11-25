@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .agent_stream import AttemptInterrupted, run_streaming
 from .run_runtime import current_batch_stop, current_runtime
-from .spec import AgentError, AgentOutputLimit, DesignError
+from .spec import AgentError, AgentOutputLimit, AgentUnavailable, DesignError
 
 
 Response = TypeVar("Response", bound=BaseModel)
@@ -89,6 +89,9 @@ class AgentBackend(ABC):
     def reached_output_limit(self, stdout: bytes, stderr: bytes) -> bool:
         return False
 
+    def unavailable_reason(self, stdout: bytes, stderr: bytes) -> str | None:
+        return None
+
 
 def _json_events(lines):
     for line in lines:
@@ -101,6 +104,7 @@ def _json_events(lines):
 
 
 _OUTPUT_LIMIT = re.compile(r"output token limit|max[_ ]output[_ ]tokens|max[_ ]tokens", re.IGNORECASE)
+_CREDITS_EXHAUSTED = re.compile(r"\bout of credits\b|\binsufficient_quota\b", re.IGNORECASE)
 
 
 class CodexCLI(AgentBackend):
@@ -131,6 +135,14 @@ class CodexCLI(AgentBackend):
         output = stdout.decode("utf-8-sig", errors="replace")
         return any(_OUTPUT_LIMIT.search(str(event.get("error") or event.get("message") or ""))
                    for event in _json_events(output.splitlines()) if event.get("type") in {"error", "turn.failed"})
+
+    def unavailable_reason(self, stdout: bytes, stderr: bytes) -> str | None:
+        output = stdout.decode("utf-8-sig", errors="replace")
+        messages = (str(event.get("error") or event.get("message") or "")
+                    for event in _json_events(output.splitlines()) if event.get("type") in {"error", "turn.failed"})
+        if any(map(_CREDITS_EXHAUSTED.search, messages)) or _CREDITS_EXHAUSTED.search(stderr.decode("utf-8", "replace")):
+            return "工作区模型额度已耗尽"
+        return None
 
 
 @dataclass(frozen=True)
@@ -418,6 +430,9 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             command = [argument for argument in command if argument != QODER_PARTIAL_MESSAGES]
             progress(f"{backend.name} 当前版本使用整段消息输出，继续本次调用")
             continue
+        if result.returncode and (unavailable := backend.unavailable_reason(result.stdout, result.stderr)):
+            progress(f"{attempt}中止 · {unavailable}")
+            raise AgentUnavailable(f"{backend.name} {unavailable}，见 {log_name}")
         if backend.reached_output_limit(result.stdout, result.stderr):
             progress(f"{attempt}触及模型输出上限")
             raise AgentOutputLimit(f"{backend.name} 达到模型输出上限。详见 {log_name}")

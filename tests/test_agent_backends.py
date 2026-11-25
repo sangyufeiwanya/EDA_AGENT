@@ -8,11 +8,11 @@ from unittest.mock import Mock, patch
 
 from pydantic import BaseModel
 
-from eda_agent.agent_backends import (AgentBackend, DEFAULT_TIMEOUT, QoderCLI, extract_json_object,
+from eda_agent.agent_backends import (AgentBackend, CodexCLI, DEFAULT_TIMEOUT, QoderCLI, extract_json_object,
                                       load_stage_backends, read_config, run_structured)
 from eda_agent.document_review import RequirementsDraft, draft_and_review
 from eda_agent.run_runtime import RunRuntime, current_runtime
-from eda_agent.spec import AgentError, DesignError
+from eda_agent.spec import AgentError, AgentUnavailable, DesignError
 
 
 class Answer(BaseModel):
@@ -20,6 +20,20 @@ class Answer(BaseModel):
 
 
 class BackendResponseTests(unittest.TestCase):
+    def test_codex_credit_exhaustion_does_not_consume_retries(self):
+        stdout = (b'{"type":"error","message":"Your workspace is out of credits."}\n'
+                  b'{"type":"turn.failed","error":{"message":"Your workspace is out of credits."}}\n')
+        backend = CodexCLI(("codex",), None, max_retries=10)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = subprocess.CompletedProcess([], 1, stdout, b"")
+            with patch("eda_agent.agent_backends.subprocess.run", return_value=result) as call:
+                with self.assertRaisesRegex(AgentUnavailable, "工作区模型额度已耗尽"):
+                    run_structured(backend, "validate", Answer, cwd=root, schema=root / "schema.json",
+                                   response_file=root / "answer.json", log=root / "review.log")
+            call.assert_called_once()
+            self.assertIn(b"out of credits", (root / "review.log").read_bytes())
+
     def test_malformed_outer_json_is_never_replaced_with_a_child_object(self):
         malformed = '{"items": [{"category": "功能需求"}}, {"category": "性能需求"}]}'
         self.assertEqual(extract_json_object(malformed), malformed)
