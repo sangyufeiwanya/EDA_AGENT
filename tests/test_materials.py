@@ -38,7 +38,8 @@ class MaterialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             (root / "reports").mkdir()
-            materials = MaterialLibrary(root, Library(root, None), include_3d=False)
+            cache = root / "cache"
+            materials = MaterialLibrary(root, Library(root, None), include_3d=False, cache_dir=cache)
             commands = []
 
             def export(args, **kwargs):
@@ -68,6 +69,14 @@ class MaterialTests(unittest.TestCase):
             self.assertIn("--overwrite", commands[2])
             self.assertIn("[Attempt 3: 退出码 0]",
                           (root / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
+            resumed = root / "resumed"
+            (resumed / "reports").mkdir(parents=True)
+            reused = MaterialLibrary(resumed, Library(root, None), include_3d=False, cache_dir=cache)
+            with patch("eda_agent.materials.subprocess.run") as download:
+                self.assertEqual(reused.import_part("C1234").mpn, "part")
+                download.assert_not_called()
+            self.assertIn("Reuse verified easyeda2kicad export",
+                          (resumed / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
 
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(

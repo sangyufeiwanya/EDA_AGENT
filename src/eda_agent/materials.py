@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
 
@@ -98,10 +99,12 @@ class ImportedPart:
 
 
 class MaterialLibrary:
-    def __init__(self, output: Path, library: Library, *, include_3d: bool = True):
+    def __init__(self, output: Path, library: Library, *, include_3d: bool = True, cache_dir: Path | None = None):
         self.output = output
         self.library = library
         self.include_3d = include_3d
+        cache = cache_dir or os.environ.get("EDA_LCSC_CACHE")
+        self.cache_dir = Path(cache).resolve() if not include_3d and cache else None
         self.parts: dict[str, ImportedPart] = {}
         self.errors: dict[str, str] = {}
         self._import_locks = {}
@@ -124,6 +127,59 @@ class MaterialLibrary:
                     raise DesignError(message) from error
             return self.parts[code]
 
+    @staticmethod
+    def _cached_library_evidence(code: str, record: dict) -> tuple[str, str, str]:
+        symbol, footprint = record["symbol"], record["footprint"]
+        name = record["footprint_file"]
+        if (not all(isinstance(value, str) for value in (symbol, footprint, name))
+                or record["lcsc_part"] != code or Path(name).name != name or not name.endswith(".kicad_mod")
+                or sha256(symbol.encode("utf-8")).hexdigest() != record["symbol_sha256"]
+                or sha256(footprint.encode("utf-8")).hexdigest() != record["footprint_sha256"]):
+            raise ValueError("cache entry does not match the requested LCSC export")
+        symbols = [properties(item) for item in sexp.children(sexp.parse(symbol), "symbol")]
+        if (sum(fields.get(LCSC_FIELD) == code and fields.get("Footprint") == f"lcsc_{code}:{Path(name).stem}"
+                for fields in symbols) != 1 or properties(sexp.parse(footprint)).get(LCSC_FIELD) != code):
+            raise ValueError("cache entry contains a different symbol or footprint")
+        return symbol, footprint, name
+
+    def _copy_schematic_cache(self, code: str, base: Path, transcript) -> bool:
+        if self.cache_dir is None:
+            return False
+        try:
+            record = json.loads((self.cache_dir / f"{code}.json").read_text(encoding="utf-8"))
+            symbol, footprint, name = self._cached_library_evidence(code, record)
+            base.with_suffix(".kicad_sym").write_text(symbol, encoding="utf-8")
+            folder = base.with_suffix(".pretty")
+            folder.mkdir(exist_ok=True)
+            (folder / name).write_text(footprint, encoding="utf-8")
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ExpectClosingBracket, ExpectNothing):
+            return False
+        transcript.write(f"\n[Reuse verified easyeda2kicad export: {code}]\n".encode("utf-8"))
+        return True
+
+    def cache_schematic_export(self, code: str, symbol_path: Path, footprint_path: Path) -> None:
+        if self.cache_dir is None:
+            return
+        destination = self.cache_dir / f"{code}.json"
+        pending = destination.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            symbol = symbol_path.read_text(encoding="utf-8")
+            footprint = footprint_path.read_text(encoding="utf-8")
+            record = {"lcsc_part": code, "symbol": symbol, "footprint": footprint, "footprint_file": footprint_path.name,
+                      "symbol_sha256": sha256(symbol.encode("utf-8")).hexdigest(),
+                      "footprint_sha256": sha256(footprint.encode("utf-8")).hexdigest()}
+            self._cached_library_evidence(code, record)
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            pending.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            pending.replace(destination)
+        except (OSError, ValueError, TypeError, IndexError, ExpectClosingBracket, ExpectNothing):
+            pass
+        finally:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def export_part(self, code: str) -> ImportedPart:
         folder = self.output / "libraries"
         if code == "C8734":
@@ -137,12 +193,16 @@ class MaterialLibrary:
         runtime = current_runtime.get()
         symbol_path = base.with_suffix(".kicad_sym")
         with log.open("wb") as transcript:
-            for attempt in range(1, 4):
+            cached = self._copy_schematic_cache(code, base, transcript)
+            if cached and runtime:
+                runtime.event("tool_result", f"导入立创器件 {code} · 复用校验通过的导出缓存", f"reports/{log.name}")
+            attempts = () if cached else range(1, 4)
+            for attempt in attempts:
                 if runtime:
                     runtime.wait_if_paused()
                     runtime.event("tool", f"导入立创器件 {code} · 第 {attempt} 次", f"reports/{log.name}")
                 # An aborted export may have already written this code's symbol. Refresh it together with its footprint.
-                args = [*command, "--overwrite"] if attempt > 1 and symbol_path.is_file() else command
+                args = [*command, "--overwrite"] if symbol_path.is_file() else command
                 try:
                     result = subprocess.run(args, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                             timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
@@ -178,6 +238,8 @@ class MaterialLibrary:
         if nickname != base.name or properties(footprint).get(LCSC_FIELD) != code or not mpn:
             raise DesignError("导出符号、封装或型号与料号不一致")
         footprint = self.library.read_footprint(footprint_path)
+        if not cached:
+            self.cache_schematic_export(code, symbol_path, footprint_path)
         revision = None
         if code == "C8734":
             if mpn != "STM32F103C8T6" or name != "LQFP-48_L7.0-W7.0-P0.50-LS9.0-BL":
