@@ -343,8 +343,10 @@ def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str
     inline = inline_evidence and len(rendered_text) <= 2 * REVIEW_BATCH_CHARS
     if inline or len(rendered_text) <= REVIEW_BATCH_CHARS:
         try:
-            primary = (replace(compact_drafting_agent(reviewer), read_workspace=False)
-                       if inline and isinstance(reviewer, QoderCLI) else reviewer)
+            primary = reviewer
+            if inline and isinstance(reviewer, QoderCLI):
+                primary = replace(compact_drafting_agent(reviewer), read_workspace=False,
+                                  thinking_mode="disabled" if reviewer.model == "Fast" else reviewer.thinking_mode)
             evidence_note = ("\n\nThe complete current rendered draft and its source input are embedded below. "
                              "Use these as your evidence for all findings.") if inline else ""
             return calls.call(primary, DocumentVerdict, "review", instructions + evidence_note,

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
@@ -132,6 +133,7 @@ class DocumentBatchTests(unittest.TestCase):
 
         def reject(_backend, prompt, model, **kwargs):
             self.assertFalse(_backend.read_workspace)
+            self.assertEqual(_backend.thinking_mode, "disabled")
             self.assertIn("独立审核", kwargs["label"])
             self.assertIn(supplied.overview, prompt)
             return model(verdict="revise", findings=[{"location": "REQ-01", "issue": "时序缺失", "correction": "补齐"}])
@@ -140,7 +142,8 @@ class DocumentBatchTests(unittest.TestCase):
             root = Path(folder)
             with patch("eda_agent.document_review.run_structured", side_effect=reject) as reviewer:
                 draft, report, _ = draft_and_review(root, "design_requirements.md", RequirementsDraft,
-                                                     author=self.backend, reviewer=self.backend, draft_instructions="草稿",
+                                                     author=self.backend, reviewer=replace(self.backend, model="Fast"),
+                                                     draft_instructions="草稿",
                                                      review_criteria="审核", context={}, render=render, max_rounds=1,
                                                      initial_draft=supplied)
             self.assertIsNone(draft)

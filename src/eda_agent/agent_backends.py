@@ -149,6 +149,7 @@ class CodexCLI(AgentBackend):
 class QoderCLI(AgentBackend):
     thinking_budget: int | None = None
     read_workspace: bool = True
+    thinking_mode: Literal["disabled"] | None = None
     name = "qodercli"
     executable_env = "EDA_QODER_CLI"
     windows_executables = ("qodercli.exe", "qoder.exe", "qodercli.cmd", "qoder.cmd")
@@ -168,7 +169,9 @@ class QoderCLI(AgentBackend):
             command.append(QODER_PARTIAL_MESSAGES)
         if self.material_research:
             command.extend(["--allowed-tools", "WebSearch,WebFetch"])
-        if self.thinking_budget is not None:
+        if self.thinking_mode is not None:
+            command.extend(["--thinking", self.thinking_mode])
+        elif self.thinking_budget is not None:
             command.extend(["--thinking-budget", str(self.thinking_budget)])
         if self.model:
             command.extend(["--model", self.model])
