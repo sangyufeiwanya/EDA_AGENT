@@ -22,7 +22,7 @@ class RequirementOutlineItem(RequirementKey):
 
 class RequirementChapter(PlanRecord):
     title: Text = Field(max_length=60)
-    scope: Text = Field(max_length=120)
+    scope: Text
     previous_ids: list[Text] = Field(default_factory=list)
     entries: list[RequirementOutlineItem] = Field(default_factory=list)
 
@@ -44,6 +44,8 @@ class RequirementOutline(RequirementsOverview):
             text.extend((chapter.title, chapter.scope))
             text.extend(value for item in chapter.entries for value in (item.name, item.intent))
         check_framework_length(text)
+        if self.low_current_input and (issue := self.low_current_input.validation_issue(self.overview)):
+            raise ValueError(issue)
         return self
 
 
@@ -233,6 +235,8 @@ Step 3 of 3. Write only a concise integrated purpose and overview in Chinese. Re
 engineering bounds. In resolved_questions return the numbers of existing questions actually resolved by the
 chapter evidence. Leave genuine blockers open; put newly discovered blockers in new_questions. At autonomy
 level 3, explain defensible choices already supported by the chapters without inventing missing evidence.
+An unspecified preference such as sample rate is resolved when the chapters define a realistic design
+assumption, its operating limits and a measurable verification for the requested design scope.
 """
     try:
         synthesis = calls.call(compact, RequirementsSynthesis, "draft", summary_instructions + """

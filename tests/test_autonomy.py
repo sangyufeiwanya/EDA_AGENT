@@ -159,7 +159,7 @@ class FullyAutonomousTests(unittest.TestCase):
             })
             ready = RequirementsDraft.model_validate({
                 **inconsistent.model_dump(), "low_current_input": {**inconsistent.low_current_input.model_dump(),
-                                                                    "min_source_resistance_mohm": 1},
+                                                                     "min_source_resistance_megohms": 1},
             })
             approve = DocumentVerdict(verdict="approved", findings=[])
             state = {"inputs": RunInputs("demo", output, task="24V供电，采集100 nA信号", autonomy=3),

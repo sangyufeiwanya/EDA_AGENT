@@ -338,6 +338,24 @@ class DocumentBatchTests(unittest.TestCase):
                 for i in range(FRAMEWORK_TEXT_LIMIT // 150 + 1)
             ])
 
+    def test_requirement_framework_checks_source_resistance_units_before_chapter_calls(self):
+        frame = {
+            "purpose": "采样", "overview": "采集电流", "open_questions": [],
+            "chapters": [{"title": "输入", "scope": "采样和验收" * 30, "entries": [
+                {"category": "性能需求", "name": "输入", "intent": "误差边界"},
+            ]}],
+        }
+        bounds = {"max_burden_mv": 5, "allocated_source_error_na": 1}
+        with self.assertRaisesRegex(ValidationError, "500 nA"):
+            RequirementOutline(**frame, low_current_input={**bounds, "min_source_resistance_mohm": 1e7,
+                                                           "basis": "取源内阻下限 10 kΩ"})
+        with self.assertRaisesRegex(ValidationError, "500 nA，超过分配"):
+            RequirementOutline(**frame, low_current_input={**bounds, "min_source_resistance_megohms": 0.01,
+                                                           "basis": "取源内阻下限 10 kΩ"})
+        valid = RequirementOutline(**frame, low_current_input={**bounds, "min_source_resistance_megohms": 5,
+                                                               "basis": "取源内阻下限 5 MΩ"})
+        self.assertEqual(valid.low_current_input.source_error_na, 1)
+
     def test_extra_chapter_rows_are_ignored_and_only_missing_ids_are_rewritten(self):
         repaired_ids = []
         logs = []

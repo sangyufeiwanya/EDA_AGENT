@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 import shutil
 from collections import deque
@@ -10,7 +11,7 @@ from pathlib import Path
 from threading import Event
 from typing import Callable, Iterable, Literal, Sequence, TypeVar
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import AliasChoices, Field, ValidationError, field_validator, model_validator
 
 from .agent_backends import (DEFAULT_DOCUMENT_ROUNDS, DEFAULT_MAX_PARALLEL_AGENTS, AgentBackend, QoderCLI, run_structured)
 from .design_plan import PlanRecord, Text
@@ -89,20 +90,49 @@ class RequirementItem(RequirementKey):
     function: Text | None = None
 
 
+_SOURCE_RESISTANCE_FLOOR = re.compile(
+    r"(?:源(?:的)?(?:最小)?(?:直流)?(?:内阻|并联电阻|输出阻抗|电阻|阻抗)|(?:传感器)?最小(?:直流)?并联电阻)"
+    r"\s*(?:[（(][^）)\r\n]{0,64}[）)])?\s*(?:≥|>=|不低于|至少|(?:下限|最小值)\s*(?:为|[:：])?)\s*"
+    r"(?P<value>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?P<scale>[GMkKm]?)\s*Ω"
+)
+_RESISTANCE_TO_MEGOHMS = {"G": 1e3, "M": 1.0, "k": 1e-3, "K": 1e-3, "": 1e-6, "m": 1e-9}
+
+
 class LowCurrentInputBounds(PlanRecord):
-    max_burden_mv: float = Field(gt=0, allow_inf_nan=False)
-    min_source_resistance_mohm: float = Field(gt=0, allow_inf_nan=False)
-    allocated_source_error_na: float = Field(gt=0, allow_inf_nan=False)
+    max_burden_mv: float = Field(gt=0, allow_inf_nan=False, description="Maximum input burden voltage in millivolts")
+    min_source_resistance_megohms: float = Field(
+        gt=0, allow_inf_nan=False,
+        validation_alias=AliasChoices("min_source_resistance_megohms", "min_source_resistance_mohm"),
+        description="Minimum source shunt resistance in megaohms (MΩ). 10 kΩ is 0.01, 10 MΩ is 10.",
+    )
+    allocated_source_error_na: float = Field(gt=0, allow_inf_nan=False, description="Allocated error in nanoamperes")
     basis: Text
 
+    @property
+    def source_error_na(self) -> float:
+        return self.max_burden_mv / self.min_source_resistance_megohms
+
+    def validation_issue(self, overview: str) -> str | None:
+        for text in (self.basis, overview):
+            for match in _SOURCE_RESISTANCE_FLOOR.finditer(text):
+                resistance = float(match["value"]) * _RESISTANCE_TO_MEGOHMS[match["scale"]]
+                if resistance > 0 and not math.isclose(resistance, self.min_source_resistance_megohms, rel_tol=0.01):
+                    return (f"源内阻字段为 {self.min_source_resistance_megohms:g} MΩ，表述中的下限为 "
+                            f"{resistance:g} MΩ。按该下限和 {self.max_burden_mv:g} mV 负担计算为 "
+                            f"{self.max_burden_mv / resistance:g} nA，分配上限为 {self.allocated_source_error_na:g} nA。"
+                            "统一兆欧单位并重新选择自洽的源内阻和负担边界。")
+        error, allocated = self.source_error_na, self.allocated_source_error_na
+        if error > allocated and not math.isclose(error, allocated):
+            return f"负担电压除以最小源并联电阻得到 {error:g} nA，超过分配的 {allocated:g} nA"
+        return None
+
     def requirement(self) -> RequirementItem:
-        worst_error = self.max_burden_mv / self.min_source_resistance_mohm
         return RequirementItem(
             category="性能需求", function="精度", name="低电流输入边界及源阻抗误差",
             target=f"【自主设计假设】全工作条件下输入负担电压绝对值 ≤ {self.max_burden_mv:g} mV；"
-                   f"传感器最小直流并联电阻 ≥ {self.min_source_resistance_mohm:g} MΩ。"
+                   f"传感器最小直流并联电阻 ≥ {self.min_source_resistance_megohms:g} MΩ。"
                    f"依据：{self.basis}",
-            verification=f"核算最坏工况，输入负担电压除以最小源并联电阻得到 {worst_error:g} nA，"
+            verification=f"核算最坏工况，输入负担电压除以最小源并联电阻得到 {self.source_error_na:g} nA，"
                          f"不得超过分配的 {self.allocated_source_error_na:g} nA，"
                          "并将其计入最低量程的总误差预算。",
         )

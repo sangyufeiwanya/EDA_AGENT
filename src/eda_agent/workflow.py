@@ -1,5 +1,4 @@
 import json
-import math
 import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -58,7 +57,11 @@ AUTONOMY_REQUIREMENTS = ("\n\nResolve unspecified design choices autonomously. F
                          "program renders those bounds as separately numbered performance requirements. "
                          "For low_current_input choose the maximum burden voltage across operating conditions, "
                          "minimum DC source shunt resistance and an allocated current error; show how they fit "
-                         "the minimum-current total error budget. For dc_power choose the maximum steady input "
+                         "the minimum-current total error budget. Use megaohms for the source shunt resistance. "
+                         "The error in nA is burden in mV divided by resistance in MΩ. For example, 5 mV and "
+                         "10 kΩ (0.01 MΩ) yield 500 nA. A 1 nA allocation at 5 mV requires at least 5 MΩ. "
+                         "Use the same bounds and units in the overview, rationale and rows. "
+                         "For dc_power choose the maximum steady input "
                          "current and the peak and duration of startup inrush. Provide a design basis at the "
                          "specified input voltage range and worst-case load. Use consistent bounds in related "
                          "requirements, including protection and error budget.")
@@ -482,11 +485,8 @@ def write_design_requirements(state: State) -> dict:
                 missing_bounds.append("选择 24 V 输入稳态电流上限、启动浪涌峰值和持续时间")
             if missing_bounds:
                 raise DesignError("请将带依据的自主设计边界写入结构化字段：" + "；".join(missing_bounds))
-            if bounds := candidate.low_current_input:
-                source_error = bounds.max_burden_mv / bounds.min_source_resistance_mohm
-                allocated = bounds.allocated_source_error_na
-                if source_error > allocated and not math.isclose(source_error, allocated):
-                    raise DesignError(f"负担电压除以最小源并联电阻得到 {source_error:g} nA，超过分配的 {allocated:g} nA")
+            if candidate.low_current_input and (issue := candidate.low_current_input.validation_issue(candidate.overview)):
+                raise DesignError(issue)
             return render_markdown(template, path, inputs.project, requirement_sections(candidate, fields))
 
         review_path = (Path("reports") / Path(REQUIREMENTS).stem / "review.json").as_posix()
