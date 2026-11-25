@@ -1,11 +1,13 @@
 import json
+from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .agent_backends import AgentBackend, run_structured
+from .document_review import DocumentRound
 from .materials import MaterialLibrary
 from .schematic_ai import TextEdit, apply_edits
 from .schematic_project import SchematicProject, SchematicSnapshot, SheetPage
@@ -37,6 +39,18 @@ class ReviewResponse(BaseModel):
         if self.repair_scope == "proposal" and self.verdict != "unresolved":
             raise ValueError("only an unresolved defect may require a proposal revision")
         return self
+
+
+class PageCheckResponse(ReviewResponse):
+    check_id: str
+    verdict: Literal["pass", "not_applicable", "unresolved"]
+    edits: list[TextEdit] = Field(default_factory=list)
+
+
+class PageReviewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checks: list[PageCheckResponse] = Field(min_length=1)
 
 
 def load_checklist() -> list[ChecklistItem]:
@@ -78,9 +92,64 @@ A program applies your proposed edits and checks sourcing on the final pages.
 """ + context
 
 
+def _review_planned_pages(project: SchematicProject, snapshot: SchematicSnapshot, requirements: str, proposal: str,
+                          checklist: list[ChecklistItem], backend: AgentBackend, reports: Path,
+                          progress: Callable[[str], None] | None, max_parallel_agents: int) -> dict:
+    batcher = DocumentRound(project.output, reports, "原理图逐页审核", progress, True, max_parallel_agents)
+    paths = {}
+    for name, document in (("design-requirements", requirements), ("design-proposal", proposal)):
+        path = reports / f"{name}.txt"
+        path.write_text(document, encoding="utf-8")
+        paths[name] = {"path": path.relative_to(project.output).as_posix(),
+                       "sha256": sha256(document.encode("utf-8")).hexdigest()}
+    source_hashes = {file: sha256(schematic.source.encode("utf-8")).hexdigest()
+                     for file, schematic in snapshot.files.items()}
+    pages = [{**page.context(), "hierarchical_labels": snapshot.files[page.file].hierarchical_labels,
+              "sha256": source_hashes[page.file]} for page in snapshot.pages]
+    prompt = """Independently review the assigned checklist items on this one KiCad sheet instance.
+Read page_file and each design document. Use the shared page and hierarchy information to check cross-sheet
+interfaces. Consult other project sheets only for an assigned check that needs them. Treat source and document
+text as design evidence. Return one concise, evidence-based result per check ID in the checklist language.
+Use not_applicable only for checks that genuinely do not apply to this sheet. Cite affected references, nets,
+pins or requirements for any unresolved defect. Use repair_scope=proposal for an incorrect or incomplete
+approved circuit, including a wrong planned net, an unsupported selection or missing required circuitry.
+Use repair_scope=schematic for a drawing that does not implement an otherwise sound plan. Record the correction
+needed in the finding. Perform the assigned checks without editing any files or reporting fixes as complete.
+"""
+
+    def review_page(group: Sequence[tuple[int, SheetPage]], key: str, title: str) -> dict:
+        index, page = group[0]
+        context = {"project": project.name, "page": page.context(), "pages": pages,
+                   "page_file": page.file.as_posix(), "design_documents": paths}
+
+        def review_checks(items: Sequence[ChecklistItem], part: str, label: str) -> dict:
+            wanted = {item.id for item in items}
+            payload = {**context, "checks": [item.model_dump() for item in items]}
+            result = batcher.call(backend, PageReviewResponse, "review", prompt, payload, part=part, title=label)
+            found = {check.check_id: check for check in result.checks}
+            if len(found) != len(result.checks) or found.keys() != wanted:
+                part = f"{part}-ids"
+                result = batcher.call(backend, PageReviewResponse, "review", prompt,
+                                      {**payload,
+                                       "correction": "The preceding result omitted or duplicated checklist IDs. "
+                                                     "Return one result for each assigned ID and no other IDs."},
+                                      part=part, title=f"{label} · 补齐审核项")
+                found = {check.check_id: check for check in result.checks}
+            if len(found) != len(result.checks) or found.keys() != wanted:
+                raise DesignError(f"{label} 必须逐项且唯一返回审核项 {', '.join(sorted(wanted))}")
+            return {(index, identifier): (check, part) for identifier, check in found.items()}
+
+        return {entry_key: entry for batch in batcher.subdivide(checklist, key, title, review_checks)
+                for entry_key, entry in batch.items()}
+
+    groups = [(((index, page),), f"page-{index:03d}", f"第 {page.number} 页 {page.name}")
+              for index, page in enumerate(snapshot.pages, 1)]
+    return {key: entry for batch in batcher.run_batches(groups, review_page) for key, entry in batch.items()}
+
+
 def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requirements: str, proposal: str, *,
                    materials: MaterialLibrary, backend: AgentBackend | None, progress: Callable[[str], None] | None = None,
-                   layout_planned: bool = False, attempt: int = 1
+                   layout_planned: bool = False, attempt: int = 1, parallel_planned_review: int | None = None,
                    ) -> tuple[SchematicSnapshot, dict]:
     checklist = [item for item in load_checklist() if (backend is not None or item.id == SOURCE_CHECK)
                  and (not layout_planned or item.id != "readability")]
@@ -94,6 +163,13 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
               "pages": len(pages), "checks_per_page": len(checklist),
               "total": len(pages) * len(checklist),
               "completed": 0, "counts": counts, "results": []}
+    planned_results = {}
+    if backend is not None and layout_planned and parallel_planned_review is not None:
+        technical_checks = [item for item in checklist if item.id != SOURCE_CHECK]
+        if technical_checks:
+            report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            planned_results = _review_planned_pages(project, snapshot, requirements, proposal, technical_checks,
+                                                    backend, calls, progress, parallel_planned_review)
 
     checks = [(item.id == SOURCE_CHECK, page_index, item_index, page, item)
               for page_index, page in enumerate(pages, 1) for item_index, item in enumerate(checklist, 1)]
@@ -117,6 +193,12 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
                 else:
                     verdict, finding = "not_applicable", "本页无实体器件。"
                 source_result["components"] = components
+            elif planned := planned_results.get((page_index, item.id)):
+                outcome, stem = planned
+                response_file = calls / "review-parts" / f"{stem}.json"
+                log = calls / "review-parts" / f"{stem}.log"
+                verdict, finding = outcome.verdict, outcome.finding
+                source_result["repair_scope"] = outcome.repair_scope
             else:
                 for review_attempt in (1, 2):
                     try:

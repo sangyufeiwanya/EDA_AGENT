@@ -3,12 +3,16 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock, patch
 
 from eda_agent import workflow
 from eda_agent.agent_backends import AgentBackend
 from eda_agent.document_review import RequirementsDraft, draft_and_review
+from eda_agent.schematic import blank_schematic
 from eda_agent.schematic_preview import PreviewFinding, PreviewPage, PreviewResult
+from eda_agent.schematic_project import SchematicProject, TopSheet
+from eda_agent.schematic_review import ChecklistItem, review_project
 from eda_agent.spec import AgentError, DesignError, TemplateError
 
 
@@ -24,6 +28,48 @@ class FakeBackend(AgentBackend):
 
     def response(self, stdout: bytes, response_file: Path) -> str:
         return ""
+
+
+class SchematicReviewTests(unittest.TestCase):
+    def test_autonomous_planned_review_checks_independent_pages_in_parallel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder).resolve()
+            (output / "reports").mkdir()
+            schematics = {Path(f"{name}.kicad_sch"): blank_schematic(name) for name in ("main", "adc")}
+            project = SchematicProject("test", output, Path("main.kicad_sch"), tuple(
+                TopSheet(path, path.stem, sheet.root_id) for path, sheet in schematics.items()))
+            for path, sheet in schematics.items():
+                project.write_schematic(path, sheet)
+            snapshot = project.snapshot()
+            checks = [ChecklistItem(id=key, title=key, instruction="核对")
+                      for key in ("requirements", "connectivity", "component_sources")]
+            materials = MagicMock()
+            materials.audit.return_value = []
+            concurrently = Barrier(2)
+
+            def respond(_backend, prompt, model, **kwargs):
+                payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+                self.assertTrue((output / payload["page_file"]).is_file())
+                self.assertEqual(len(payload["design_documents"]), 2)
+                concurrently.wait(timeout=5)
+                outcomes = [{"check_id": item["id"], "verdict": "pass", "finding": "已核对"}
+                            for item in payload["checks"]]
+                if payload["page_file"] == "adc.kicad_sch":
+                    outcomes[1].update(verdict="unresolved", finding="方案缺少通道触发网络", repair_scope="proposal")
+                return model(checks=outcomes)
+
+            with (patch("eda_agent.schematic_review.load_checklist", return_value=checks),
+                  patch("eda_agent.document_review.run_structured", side_effect=respond) as agent):
+                updated, report = review_project(project, snapshot, "需求", "方案", materials=materials,
+                                                 backend=FakeBackend(("fake",), None), layout_planned=True,
+                                                 parallel_planned_review=2)
+            self.assertIs(updated, snapshot)
+            self.assertEqual(agent.call_count, 2)
+            self.assertEqual(materials.audit.call_count, 2)
+            self.assertEqual(report["completed"], 6)
+            unresolved = next(item for item in report["results"] if item["verdict"] == "unresolved")
+            self.assertEqual((unresolved["file"], unresolved["repair_scope"]), ("adc.kicad_sch", "proposal"))
+            self.assertTrue((output / unresolved["response"]).is_file())
 
 
 def preview_result(output: Path, findings: tuple[PreviewFinding, ...]) -> PreviewResult:

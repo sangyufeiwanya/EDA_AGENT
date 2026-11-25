@@ -765,8 +765,11 @@ def review_schematic(state: State) -> dict:
                                           materials=state["materials"],
                                           backend=state.get("agent_backends", {}).get("schematic_review"),
                                           progress=inputs.review_progress, layout_planned="schematic_layout" in state,
-                                          attempt=state.get("schematic_draft", 1))
-    except AgentError as error:
+                                          attempt=state.get("schematic_draft", 1),
+                                          parallel_planned_review=(state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS)
+                                                                   if inputs.autonomy == 3 and inputs.schematic is None
+                                                                   else None))
+    except (AgentError, DesignError) as error:
         return {"artifacts": {**artifacts, "schematic_review": REVIEW_REPORT}, "status": "error",
                 "failed_stage": "review_schematic", "reason": f"{type(error).__name__}: {error}"}
     summary = {key: value for key, value in report.items() if key != "results"}
