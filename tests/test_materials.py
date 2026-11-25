@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from eda_agent import sexp
 from eda_agent.library import Library
-from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES,
-                                 revise_stm32f103c8_library, revise_two_terminal_resistor)
+from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES, VERIFIED_PINOUTS,
+                                 revise_stm32f103c8_library, revise_two_terminal_resistor, revise_verified_pinout)
 from eda_agent.schematic import blank_schematic, parse_schematic
 from eda_agent.spec import DesignError
 
@@ -97,6 +97,30 @@ class MaterialTests(unittest.TestCase):
         sexp.set_child(raw_pins[0], "name", "WRONG")
         with self.assertRaisesRegex(DesignError, "DS5319"):
             revise_stm32f103c8_library(raw, footprint)
+
+    def test_verified_lqfp64_pin_roles_preserve_symbols_and_require_matching_pads(self):
+        cases = {
+            "C8323": {"12": "power_in", "21": "bidirectional", "60": "input"},
+            "C1543171": {"1": "power_in", "9": "input", "14": "output", "24": "tri_state",
+                         "32": "bidirectional", "44": "passive", "45": "passive", "64": "input"},
+        }
+        for code, expected_roles in cases.items():
+            with self.subTest(code=code):
+                verified = VERIFIED_PINOUTS[code]
+                symbol = sexp.node("symbol", verified.mpn, sexp.node("symbol", f"{verified.mpn}_1_1", *(
+                    pin(number, name) for number, name in enumerate(verified.names, 1))))
+                footprint = sexp.node("footprint", verified.footprint, *(
+                    sexp.node("pad", str(number)) for number in range(1, 65)))
+                corrected = revise_verified_pinout(symbol, footprint, verified)
+                original = sexp.children(sexp.child(symbol, "symbol"), "pin")
+                corrected_pins = sexp.children(sexp.child(corrected, "symbol"), "pin")
+                roles = {sexp.child(item, "number")[1]: str(item[1]) for item in corrected_pins}
+                self.assertEqual({number: roles[number] for number in expected_roles}, expected_roles)
+                self.assertEqual([item[2:] for item in original], [item[2:] for item in corrected_pins])
+                self.assertTrue(all(str(item[1]) == "unspecified" for item in original))
+                footprint.pop()
+                with self.assertRaisesRegex(DesignError, "焊盘"):
+                    revise_verified_pinout(symbol, footprint, verified)
 
     def test_embed_enforces_verified_pins_and_migrates_legacy_copy(self):
         symbol_id = "lcsc_C8734:STM32F103C8T6"

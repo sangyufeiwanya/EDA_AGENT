@@ -37,6 +37,48 @@ PA15 PB3 PB4 PB5 PB6 PB7 BOOT0 PB8 PB9 VSS_3 VDD_3
 STM32F103C8_SUPPLY_PINS = {1, 8, 9, 23, 24, 35, 36, 47, 48}
 STM32F103C8_DATASHEET = "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf"
 
+# The imported pin aliases are preserved. The manufacturer tables define their electrical roles.
+STM32F103RC_PIN_NAMES = """
+VBAT PC13-TAMPER-RTC PC14-OSC32_IN PC15-OSC32_OUT PD0-OSC_IN PD1-OSC_OUT NRST PC0
+PC1 PC2 PC3 VSSA VDDA PA0-WKUP PA1 PA2 PA3 VSS_4 VDD_4 PA4 PA5 PA6 PA7 PC4 PC5
+PB0 PB1 PB2 PB10 PB11 VSS_1 VDD_1 PB12 PB13 PB14 PB15 PC6 PC7 PC8 PC9 PA8 PA9 PA10
+PA11 PA12 PA13 VSS_2 VDD_2 PA14 PA15 PC10 PC11 PC12 PD2 PB3 PB4 PB5 PB6 PB7 BOOT0 PB8
+PB9 VSS_3 VDD_3
+""".split()
+ADS8588S_PIN_NAMES = """
+AVDD AGND OS0 OS1 OS2 #PAR/SER/BYTE_SEL #STBY RANGE CONVSTA CONVSTB RESET #RD/SCLK #CS BUSY
+FRSTDATA DB0 DB1 DB2 DB3 DB4 DB5 DB6 DVDD DB7/DOUTA DB8/DOUTB AGND DB9 DB10 DB11 DB12 DB13
+DB14/HBEN DB15/BYTE_SEL REFSEL AGND REGCAP1 AVDD AVDD REGCAP2 AGND AGND REFIN/REFOUT REFGND
+REFCAPA REFCAPB REFGND AGND AVDD
+""".split() + [f"AIN_{channel}{signal}" for channel in range(1, 9) for signal in ("P", "GND")]
+LQFP64 = "LQFP-64_L10.0-W10.0-P0.50-LS12.0-BL"
+
+
+@dataclass(frozen=True)
+class VerifiedPinout:
+    mpn: str
+    footprint: str
+    names: list[str]
+    source: str
+    reference: str
+    roles: dict[str, tuple[int, ...]]
+
+
+VERIFIED_PINOUTS = {
+    "C8323": VerifiedPinout(
+        "STM32F103RCT6", LQFP64, STM32F103RC_PIN_NAMES,
+        "https://www.st.com/resource/en/datasheet/stm32f103rc.pdf", "DS5792 Rev 13, Figure 7, Table 5",
+        {"power_in": (1, 12, 13, 18, 19, 31, 32, 47, 48, 63, 64), "input": (60,)},
+    ),
+    "C1543171": VerifiedPinout(
+        "ADS8588SIPM", LQFP64, ADS8588S_PIN_NAMES,
+        "https://www.ti.com/lit/ds/symlink/ads8588s.pdf", "SBAS642A, sections 6 and 8.4",
+        {"power_in": (1, 2, 23, 26, 35, 37, 38, 40, 41, 43, 46, 47, 48),
+         "input": (*range(3, 14), 34, *range(49, 65)), "output": (14,), "tri_state": (15, 24, 25),
+         "power_out": (36, 39), "passive": (44, 45)},
+    ),
+}
+
 
 def properties(tree: list) -> dict[str, str]:
     return {field[1]: field[2] for field in sexp.children(tree, "property") if len(field) >= 3}
@@ -146,27 +188,43 @@ class MaterialLibrary:
                 code, symbol_path, footprint_path, revised_library, revised_footprint,
             )
             symbol, footprint = revised_symbol, revised_footprint
-        elif (revised_symbol := revise_two_terminal_resistor(symbol, footprint)) is not None:
-            raw_directory = self.output / "libraries" / "raw"
-            raw_directory.mkdir(exist_ok=True)
-            raw_symbol = raw_directory / symbol_path.name
-            raw_symbol.write_bytes(symbol_path.read_bytes())
-            sexp.write(symbol_path, [revised_symbol if item is symbol else item for item in symbol_library])
-            revision = f"reports/lcsc-{code}-revision.json"
-            record = {
-                "lcsc_part": code, "mpn": mpn, "lcsc_catalog": fields.get("Datasheet"),
-                "changes": ["将立创双端电阻符号的输入型引脚更正为无源引脚。保留引脚编号、位置、形状及原始封装。"],
-                "raw_symbol": raw_symbol.relative_to(self.output).as_posix(),
-                "raw_symbol_sha256": sha256(raw_symbol.read_bytes()).hexdigest(),
-                "reviewed_symbol": symbol_path.relative_to(self.output).as_posix(),
-                "reviewed_symbol_sha256": sha256(symbol_path.read_bytes()).hexdigest(),
-                "footprint": footprint_path.relative_to(self.output).as_posix(),
-                "footprint_sha256": sha256(footprint_path.read_bytes()).hexdigest(),
-            }
-            (self.output / revision).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            symbol = revised_symbol
+        else:
+            corrections = {"lcsc_catalog": fields.get("Datasheet")}
+            if verified := VERIFIED_PINOUTS.get(code):
+                if (mpn, name) != (verified.mpn, verified.footprint):
+                    raise DesignError(f"{code} 的订货型号或封装与已核对的 {verified.reference} 不一致")
+                revised_symbol = revise_verified_pinout(symbol, footprint, verified)
+                corrections.update(manufacturer_datasheet=verified.source, datasheet_reference=verified.reference,
+                                   changes=["按厂家资料补齐电气类型，保留原始引脚几何及封装。"])
+            else:
+                revised_symbol = revise_two_terminal_resistor(symbol, footprint)
+                corrections["changes"] = ["将立创双端电阻的输入型引脚更正为无源引脚，保留原始引脚几何及封装。"]
+            if revised_symbol is not None:
+                revised_library = [revised_symbol if item is symbol else item for item in symbol_library]
+                revision = self.write_symbol_revision(code, mpn, symbol_path, footprint_path, revised_library, corrections)
+                symbol = revised_symbol
         return ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path,
                             footprint_signature(footprint), revision)
+
+    def write_symbol_revision(self, code: str, mpn: str, symbol_path: Path, footprint_path: Path,
+                              library: list, corrections: dict) -> str:
+        raw_directory = self.output / "libraries" / "raw"
+        raw_directory.mkdir(exist_ok=True)
+        raw_symbol = raw_directory / symbol_path.name
+        raw_symbol.write_bytes(symbol_path.read_bytes())
+        sexp.write(symbol_path, library)
+        report = f"reports/lcsc-{code}-revision.json"
+        record = {
+            "lcsc_part": code, "mpn": mpn, **corrections,
+            "raw_symbol": raw_symbol.relative_to(self.output).as_posix(),
+            "raw_symbol_sha256": sha256(raw_symbol.read_bytes()).hexdigest(),
+            "reviewed_symbol": symbol_path.relative_to(self.output).as_posix(),
+            "reviewed_symbol_sha256": sha256(symbol_path.read_bytes()).hexdigest(),
+            "footprint": footprint_path.relative_to(self.output).as_posix(),
+            "footprint_sha256": sha256(footprint_path.read_bytes()).hexdigest(),
+        }
+        (self.output / report).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return report
 
     def write_revision(self, code: str, raw_symbol: Path, raw_footprint: Path,
                        symbol: list, footprint: list) -> tuple[Path, Path, str]:
@@ -324,6 +382,22 @@ def revise_two_terminal_resistor(symbol: list, footprint: list) -> list | None:
     corrected = deepcopy(symbol)
     for pin in pins(corrected):
         pin[1] = sexp.Symbol("passive")
+    return corrected
+
+
+def revise_verified_pinout(symbol: list, footprint: list, verified: VerifiedPinout) -> list:
+    corrected = deepcopy(symbol)
+    pins = [pin for unit in sexp.children(corrected, "symbol") for pin in sexp.children(unit, "pin")]
+    names = Counter((str(sexp.child(pin, "number")[1]), sexp.child(pin, "name")[1]) for pin in pins)
+    expected = Counter((str(number), name) for number, name in enumerate(verified.names, 1))
+    pads = Counter(str(pad[1]) for pad in sexp.children(footprint, "pad") if pad[1])
+    if names != expected or pads != Counter(number for number, _ in expected):
+        raise DesignError(f"导入引脚或焊盘与 {verified.reference} 的校核记录不一致")
+    # The ADC data pin roles depend on the selected mode. REFCAPA and REFCAPB require a common net.
+    roles = {number: role for role, numbers in verified.roles.items() for number in numbers}
+    for pin in pins:
+        number = int(sexp.child(pin, "number")[1])
+        pin[1] = sexp.Symbol(roles.get(number, "bidirectional"))
     return corrected
 
 
