@@ -1,10 +1,15 @@
 """Write KiCad sheets from the validated geometry of a new project."""
 
 import json
+from collections import defaultdict
+from copy import deepcopy
 from itertools import pairwise
 from pathlib import Path
 
 from . import sexp
+from .agent_backends import AgentBackend, run_structured
+from .design_plan import DesignProposal, PinEndpoint, PlanRecord, Text
+from .document_review import compact_drafting_agent
 from .materials import MaterialLibrary
 from .schematic import blank_schematic, parse_schematic
 from .schematic_analysis import CircuitAnalysis, CircuitComponent
@@ -16,6 +21,59 @@ from .spec import DesignError
 
 node = sexp.node
 symbol = sexp.Symbol
+
+
+class SupplyMarker(PinEndpoint):
+    net: Text
+    evidence: Text
+
+
+class SupplyMarkers(PlanRecord):
+    markers: list[SupplyMarker]
+
+
+def plan_supply_markers(analysis: CircuitAnalysis, proposal: DesignProposal, backend: AgentBackend,
+                        project: SchematicProject, report: Path) -> list[SupplyMarker]:
+    by_net = defaultdict(dict)
+    for part in analysis.components:
+        for pin in part.pins:
+            if pin.planned_net:
+                by_net[pin.planned_net][part.ref, pin.number] = {
+                    "ref": part.ref, "pin": pin.number, "name": pin.name, "type": pin.pin_type,
+                    "lcsc_part": part.lcsc_part, "value": part.value,
+                }
+    candidates = {}
+    for net, endpoints in by_net.items():
+        types = {pin["type"] for pin in endpoints.values()}
+        if "power_in" in types and "power_out" not in types:
+            candidates[net] = endpoints
+    if not candidates:
+        return []
+    active_refs = {ref for endpoints in candidates.values() for ref, _ in endpoints}
+    context = {
+        "power_nets": {net.name: {"purpose": net.purpose, "endpoints": list(candidates[net.name].values())}
+                       for net in analysis.planned_nets if net.name in candidates},
+        "modules": [module.model_dump(mode="json") for module in proposal.modules
+                    if active_refs.intersection(module.component_refs)],
+        "parts": [part.model_dump(mode="json") for part in proposal.components if part.ref in active_refs],
+    }
+    result = run_structured(compact_drafting_agent(backend), """Identify virtual KiCad PWR_FLAG annotations for the supplied nets.
+These nets have a power-input pin but no library pin typed power_out. For each net include at most one marker,
+at a specified physical source endpoint only when the approved module circuit establishes a real external supply,
+active regulator output or grounded supply return. Cite the module and exact source pin in evidence. A load pin,
+pulled-up signal or fictitious driver cannot supply such a net. Leave an unconfirmed net without a marker.
+Return only the annotations. Preserve the approved physical parts, pins, and connections.
+
+""" + json.dumps(context, ensure_ascii=False), SupplyMarkers, cwd=project.output,
+                            schema=report.with_name("supply-markers-schema.json"), response_file=report,
+                            log=report.with_suffix(".log"), label="核对原理图电源标志")
+    checked = set()
+    for marker in result.markers:
+        pin = candidates.get(marker.net, {}).get((marker.ref, marker.pin))
+        if marker.net in checked or pin is None or pin["type"] in {"power_in", "input", "no_connect"}:
+            raise DesignError(f"电源标志缺少可用来源 {marker.net} {marker.ref}.{marker.pin}")
+        checked.add(marker.net)
+    return result.markers
 
 
 def _effects(size: float, *justify: str, hidden: bool = False) -> list:
@@ -81,8 +139,19 @@ def _label(label: LayoutLabel, identifier: str) -> list:
                 _effects(0.9, side, "bottom"), node("uuid", identifier))
 
 
+def _power_flag(project: str, path: str, ref: str, at: tuple[float, float], identifier: str) -> list:
+    return node("symbol", node("lib_id", "power:PWR_FLAG"), node("at", *at, 0), node("unit", 1),
+                node("in_bom", symbol("no")), node("on_board", symbol("no")), node("dnp", symbol("no")),
+                node("uuid", identifier), _property("Reference", ref, at, hidden=True),
+                _property("Value", "PWR_FLAG", at, hidden=True),
+                node("pin", "1", node("uuid", sexp.uid(project, identifier, "1"))),
+                node("instances", node("project", project, node("path", path,
+                     node("reference", ref), node("unit", 1)))))
+
+
 def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapshot, layout: dict,
-                            analysis: CircuitAnalysis, materials: MaterialLibrary, report: Path
+                            analysis: CircuitAnalysis, materials: MaterialLibrary, report: Path, *,
+                            supply_markers: list[SupplyMarker] | None = None,
                             ) -> tuple[SchematicSnapshot, str]:
     plan = LayoutPlan.model_validate({key: value for key, value in layout.items()
                                       if key in LayoutPlan.model_fields})
@@ -91,6 +160,16 @@ def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapsh
     root_plan = next(sheet for sheet in plan.sheets if sheet.file == project.primary.as_posix())
     children = [sheet for sheet in plan.sheets if sheet is not root_plan]
     child_ids = {sheet.file: sexp.uid(project.name, "sheet-link", sheet.file) for sheet in children}
+    supply_markers = supply_markers or []
+    remaining = {marker.net: (number, marker) for number, marker in enumerate(supply_markers, 1)}
+    power_symbol = None
+    if remaining:
+        power_lib = materials.library.root / "symbols" / "power.kicad_sym"
+        power_symbol = next((part for part in sexp.children(sexp.read(power_lib), "symbol")
+                             if part[1] == "PWR_FLAG"), None)
+        if power_symbol is None:
+            raise DesignError("KiCad 标准库缺少 PWR_FLAG 符号")
+        power_symbol[1] = "power:PWR_FLAG"
     documents = {}
     link_width = 73.66
     columns, max_rows = sheet_index_size(root_plan.paper)
@@ -115,6 +194,7 @@ def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapsh
         def uid(*parts: object) -> str:
             return sexp.uid(project.name, sheet.file, *parts)
 
+        places = {}
         for block in sheet.blocks:
             x0, y0, x1, y1 = block.bounds
             tree.append(node("rectangle", node("start", x0, y0), node("end", x1, y1),
@@ -123,6 +203,8 @@ def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapsh
                              node("uuid", uid("title", block.name))))
             tree.extend(_placement(project.name, instance_path, components[pose.ref, pose.unit], pose)
                         for pose in block.components)
+            places.update(((pose.ref, pin.number), pin_pose(pose, pin.x, pin.y, pin.angle)[0])
+                          for pose in block.components for pin in components[pose.ref, pose.unit].pins)
         for wire in sheet.wires:
             for start, end in pairwise(wire.points):
                 tree.append(node("wire", node("pts", node("xy", *start), node("xy", *end)),
@@ -131,8 +213,20 @@ def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapsh
             tree.append(_label(label, uid("label", label.net, label.at)))
         for mark in sheet.no_connects:
             tree.append(node("no_connect", node("at", *mark.at), node("uuid", uid("nc", mark.at))))
+        attached = []
+        for net, (number, marker) in remaining.items():
+            if anchor := places.get((marker.ref, marker.pin)):
+                at = next((wire.points[-1] for wire in sheet.wires if wire.net == net and wire.points[0] == anchor), anchor)
+                tree.append(_power_flag(project.name, instance_path, f"#FLG{number:03d}", at, uid("power", net)))
+                attached.append(net)
+        if attached:
+            sexp.child(tree, "lib_symbols").append(deepcopy(power_symbol))
+            for net in attached:
+                del remaining[net]
         documents[path] = materials.embed(parse_schematic(sexp.dumps(tree)))
 
+    if remaining:
+        raise DesignError(f"找不到电源标志的实体引脚位置 {', '.join(sorted(remaining))}")
     result = project.snapshot(documents)
     if result.files.keys() != documents.keys():
         raise DesignError("功能图纸和主图索引不一致")
@@ -141,6 +235,7 @@ def render_native_schematic(project: SchematicProject, snapshot: SchematicSnapsh
             project.write_schematic(path, page)
     project.write_schematic(project.primary, documents[project.primary])
     summary = f"按核验后的引脚、器件和网络绘制 {len(components)} 个符号单元、{len(result.pages)} 页原理图。"
-    report.write_text(json.dumps({"summary": summary, "files": [path.as_posix() for path in documents]},
+    report.write_text(json.dumps({"summary": summary, "files": [path.as_posix() for path in documents],
+                                  "supply_markers": [marker.model_dump(mode="json") for marker in supply_markers]},
                                  ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result, summary

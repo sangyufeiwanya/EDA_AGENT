@@ -32,7 +32,7 @@ from .schematic_analysis import (CIRCUIT_ANALYSIS_REPORT, FUNCTIONAL_PARTITION_R
                                  verify_source_connectivity)
 from .schematic_layout import LAYOUT_REPORT, LayoutPlan, plan_schematic_layout
 from .schematic_layout_check import check_layout
-from .schematic_native import render_native_schematic
+from .schematic_native import plan_supply_markers, render_native_schematic
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_review import REVIEW_REPORT, review_project
@@ -739,9 +739,12 @@ def edit_schematic_with_ai(state: State) -> dict:
     layout = state.get("schematic_layout")
     try:
         if layout and layout.get("native"):
+            markers = plan_supply_markers(state["circuit_analysis"], state["design_plan"],
+                                          state["agent_backends"]["schematic_design"], state["schematic_project"],
+                                          state["kicad"].reports / f"supply-markers-{attempt:02d}.json")
             snapshot, summary = render_native_schematic(state["schematic_project"], state["snapshot"], layout,
                                                         state["circuit_analysis"], state["materials"],
-                                                        inputs.output / edit_report)
+                                                        inputs.output / edit_report, supply_markers=markers)
         else:
             snapshot, summary = edit_schematic(state["schematic_project"], state["snapshot"], inputs.task, state["library"].root,
                                                state["kicad"].reports, state["agent_backends"]["schematic_design"],

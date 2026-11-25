@@ -8,12 +8,13 @@ from unittest.mock import MagicMock, patch
 
 from eda_agent import workflow
 from eda_agent.agent_backends import AgentBackend
+from eda_agent.design_plan import DesignProposal
 from eda_agent.document_review import RequirementsDraft, draft_and_review
 from eda_agent.schematic import blank_schematic
 from eda_agent.schematic_analysis import CircuitAnalysis, CircuitComponent, CircuitNet, CircuitPin, FunctionalBlock, FunctionalPartition
 from eda_agent.schematic_layout import make_paged_layout, validate_layout
 from eda_agent.schematic_layout_check import check_layout
-from eda_agent.schematic_native import render_native_schematic
+from eda_agent.schematic_native import SupplyMarkers, plan_supply_markers, render_native_schematic
 from eda_agent.schematic_preview import PreviewFinding, PreviewPage, PreviewResult
 from eda_agent.schematic_project import SchematicProject, TopSheet, stage_schematic_project
 from eda_agent.schematic_review import ChecklistItem, review_project
@@ -77,6 +78,28 @@ class SchematicReviewTests(unittest.TestCase):
 
 
 class NativeSchematicTests(unittest.TestCase):
+    def test_power_annotations_require_a_physical_source_on_the_same_net(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder).resolve()
+            project = stage_schematic_project("test", output, None)
+            refs = ("J1", "U1")
+            components = tuple(CircuitComponent(
+                ref=ref, unit=1, symbol_id="lcsc_C101:Part", footprint_id="lcsc_C101:Package", value="part",
+                lcsc_part="C101", pins=(CircuitPin(number="1", name="Supply", pin_type=role, x=0, y=0, angle=0,
+                                                 existing_net=None, planned_net="VIN", no_connect=False),),
+            ) for ref, role in zip(refs, ("passive", "power_in")))
+            endpoints = [{"ref": ref, "pin": "1"} for ref in refs]
+            analysis = CircuitAnalysis(sheets=(), components=components, source_components=(), existing_nets=(),
+                                       source_no_connects=(), planned_nets=(CircuitNet(name="VIN", endpoints=endpoints),))
+            proposal = DesignProposal(summary="电源", components=[
+                {"ref": ref, "part": "part", "value": "part", "lcsc_part": "C101", "reason": "供电"} for ref in refs],
+                modules=[{"name": "供电", "component_refs": refs, "circuit": "J1.1 接外部电源。"}],
+                critical_connections=[{"name": "VIN", "endpoints": endpoints, "purpose": "输入电源"}])
+            load = SupplyMarkers(markers=[{"net": "VIN", "ref": "U1", "pin": "1", "evidence": "负载"}])
+            with patch("eda_agent.schematic_native.run_structured", return_value=load):
+                with self.assertRaisesRegex(DesignError, r"VIN U1\.1"):
+                    plan_supply_markers(analysis, proposal, FakeBackend(("fake",), None), project, output / "flags.json")
+
     def test_paged_drawing_preserves_exact_planned_pins_and_global_nets(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder).resolve()
