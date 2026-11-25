@@ -28,6 +28,11 @@ is compatible with this requirement. Distinguish required board-level interfaces
 the named controller. Only assert the latter when supported by manufacturer data for the specified family or
 variant. Allow external circuits to meet the board-level requirements where appropriate. Keep the channel
 count, gain states, reset state and interface behavior consistent with the other chapters and shared framework.
+Specify what the board must do and how to verify it. Keep exact component selections, pin assignments,
+internal rails, protection circuits and gain-network topology in the design proposal unless explicitly fixed
+by the task. When no value is specified, select the minimum set of defensible board-level assumptions needed
+for acceptance. Give a concise measurable limit and test for each requirement. Avoid duplicating limits from
+other rows or turning illustrative component data, topology or unverified electrical ratings into acceptance criteria.
 Do not silently expand scope or write files. Supply an unnumbered
 name for every item; the program assigns REQ numbers. For each performance item, supply a short functional
 object in function, such as 供电, 输入量程, 精度 or 采样, and a specific parameter in name.

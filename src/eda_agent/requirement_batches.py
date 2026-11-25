@@ -115,7 +115,9 @@ Step 1 of 3. Write only a concise requirements framework in Chinese, with at mos
 characters of prose across the overview, assumption rationale, chapter scopes and new entry names and intents.
 Partition by engineering direction, for example acquisition, accuracy, supply or interfaces. Separate large
 directions into coherent chapters that can be assigned to different authors. Give each chapter a short title
-and scope. Assign each existing ordinary REQ ID under previous_ids exactly once, without restating its text.
+and scope. For a new design create the minimum set of distinct board-level requirements for the requested
+functions, operating bounds and deliverables. Keep implementation choices for the proposal. Assign each
+existing ordinary REQ ID under previous_ids exactly once, without restating its text.
 Use entries only for new requirements. They are concise category, name and intent records. Do not write target
 or acceptance paragraphs. Record shared engineering assumptions and requested structured numerical bounds
 once. Use names for generated engineering-bound rows. They have no previous_ids entry. Keep a genuine blocker
