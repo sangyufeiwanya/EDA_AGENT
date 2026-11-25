@@ -317,10 +317,13 @@ HANDOFF_TITLES = {
 
 
 def next_output_path(output: Path, suffix: str) -> str:
-    base = output.with_name(f"{output.name}-{suffix}")
+    stem = output.name
+    if suffix == "retry":
+        stem = re.sub(r"(?:-retry(?:-\d+)?)+$", "", stem) or stem
+    base = output.with_name(f"{stem}-{suffix}")
     candidate, number = base, 2
     while candidate.exists():
-        candidate = output.with_name(f"{output.name}-{suffix}-{number}")
+        candidate = base.with_name(f"{base.name}-{number}")
         number += 1
     return candidate.as_posix()
 

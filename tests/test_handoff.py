@@ -114,6 +114,12 @@ class HandoffTests(unittest.TestCase):
             output = Path(folder) / "demo"
             (Path(folder) / "demo-run").mkdir()
             self.assertEqual(next_output_path(output, "run"), (Path(folder) / "demo-run-2").as_posix())
+            first = Path(folder) / "demo-retry"
+            first.mkdir()
+            self.assertEqual(next_output_path(first, "retry"), (Path(folder) / "demo-retry-2").as_posix())
+            legacy = Path(folder) / "demo-retry-retry-retry"
+            legacy.mkdir()
+            self.assertEqual(next_output_path(legacy, "retry"), (Path(folder) / "demo-retry-2").as_posix())
 
     def test_resume_output_directory_requires_matching_handoff(self):
         with tempfile.TemporaryDirectory() as folder:
