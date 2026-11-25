@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -5,12 +6,14 @@ import sys
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
 
 from . import sexp
 from .library import Library, library_parts
+from .run_runtime import current_runtime
 from .schematic import Schematic, parse_schematic
 from .schematic_project import SheetPage
 from .spec import DesignError
@@ -18,6 +21,16 @@ from .spec import DesignError
 
 LCSC_FIELD = "LCSC Part"
 LCSC_PATTERN = r"^C[0-9]+$"
+
+# ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
+STM32F103C8_PIN_NAMES = """
+VBAT PC13-TAMPER-RTC PC14-OSC32_IN PC15-OSC32_OUT PD0-OSC_IN PD1-OSC_OUT
+NRST VSSA VDDA PA0-WKUP PA1 PA2 PA3 PA4 PA5 PA6 PA7 PB0 PB1 PB2 PB10 PB11
+VSS_1 VDD_1 PB12 PB13 PB14 PB15 PA8 PA9 PA10 PA11 PA12 PA13 VSS_2 VDD_2 PA14
+PA15 PB3 PB4 PB5 PB6 PB7 BOOT0 PB8 PB9 VSS_3 VDD_3
+""".split()
+STM32F103C8_SUPPLY_PINS = {1, 8, 9, 23, 24, 35, 36, 47, 48}
+STM32F103C8_DATASHEET = "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf"
 
 
 def properties(tree: list) -> dict[str, str]:
@@ -34,6 +47,7 @@ class ImportedPart:
     symbol_path: Path
     footprint_path: Path
     footprint_geometry: Counter
+    revision_report: str | None = None
 
 
 class MaterialLibrary:
@@ -58,22 +72,35 @@ class MaterialLibrary:
         return self.parts[code]
 
     def export_part(self, code: str) -> ImportedPart:
-        base = self.output / "libraries" / f"lcsc_{code}"
-        base.parent.mkdir(exist_ok=True)
+        folder = self.output / "libraries"
+        if code == "C8734":
+            folder /= "raw"
+        base = folder / f"lcsc_{code}"
+        folder.mkdir(parents=True, exist_ok=True)
         log = self.output / "reports" / f"easyeda2kicad-{code}.log"
         command = [sys.executable, "-m", "easyeda2kicad", "--full", "--lcsc_id", code,
                    "--output", str(base), "--project-relative"]
+        runtime = current_runtime.get()
+        if runtime:
+            runtime.wait_if_paused()
+            runtime.event("tool", f"导入立创器件 {code}", f"reports/{log.name}")
         try:
             result = subprocess.run(command, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         except subprocess.TimeoutExpired as error:
             log.write_bytes(error.output or b"")
+            if runtime:
+                runtime.event("tool_result", f"导入立创器件 {code} 超时", f"reports/{log.name}")
             raise DesignError("easyeda2kicad 执行超时") from error
         log.write_bytes(result.stdout)
+        if runtime:
+            runtime.event("tool_result", f"立创器件 {code} 导入退出码 {result.returncode}",
+                          result.stdout.decode("utf-8", errors="replace"))
         if result.returncode:
             raise DesignError(f"easyeda2kicad 退出码 {result.returncode}")
         symbol_path = base.with_suffix(".kicad_sym")
-        symbols = [symbol for symbol in sexp.children(sexp.read(symbol_path), "symbol")
+        symbol_library = sexp.read(symbol_path)
+        symbols = [symbol for symbol in sexp.children(symbol_library, "symbol")
                    if properties(symbol).get(LCSC_FIELD) == code]
         if len(symbols) != 1:
             raise DesignError("符号库未包含唯一的对应立创商城料号")
@@ -88,15 +115,52 @@ class MaterialLibrary:
         mpn = fields.get("MPN") or fields.get("Value")
         if nickname != base.name or properties(footprint).get(LCSC_FIELD) != code or not mpn:
             raise DesignError("导出符号、封装或型号与料号不一致")
-        geometry = footprint_signature(self.library.read_footprint(footprint_path))
-        return ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path, geometry)
+        footprint = self.library.read_footprint(footprint_path)
+        revision = None
+        if code == "C8734":
+            if mpn != "STM32F103C8T6" or name != "LQFP-48_L7.0-W7.0-P0.50-LS9.0-BL":
+                raise DesignError(f"{code} 的订货型号或封装与 DS5319 的校核记录不一致")
+            revised_symbol, revised_footprint = revise_stm32f103c8_library(symbol, footprint)
+            revised_library = [revised_symbol if item is symbol else item for item in symbol_library]
+            symbol_path, footprint_path, revision = self.write_revision(
+                code, symbol_path, footprint_path, revised_library, revised_footprint,
+            )
+            symbol, footprint = revised_symbol, revised_footprint
+        return ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path,
+                            footprint_signature(footprint), revision)
+
+    def write_revision(self, code: str, raw_symbol: Path, raw_footprint: Path,
+                       symbol: list, footprint: list) -> tuple[Path, Path, str]:
+        folder = self.output / "libraries"
+        symbol_path = folder / raw_symbol.name
+        footprint_path = folder / raw_footprint.parent.name / raw_footprint.name
+        footprint_path.parent.mkdir(parents=True, exist_ok=True)
+        sexp.write(symbol_path, symbol)
+        sexp.write(footprint_path, footprint)
+        report = f"reports/lcsc-{code}-revision.json"
+
+        def file_evidence(path: Path) -> dict[str, str]:
+            return {"path": path.relative_to(self.output).as_posix(), "sha256": sha256(path.read_bytes()).hexdigest()}
+
+        record = {
+            "lcsc_part": code,
+            "manufacturer_datasheet": STM32F103C8_DATASHEET,
+            "datasheet_reference": "DS5319 Rev 20, Figure 8, Tables 5 and 62, Figure 56",
+            "changes": ["按厂家引脚定义补齐电气类型，保留引脚编号、名称和几何。",
+                        "庭院调整至 ±5.25 mm，保留商城封装的原始焊盘几何。"],
+            "pad_geometry": "0.50 mm 间距。校核立创导入的 0.27 × 1.50 mm 焊盘及厂家图 56 的 0.30 × 1.20 mm 版本。",
+            "raw": [file_evidence(raw_symbol), file_evidence(raw_footprint)],
+            "reviewed": [file_evidence(symbol_path), file_evidence(footprint_path)],
+        }
+        (self.output / report).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return symbol_path, footprint_path, report
 
     def register(self, part: ImportedPart) -> None:
         nickname, _ = library_parts(part.symbol_id)
         self.library.symbol_paths[nickname] = part.symbol_path
         self.library.footprint_paths[nickname] = part.footprint_path.parent
 
-    def embed(self, schematic: Schematic) -> Schematic:
+    def embed(self, schematic: Schematic, *, previous: Schematic | None = None) -> Schematic:
         tree = sexp.parse(schematic.source)
         placements = sexp.children(tree, "symbol")
         used = {sexp.child(symbol, "lib_id")[1] for symbol in placements}
@@ -104,6 +168,24 @@ class MaterialLibrary:
         if not imported:
             return schematic
         symbols = sexp.child(tree, "lib_symbols")
+        previous_symbols = (sexp.children(sexp.child(sexp.parse(previous.source), "lib_symbols"), "symbol")
+                            if previous else [])
+        definitions = sexp.children(symbols, "symbol")
+        existing = {symbol[1]: symbol for symbol in definitions}
+        if len(existing) != len(definitions):
+            raise DesignError("原理图有重复的嵌入符号定义")
+        previous_by_id = {symbol[1]: symbol for symbol in previous_symbols}
+        for symbol_id, part in imported.items():
+            if (definition := existing.get(symbol_id)) is None:
+                continue
+            try:
+                pins = pin_signature(definition)
+                unchanged = symbol_id in previous_by_id and pins == pin_signature(previous_by_id[symbol_id])
+                if pins == pin_signature(part.symbol) or unchanged:
+                    continue
+            except (TypeError, IndexError) as error:
+                raise DesignError(f"{symbol_id} 嵌入符号引脚定义无效：{error}") from error
+            raise DesignError(f"{symbol_id} 的引脚修改与经核对的工程库不一致。请沿用工程库中的引脚定义。")
         symbols[:] = [symbols[0], *(symbol for symbol in symbols[1:] if symbol[1] not in imported)]
         for symbol_id, part in imported.items():
             definition = deepcopy(part.symbol)
@@ -121,7 +203,8 @@ class MaterialLibrary:
                 symbol.append(sexp.node("property", LCSC_FIELD, part.code, sexp.node("at", x, y, 0),
                                         sexp.node("effects", sexp.node("font", sexp.node("size", 1.27, 1.27)),
                                                   sexp.node("hide", sexp.Symbol("yes")))))
-        return parse_schematic(sexp.dumps(tree))
+        source = sexp.dumps(tree)
+        return schematic if source == schematic.source else parse_schematic(source)
 
     def audit(self, schematic: Schematic, page: SheetPage, project: str) -> list[dict]:
         tree = sexp.parse(schematic.source)
@@ -144,8 +227,11 @@ class MaterialLibrary:
                 if sum(field[1] == LCSC_FIELD for field in sexp.children(placed, "property")) != 1:
                     raise DesignError(f"{LCSC_FIELD} 字段重复")
                 expected = self.import_part(code)
+                row.update(mpn=expected.mpn, import_log=f"reports/easyeda2kicad-{code}.log")
+                if expected.revision_report:
+                    row["revision_report"] = expected.revision_report
                 self.verify_part(expected, symbol_id, footprint_id, definition, fields)
-                row.update(mpn=expected.mpn, verdict="pass", import_log=f"reports/easyeda2kicad-{code}.log")
+                row["verdict"] = "pass"
             except (DesignError, OSError, ValueError, IndexError, TypeError, ExpectClosingBracket, ExpectNothing) as error:
                 row.update(verdict="unresolved", finding=str(error))
             results.append(row)
@@ -179,6 +265,46 @@ class MaterialLibrary:
             raise DesignError(f"封装记录的立创商城料号为 {code}")
         if footprint_signature(footprint) != part.footprint_geometry:
             raise DesignError(f"封装的图形或焊盘与 {part.code} 的导入结果不一致")
+
+
+def revise_stm32f103c8_library(symbol: list, footprint: list) -> tuple[list, list]:
+    """Apply the verified C8734 corrections without modifying the EasyEDA exports."""
+    symbol, footprint = deepcopy(symbol), deepcopy(footprint)
+    pins = [pin for unit in sexp.children(symbol, "symbol") for pin in sexp.children(unit, "pin")]
+    names = Counter((str(sexp.child(pin, "number")[1]), sexp.child(pin, "name")[1]) for pin in pins)
+    expected = Counter((str(number), name) for number, name in enumerate(STM32F103C8_PIN_NAMES, 1))
+    if names != expected:
+        raise DesignError("C8734 的导入引脚编号或名称与 DS5319 图 8 不一致")
+    pin_types = {number: "power_in" for number in STM32F103C8_SUPPLY_PINS}
+    pin_types[44] = "input"
+    for pin in pins:
+        number = int(sexp.child(pin, "number")[1])
+        pin[1] = sexp.Symbol(pin_types.get(number, "bidirectional"))
+
+    pads = sexp.children(footprint, "pad")
+    if Counter(str(pad[1]) for pad in pads) != Counter(str(number) for number in range(1, 49)):
+        raise DesignError("C8734 的导入焊盘编号与 DS5319 LQFP48 封装不一致")
+    for pad in pads:
+        number = int(pad[1])
+        edge, index = divmod(number - 1, 12)
+        offset = -2.75 + 0.50 * index
+        expected_position = ((offset, 4.25), (4.25, -offset), (-offset, -4.25), (-4.25, offset))[edge]
+        _, x, y, *angles = sexp.child(pad, "at")
+        _, width, height = sexp.child(pad, "size")
+        angle = angles[0] % 180 if angles else 0
+        if angle == 90:
+            width, height = height, width
+        pad_width, pad_length = (width, height) if edge % 2 == 0 else (height, width)
+        if (str(pad[2]) != "smd" or "F.Cu" not in sexp.child(pad, "layers")[1:] or angle not in {0, 90}
+                or (x, y) != expected_position or (pad_width, pad_length) not in {(0.27, 1.5), (0.30, 1.20)}):
+            raise DesignError(f"C8734 焊盘 {number} 的排布或尺寸与已核对的 LQFP48 导入版本不一致")
+
+    footprint[:] = [item for item in footprint if not (isinstance(item, list) and
+                     sexp.child(item, "layer") == sexp.node("layer", "F.CrtYd"))]
+    footprint.append(sexp.node("fp_rect", sexp.node("start", -5.25, -5.25), sexp.node("end", 5.25, 5.25),
+                               sexp.node("stroke", sexp.node("width", 0.05), sexp.node("type", sexp.Symbol("solid"))),
+                               sexp.node("fill", sexp.Symbol("no")), sexp.node("layer", "F.CrtYd")))
+    return symbol, footprint
 
 
 def instance_reference(symbol: list, page: SheetPage, project: str) -> str:

@@ -10,6 +10,18 @@ class DesignError(Exception):
     pass
 
 
+class AgentError(DesignError):
+    pass
+
+
+class AgentOutputLimit(AgentError):
+    pass
+
+
+class TemplateError(DesignError):
+    pass
+
+
 @dataclass(frozen=True)
 class Pin:
     ref: str

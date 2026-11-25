@@ -8,6 +8,21 @@ from .spec import BoardRules
 from .workflow import RunInputs, build_workflow, default_run_output
 
 
+def cli_approval(payload: dict) -> dict:
+    print(f"\n[人工确认] {payload.get('title', '')}", file=sys.stderr, flush=True)
+    for label, path in (payload.get("artifacts") or {}).items():
+        print(f"  {label}: {path}", file=sys.stderr, flush=True)
+    while True:
+        answer = input("通过并继续？[Y] 通过 / [R] 打回: ").strip().lower()
+        if answer in {"", "y", "yes"}:
+            return {"approved": True}
+        if answer in {"r", "n", "no"}:
+            feedback = input("请输入修改意见: ").strip()
+            if feedback:
+                return {"approved": False, "feedback": feedback}
+            print("打回必须填写修改意见。", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="eda-agent", description="Design and verify a two-layer KiCad board")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -19,11 +34,16 @@ def main() -> int:
     run.add_argument("--layout-only", action="store_true", help="require the existing schematic's electrical design to be preserved")
     run.add_argument("--review", action="store_true", help="also run AI checklist reviews on an existing schematic")
     run.add_argument("--schematic-only", action="store_true", help="stop after schematic verification and documentation")
+    run.add_argument("--approve", choices=("requirements", "proposal"),
+                     help="accept the last draft of a document handoff in autonomy level 1 or 2")
+    run.add_argument("--autonomy", type=int, choices=(1, 2, 3), default=2,
+                     help="AI autonomy: 1=confirm every delivery, 2=ask when blocked, 3=revise automatically and stop if validation fails")
     run.add_argument("--codex-cli", type=Path, help="override the executable for stages that use Codex CLI")
     run.add_argument("--agent-config", type=Path, help="agent configuration file (default: agents.toml)")
     run.add_argument("--model", help="override the model for every AI stage in this run")
-    run.add_argument("--out", type=Path, help="new output directory (default: runs/<design>-<id>)")
-    run.add_argument("--templates-dir", type=Path, help="directory with design_requirements.md and/or design_proposal.md")
+    run.add_argument("--project-dir", "--out", type=Path, help="new or empty project directory (required with --task)")
+    run.add_argument("--templates-dir", type=Path,
+                     help="optional directory with V04 source templates or Markdown templates for verification runs")
     run.add_argument("--kicad-cli", type=Path, help="path to the KiCad 10.0 or 10.99 CLI executable")
     run.add_argument("--library-root", type=Path, help="KiCad data directory containing symbols/ and footprints/")
     for name, field in BoardRules.model_fields.items():
@@ -32,7 +52,16 @@ def main() -> int:
     run.add_argument("--place", action="append", nargs=4, metavar=("REF", "X", "Y", "ANGLE"),
                      help="fix a footprint at X, Y mm from the board origin with an orthogonal angle")
     commands.add_parser("graph", help="show the fixed workflow in Mermaid syntax")
+    web = commands.add_parser("web", help="start the local web interface")
+    web.add_argument("--host", default="127.0.0.1", help="listen address (default: 127.0.0.1)")
+    web.add_argument("--port", type=int, default=8420, help="listen port (default: 8420)")
+    web.add_argument("--open", action="store_true", help="open the browser after startup")
+    web.add_argument("--pid-file", type=Path, help="write the server process ID for background launchers")
     args = parser.parse_args()
+
+    if args.command == "web":
+        from .web import serve
+        return serve(args.host, args.port, open_browser=args.open, pid_file=args.pid_file)
 
     workflow = build_workflow()
     if args.command == "graph":
@@ -47,6 +76,17 @@ def main() -> int:
         run.error("--new requires a non-empty --task")
     if args.task is not None and not args.task.strip():
         run.error("--task cannot be blank")
+    if args.task and args.project_dir is None:
+        run.error("project development requires --project-dir")
+    if args.approve and not args.task:
+        run.error("--approve requires --task so the workflow can continue after the approved document")
+    if args.approve and args.autonomy == 3:
+        run.error("--approve requires --autonomy 1 or 2")
+    approval = None
+    if args.autonomy == 1:
+        if not sys.stdin.isatty():
+            run.error("--autonomy 1 requires an interactive terminal for approve/reject decisions")
+        approval = cli_approval
     if args.layout_only and (args.schematic is None or not args.task):
         run.error("--layout-only requires an existing schematic and --task")
     if args.schematic_only and args.place:
@@ -65,14 +105,7 @@ def main() -> int:
         run.error(str(error))
 
     project = args.new or args.schematic.stem
-    if args.out is None:
-        args.out = default_run_output(project)
-    output = args.out.resolve()
-    try:
-        output.mkdir(parents=True, exist_ok=False)
-    except OSError as error:
-        print(f"cannot create output directory {output}: {error}", file=sys.stderr)
-        return 2
+    output = (args.project_dir or default_run_output(project)).expanduser().resolve()
 
     inputs = RunInputs(project=project, output=output, schematic=args.schematic.resolve() if args.schematic else None,
                        task=args.task, schematic_only=args.schematic_only, layout_only=args.layout_only, rules=rules,
@@ -80,13 +113,21 @@ def main() -> int:
                        executable=args.kicad_cli, library_root=args.library_root, codex=args.codex_cli, model=args.model,
                        agent_config=args.agent_config,
                        templates_dir=args.templates_dir.resolve() if args.templates_dir else None, review=args.review,
+                       approve=args.approve, autonomy=args.autonomy, approval=approval,
                        review_progress=lambda message: print(message, file=sys.stderr, flush=True))
-    state = workflow.invoke({"inputs": inputs})
+    try:
+        state = workflow.invoke({"inputs": inputs})
+    except Exception as error:
+        print(f"workflow failed: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
     status = state["status"]
-    print(f"{status.upper()} | {output / 'summary.json'}")
+    if state.get("project_initialized"):
+        print(f"{status.upper()} | {output / 'summary.json'}")
     if status != "passed":
         print(f"{state['failed_stage']}: {state['reason']}", file=sys.stderr)
-    return {"passed": 0, "failed": 1, "error": 2}[status]
+        for step in (state.get("handoff") or {}).get("steps", []):
+            print(f"  - {step}", file=sys.stderr)
+    return {"passed": 0, "failed": 1, "error": 2, "needs_human_review": 3}[status]
 
 
 if __name__ == "__main__":

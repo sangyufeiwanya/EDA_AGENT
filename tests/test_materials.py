@@ -1,0 +1,73 @@
+import unittest
+from collections import Counter
+from pathlib import Path
+
+from eda_agent import sexp
+from eda_agent.library import Library
+from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES,
+                                 revise_stm32f103c8_library)
+from eda_agent.schematic import blank_schematic, parse_schematic
+from eda_agent.spec import DesignError
+
+
+def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
+    return sexp.node("pin", sexp.Symbol(electrical_type), sexp.Symbol("line"),
+                     sexp.node("at", -5.08, number * 2.54, 0), sexp.node("length", 2.54),
+                     sexp.node("name", name), sexp.node("number", str(number)))
+
+
+class MaterialTests(unittest.TestCase):
+    def test_stm32_revision_preserves_raw_mapping_and_copper(self):
+        raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(
+            pin(number, name) for number, name in enumerate(STM32F103C8_PIN_NAMES, 1))))
+        footprint = sexp.node("footprint", "LQFP48")
+        for index in range(12):
+            offset = (index - 5.5) * 0.5
+            centers = ((offset, 4.25), (4.25, -offset), (-offset, -4.25), (-4.25, offset))
+            for side, center in enumerate(centers):
+                size = (0.27, 1.5) if side % 2 == 0 else (1.5, 0.27)
+                number = str(1 + index + 12 * side)
+                footprint.append(sexp.node("pad", number, sexp.Symbol("smd"), sexp.Symbol("oval"),
+                                           sexp.node("at", *center), sexp.node("size", *size),
+                                           sexp.node("layers", "F.Cu", "F.Paste", "F.Mask")))
+        footprint.append(sexp.node("fp_line", sexp.node("layer", "F.CrtYd")))
+
+        symbol, revised_footprint = revise_stm32f103c8_library(raw, footprint)
+        raw_pins = sexp.children(sexp.child(raw, "symbol"), "pin")
+        revised_pins = sexp.children(sexp.child(symbol, "symbol"), "pin")
+        self.assertEqual({str(item[1]) for item in raw_pins}, {"unspecified"})
+        self.assertEqual(Counter(str(item[1]) for item in revised_pins),
+                         {"bidirectional": 38, "power_in": 9, "input": 1})
+        self.assertEqual([item[2:] for item in raw_pins], [item[2:] for item in revised_pins])
+        self.assertEqual(sexp.children(revised_footprint, "pad"), sexp.children(footprint, "pad"))
+        self.assertIsNone(sexp.child(revised_footprint, "fp_line"))
+        self.assertEqual(sexp.child(sexp.child(revised_footprint, "fp_rect"), "end")[1:], [5.25, 5.25])
+        sexp.set_child(raw_pins[0], "name", "WRONG")
+        with self.assertRaisesRegex(DesignError, "DS5319"):
+            revise_stm32f103c8_library(raw, footprint)
+
+    def test_embed_enforces_verified_pins_and_migrates_legacy_copy(self):
+        symbol_id = "lcsc_C8734:STM32F103C8T6"
+
+        def symbol_definition(electrical_type: str, identifier: str = symbol_id) -> list:
+            return sexp.node("symbol", identifier, sexp.node("property", "LCSC Part", "C8734"),
+                             sexp.node("symbol", "STM32F103C8T6_0_1", pin(1, "VBAT", electrical_type)))
+
+        def schematic(electrical_type: str | None = None):
+            tree = sexp.parse(blank_schematic("test").source)
+            if electrical_type:
+                sexp.child(tree, "lib_symbols").append(symbol_definition(electrical_type))
+            tree.append(sexp.node("symbol", sexp.node("lib_id", symbol_id), sexp.node("at", 10, 10, 0)))
+            return parse_schematic(sexp.dumps(tree))
+
+        materials = MaterialLibrary(Path.cwd(), Library(Path.cwd(), None))
+        materials.parts["C8734"] = ImportedPart(
+            "C8734", "STM32F103C8T6", symbol_id, "lcsc_C8734:LQFP48",
+            symbol_definition("power_in", "STM32F103C8T6"), Path("symbol"), Path("footprint"), Counter(),
+        )
+        legacy = schematic("unspecified")
+        migrated = materials.embed(legacy, previous=legacy)
+        self.assertIn("(pin power_in line", migrated.source)
+        self.assertEqual(migrated.source, materials.embed(schematic()).source)
+        with self.assertRaisesRegex(DesignError, "工程库不一致"):
+            materials.embed(schematic("output"), previous=legacy)

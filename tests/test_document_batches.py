@@ -1,0 +1,445 @@
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from threading import Barrier, Event, Lock
+from unittest.mock import patch
+
+from pydantic import ValidationError
+
+from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
+from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
+from eda_agent.proposal_batches import ProposalOutline, _select_module, draft_proposal
+from eda_agent.requirement_batches import RequirementOutline, draft_requirements
+from eda_agent.run_runtime import RunRuntime, current_runtime
+from eda_agent.spec import AgentOutputLimit, DesignError
+from eda_agent.word_template import WordSection
+
+
+class DocumentBatchTests(unittest.TestCase):
+    backend = QoderCLI(("qoder",), None, max_retries=10)
+
+    def test_parallel_splits_keep_runtime_and_merge_in_input_order(self):
+        both_started = Barrier(2)
+        first_child_done = Event()
+        active = peak = 0
+        lock = Lock()
+        runtime = RunRuntime(lambda *_: None, lambda: None, lambda: False, lambda *_: None)
+
+        def run(items, key, _title):
+            nonlocal active, peak
+            self.assertIs(current_runtime.get(), runtime)
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if key in {"a", "b"}:
+                    both_started.wait(timeout=5)
+                if key == "a":
+                    raise AgentOutputLimit("上限")
+                if key == "b":
+                    self.assertTrue(first_child_done.wait(5))
+                if key == "a-1":
+                    first_child_done.set()
+                return items[0]
+            finally:
+                with lock:
+                    active -= 1
+
+        calls = DocumentRound(Path("."), Path("."), "并行测试", None, False, max_parallel_agents=2)
+        token = current_runtime.set(runtime)
+        try:
+            self.assertEqual(calls.run_batches([((1, 2), "a", "A"), ((3,), "b", "B"), ((4,), "c", "C")], run),
+                             [1, 2, 3, 4])
+        finally:
+            current_runtime.reset(token)
+        self.assertEqual(peak, 2)
+
+    def test_failed_batch_stops_running_cli_and_does_not_start_queued_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / "agent.py"
+            script.write_text("from pathlib import Path\nimport time\nPath('running').touch()\ntime.sleep(30)\n",
+                              encoding="utf-8")
+            backend = QoderCLI((sys.executable, "-u", str(script)), None, timeout=8, max_retries=0)
+            calls = DocumentRound(root, root, "停止分段", None, False, max_parallel_agents=2)
+
+            def run(_items, key, title):
+                if key == "fail":
+                    deadline = time.monotonic() + 5
+                    while not (root / "running").is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue((root / "running").is_file())
+                    raise DesignError("分段失败")
+                self.assertEqual(key, "slow")
+                return calls.call(backend, RequirementsDraft, "draft", "draft", {}, part=key, title=title)
+
+            with self.assertRaisesRegex(DesignError, "分段失败"):
+                calls.run_batches([((1,), "fail", "失败"), ((2,), "slow", "等待"), ((3,), "queued", "排队")], run)
+            log = (root / "draft-parts" / "slow.log").read_text(encoding="utf-8")
+            self.assertIn("interrupted after a parallel part failed", log)
+            self.assertFalse((root / "draft-parts" / "queued.log").exists())
+
+    def test_output_limit_stops_the_identical_backend_retries(self):
+        envelope = json.dumps({"type": "result", "is_error": True, "stop_reason": "max_tokens",
+                               "subtype": "error_during_execution"}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            completed = subprocess.CompletedProcess([], 1, envelope, b"")
+            with patch("eda_agent.agent_backends.subprocess.run", return_value=completed) as run:
+                with self.assertRaisesRegex(AgentOutputLimit, "输出上限"):
+                    run_structured(self.backend, "task", RequirementsDraft, cwd=root,
+                                   schema=root / "schema.json", response_file=root / "draft.json", log=root / "draft.log")
+            self.assertEqual(run.call_count, 1)
+
+    def test_literal_controls_are_escaped_only_for_a_complete_object(self):
+        original = '{"target":"第一行\n第二行\t数值"}'
+        self.assertEqual(json.loads(extract_json_object(original)), {"target": "第一行\n第二行\t数值"})
+        broken = '{"target":"第一行\n第二行'
+        self.assertEqual(extract_json_object(broken), broken)
+
+    def test_qoder_uses_the_complete_final_message_after_a_truncated_turn(self):
+        partial = '{"target":"未完成\n'
+        final = '{"target":"完整结论"}'
+        stream = "\n".join(json.dumps(event) for event in (
+            {"type": "assistant", "message": {"stop_reason": "max_tokens", "content": [
+                {"type": "text", "text": partial},
+            ]}},
+            {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [
+                {"type": "text", "text": final},
+            ]}},
+            {"type": "assistant", "parent_tool_use_id": "child", "message": {
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": '{"target":"子任务"}'}],
+            }},
+            {"type": "result", "subtype": "success", "stop_reason": "end_turn", "result": partial + final},
+        )).encode("utf-8")
+        self.assertEqual(json.loads(self.backend.response(stream, Path("unused.json"))), {"target": "完整结论"})
+
+    def test_long_review_divides_a_failing_batch_and_checks_cross_section_findings(self):
+        draft = RequirementsDraft(purpose="采样", overview="说明", open_questions=[], items=[
+            {"category": "功能需求", "name": "测量", "target": "16 路", "verification": "时序检查"},
+        ])
+        rows = ["采样条款" + str(i) + "示" * 1900 for i in range(1, 5)]
+        sections = [WordSection("功能需求", 1, tuple(rows))]
+        labels = []
+
+        def respond(_backend, prompt, model, **kwargs):
+            label = kwargs["label"]
+            labels.append(label)
+            if "独立起草" in label:
+                return draft
+            if "文档分段 1/2" in label and "子段" not in label:
+                raise AgentOutputLimit("上限")
+            if "跨段一致性" in label:
+                return model(verdict="revise", findings=[{
+                    "location": "采样条款1、3", "issue": "采样率矛盾", "correction": "统一采样率与验收值",
+                }])
+            return model(verdict="approved", findings=[])
+
+        def render(_draft, path):
+            path.write_bytes(b"rendered")
+            return "\n".join(rows)
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                result, report, _ = draft_and_review(
+                    output, "design_requirements.docx", RequirementsDraft, author=self.backend, reviewer=self.backend,
+                    draft_instructions="draft", review_criteria="review", context={}, render=render,
+                    sections=lambda _: sections, max_rounds=1)
+            self.assertIsNone(result)
+            self.assertFalse((output / "design_requirements.docx").exists())
+            self.assertTrue(all("文档第 1/1 轮" in label for label in labels))
+            self.assertEqual(len([label for label in labels if "子段" in label]), 2)
+            self.assertIn("跨段一致性", labels[-1])
+            record = json.loads((output / report).read_text(encoding="utf-8"))
+            self.assertEqual(record["rounds"][0]["verdict"], "revise")
+
+    def test_requirements_framework_chapters_and_synthesis_are_ordered_and_resumable(self):
+        labels = []
+        both_chapters_running = Barrier(2)
+        chapters = [{
+            "title": title, "scope": "边界",
+            "entries": [{"category": "性能需求", "name": f"指标{i}", "intent": "边界"} for i in numbers],
+        } for title, numbers in (("采样", range(1, 5)), ("供电", range(5, 9)))]
+
+        def respond(backend, prompt, model, **kwargs):
+            labels.append(kwargs["label"])
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "RequirementOutline":
+                self.assertEqual(backend.thinking_budget, 2048)
+                self.assertEqual(payload["framework_max_chars"], FRAMEWORK_TEXT_LIMIT)
+                return model(purpose="采样", overview="基线", open_questions=[], chapters=chapters)
+            if model.__name__ == "RequirementsSynthesis":
+                evidence = json.loads((root / payload["chapter_draft_file"]).read_text(encoding="utf-8"))
+                self.assertEqual(list(evidence["chapters"]), ["采样", "供电"])
+                self.assertEqual(list(evidence["requirements"]), [f"REQ-{i:02d}" for i in range(1, 9)])
+                return model(purpose="采样", overview="已整合章节",
+                             edits=[{"requirement_id": "REQ-08", "field": "verification",
+                                     "before": "核对边界", "after": "统一后的验收"}])
+            self.assertEqual(model.__name__, "RequirementDetails")
+            self.assertEqual(payload["shared_baseline"]["overview"], "基线")
+            self.assertNotIn("previous_draft", payload)
+            both_chapters_running.wait(timeout=5)
+            return model(items=[{"requirement_id": row["requirement_id"], "target": "设置目标",
+                                 "verification": "核对边界", "function": payload["chapter"]}
+                                for row in reversed(payload["assigned_requirements"])])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 1/10 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                draft = draft_requirements(calls, self.backend, "draft", {})
+            resumed = DocumentRound(root, root, "文档第 1/10 轮", None, True)
+            with patch("eda_agent.document_review.run_structured") as invoke:
+                self.assertEqual(draft_requirements(resumed, self.backend, "draft", {}), draft)
+                invoke.assert_not_called()
+        self.assertEqual([item.name for item in draft.items], [f"指标{i}" for i in range(1, 9)])
+        self.assertEqual(draft.items[-1].verification, "统一后的验收")
+        self.assertEqual(len(labels), 4)
+        self.assertIn("起草步骤 1/3", labels[0])
+        self.assertTrue(all("起草步骤 2/3" in label for label in labels[1:3]))
+        self.assertIn("起草步骤 3/3", labels[-1])
+
+    def test_revision_keeps_previous_req_order_and_shifts_generated_bounds(self):
+        previous = RequirementsDraft.model_validate({
+            "purpose": "采样", "overview": "源电阻见 REQ-03", "open_questions": [],
+            "items": [
+                {"category": "功能需求", "name": "输入", "target": "目标", "verification": "旧判据"},
+                {"category": "环境适应性需求", "name": "环境", "target": "保持", "verification": "核对"},
+            ],
+            "low_current_input": {"max_burden_mv": 1, "min_source_resistance_mohm": 1,
+                                  "allocated_source_error_na": 1, "basis": "预算"},
+        })
+        feedback = [{"location": "REQ-01、REQ-03", "issue": "缺少安全性", "correction": "新增绝缘并修改判据"}]
+
+        def respond(_backend, prompt, model, **kwargs):
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "RequirementOutline":
+                self.assertEqual(list(payload["previous_requirements"]), ["REQ-01", "REQ-02"])
+                return model(purpose="采样", overview="源电阻见 REQ-03", open_questions=[], chapters=[
+                    {"title": "环境", "scope": "保持", "previous_ids": ["REQ-02"]},
+                    {"title": "采样", "scope": "修订", "previous_ids": ["REQ-01"], "entries": [
+                        {"category": "安全性需求", "name": "绝缘", "intent": "保护"},
+                    ]},
+                ])
+            if model.__name__ == "RequirementsSynthesis":
+                evidence = json.loads((root / payload["chapter_draft_file"]).read_text(encoding="utf-8"))
+                self.assertEqual(evidence["generated_bound_ids"], {"low_current_input": "REQ-04"})
+                return model(purpose="采样", overview=evidence["baseline"]["overview"], edits=[
+                    {"requirement_id": "REQ-01", "field": "verification", "before": "旧判据", "after": "修改后的判据"},
+                ])
+            self.assertEqual(payload["generated_bound_ids"], {"low_current_input": "REQ-04"})
+            self.assertEqual(payload["revision_feedback"][0]["location"], "REQ-01、REQ-04")
+            return model(items=[
+                {"requirement_id": row["requirement_id"],
+                 "target": (prior or {}).get("target", "绝缘"),
+                 "verification": (prior or {}).get("verification", "检查")}
+                for row in payload["assigned_requirements"]
+                for prior in [payload["previous_rows"].get(row["requirement_id"])]
+            ])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 4/10 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                draft = draft_requirements(calls, self.backend, "draft", {
+                    "previous_draft": previous.model_dump(mode="json"), "revision_feedback": feedback,
+                })
+        self.assertEqual([item.name for item in draft.items], ["输入", "环境", "绝缘"])
+        self.assertEqual(draft.items[1], previous.items[1])
+        self.assertEqual(draft.items[0].verification, "修改后的判据")
+        self.assertEqual(draft.numbered_items()[-1][0], "REQ-04")
+        self.assertEqual(draft.overview, "源电阻见 REQ-04")
+
+    def test_synthesis_output_limit_reuses_completed_chapters_and_keeps_blockers(self):
+        accepted_text = "完整条款" * 400
+        labels = []
+
+        def respond(_backend, prompt, model, **kwargs):
+            labels.append(kwargs["label"])
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "RequirementOutline":
+                return model(purpose="采样", overview="共用参数", open_questions=["封装已核实", "源电阻待证实"], chapters=[{
+                    "title": "前端", "scope": "供电和采集", "entries": [
+                        {"category": "功能需求", "name": "输入", "intent": "采样"},
+                    ],
+                }])
+            if model.__name__ == "RequirementDetails":
+                return model(items=[{"requirement_id": "REQ-01", "target": accepted_text, "verification": "检查"}])
+            if model.__name__ == "RequirementsSynthesis":
+                self.assertLessEqual(len(payload["chapter_digest"]["前端"][0]["target"]), 160)
+                raise AgentOutputLimit("汇总输出上限")
+            self.assertEqual(model.__name__, "RequirementsSummary")
+            self.assertNotIn("chapter_draft_file", payload)
+            return model(purpose="采样", overview="简要汇总", resolved_questions=[1])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 2/10 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                draft = draft_requirements(calls, self.backend, "draft", {})
+            resume = DocumentRound(root, root, "文档第 2/10 轮", None, True)
+            with patch("eda_agent.document_review.run_structured") as invoke:
+                self.assertEqual(draft_requirements(resume, self.backend, "draft", {}), draft)
+                invoke.assert_not_called()
+        self.assertEqual(draft.items[0].target, accepted_text)
+        self.assertEqual(draft.open_questions, ["源电阻待证实"])
+        self.assertEqual(len(labels), 4)
+        self.assertIn("简要汇总", labels[-1])
+
+    def test_resume_uses_only_the_current_rounds_recorded_draft(self):
+        old = RequirementsDraft(purpose="旧稿", overview="旧内容", open_questions=[], items=[{
+            "category": "功能需求", "name": "采集", "target": "旧值", "verification": "检查",
+        }])
+        new = old.model_copy(update={"overview": "新汇总"})
+
+        def render(draft, path):
+            path.write_text(draft.overview, encoding="utf-8")
+            return draft.overview
+
+        for registered in (False, True):
+            with self.subTest(registered=registered), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                review_folder = root / "reports" / "design_requirements"
+                directory = review_folder / "round-01"
+                directory.mkdir(parents=True)
+                (directory / "draft.json").write_text(old.model_dump_json(), encoding="utf-8")
+                (directory / "design_requirements.docx").write_bytes(b"old candidate")
+                entry = {"round": 1, "verdict": "error", "findings": []}
+                if registered:
+                    entry["structured_draft"] = (directory / "draft.json").relative_to(root).as_posix()
+                (review_folder / "review.json").write_text(json.dumps({
+                    "attempt": 1, "status": "error", "rounds": [entry],
+                }), encoding="utf-8")
+                with patch("eda_agent.document_review.run_structured",
+                           side_effect=lambda _backend, _prompt, model, **_kwargs: model(verdict="approved", findings=[])):
+                    result, _, _ = draft_and_review(
+                        root, "design_requirements.md", RequirementsDraft, author=self.backend, reviewer=self.backend,
+                        draft_instructions="draft", review_criteria="review", context={}, render=render,
+                        compose=lambda *_args: new, resume=True,
+                    )
+                self.assertEqual(result, old if registered else new)
+
+    def test_frameworks_reject_overlong_prose(self):
+        with self.assertRaisesRegex(ValidationError, f"最多 {FRAMEWORK_TEXT_LIMIT} 字"):
+            RequirementOutline(purpose="采样", overview="长" * FRAMEWORK_TEXT_LIMIT, open_questions=[],
+                               chapters=[{
+                                   "title": "采样", "scope": "输入", "entries": [
+                                       {"category": "性能需求", "name": "速率", "intent": "采样"},
+                                   ],
+                               }])
+        with self.assertRaisesRegex(ValidationError, f"最多 {FRAMEWORK_TEXT_LIMIT} 字"):
+            ProposalOutline(summary="采样", shared_nets=[], modules=[
+                {"name": str(i), "scope": "长" * 150, "requirement_ids": ["REQ-01"]}
+                for i in range(FRAMEWORK_TEXT_LIMIT // 150 + 1)
+            ])
+
+
+    def test_proposal_joins_declared_net_fragments_and_rejects_other_module_pins(self):
+        context = {
+            "layout_only": False,
+            "approved_requirement_items": {"REQ-01": {"target": "采样"}},
+        }
+        overview = dict(summary="电路", block_diagram=["A → B"], power_tree=["24 V → A"],
+                        power_sequence="序列", power_circuit="稳压", grounding="参考", pcb_layout="分区",
+                        environment="室内", ancillary_design=dict.fromkeys((
+                            "reliability", "emc", "testability", "manufacturability", "maintainability", "safety", "cost"
+                        ), "说明"))
+        labels = []
+        wrong_ref = False
+        synthesis_limit = False
+        selection_started = Barrier(2)
+        wiring_started = Barrier(2)
+
+        def respond(_backend, prompt, model, **kwargs):
+            labels.append(kwargs["label"])
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "ProposalOutline":
+                self.assertEqual(payload["framework_max_chars"], FRAMEWORK_TEXT_LIMIT)
+                return model(summary="电路框架", modules=[
+                    {"name": scope, "scope": "功能", "requirement_ids": ["REQ-01"]} for scope in ("A", "B")
+                ], shared_nets=[{"name": "SIGNAL", "purpose": "接口", "modules": ["A", "B"]}])
+            if model.__name__ == "ModuleSelection":
+                self.assertIn(1 if payload["assigned_module"]["name"] == "A" else 2,
+                              payload["new_reference_numbers"]["examples"])
+                selection_started.wait(timeout=5)
+                ref = "R1" if payload["assigned_module"]["name"] == "A" else "C2"
+                return model(circuit="设计说明", components=[
+                    {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234", "reason": "用途"}
+                ])
+            if model.__name__ == "ModuleWiring":
+                ref = payload["assigned_parts"][0]["ref"]
+                self.assertEqual(payload["known_nets"], {"SIGNAL": "接口"})
+                wiring_started.wait(timeout=5)
+                return model(critical_connections=[{"name": "SIGNAL", "purpose": "接口", "endpoints": [
+                    {"ref": "D1" if wrong_ref else ref, "pin": "1"},
+                ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[])
+            if model.__name__ == "ProposalSynthesis":
+                if "简要汇总" in kwargs["label"]:
+                    self.assertNotIn("chapter_draft_file", payload)
+                    return model(**overview)
+                evidence = json.loads((root / payload["chapter_draft_file"]).read_text(encoding="utf-8"))
+                self.assertEqual([module["name"] for module in evidence["modules"]], ["A", "B"])
+                self.assertEqual([pin["ref"] for pin in evidence["critical_connections"][0]["endpoints"]], ["R1", "C2"])
+                self.assertEqual([row["requirement_id"] for row in evidence["coverage"]], ["REQ-01"])
+                if synthesis_limit:
+                    raise AgentOutputLimit("方案汇总输出上限")
+                return model(**overview)
+            return model(coverage=[{"requirement_id": "REQ-01", "design": "采样",
+                                    "verification": "核对", "module_names": ["A", "B"]}])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 1/10 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                proposal = draft_proposal(calls, self.backend, "draft", context)
+                self.assertEqual(len(labels), 7)
+                self.assertIn("起草步骤 1/3", labels[0])
+                self.assertIn("需求覆盖", labels[-2])
+                self.assertIn("起草步骤 3/3", labels[-1])
+                self.assertEqual([pin.ref for pin in proposal.critical_connections[0].endpoints], ["R1", "C2"])
+                wrong_ref = True
+                with self.assertRaisesRegex(DesignError, "未分配"):
+                    draft_proposal(calls, self.backend, "draft", context)
+                wrong_ref, synthesis_limit = False, True
+                self.assertEqual(draft_proposal(calls, self.backend, "draft", context), proposal)
+                self.assertIn("简要汇总", labels[-1])
+
+    def test_module_selection_limit_uses_numbered_bom_batches_on_resume(self):
+        refs = [f"R{i}" for i in range(1, 7)]
+        sizes = []
+
+        def respond(_backend, prompt, model, **kwargs):
+            if model.__name__ == "ModuleSelection":
+                raise AgentOutputLimit("上限")
+            if model.__name__ == "ModuleInventory":
+                return model(circuit="电路", parts=[{"ref": ref, "specification": "阻值及封装"} for ref in refs])
+            group = json.loads(prompt.rsplit("\n\n", 1)[1])["assigned_parts"]
+            sizes.append(len(group))
+            return model(components=[
+                {"ref": item["ref"], "part": "测试料号", "value": "阻值", "lcsc_part": "C1234", "reason": "用途"}
+                for item in reversed(group)
+            ])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 1/10 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond) as invoke:
+                selected = _select_module(calls, self.backend, "draft", {}, "module-01-parts", "元件选型")
+            self.assertEqual([part.ref for part in selected.components], refs)
+            self.assertCountEqual(sizes, [5, 1])
+            self.assertEqual(invoke.call_count, 4)
+
+            resumed = DocumentRound(root, root, "文档第 1/10 轮", None, True)
+            with patch("eda_agent.document_review.run_structured") as invoke:
+                self.assertEqual(_select_module(resumed, self.backend, "draft", {}, "module-01-parts", "元件选型"),
+                                 selected)
+            invoke.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

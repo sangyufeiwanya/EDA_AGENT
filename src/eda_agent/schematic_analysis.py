@@ -59,6 +59,7 @@ class SourceComponent(AnalysisRecord):
     value: str
     lcsc_part: str
     pins: tuple[str, ...]
+    mpn: str = ""
 
 
 class CircuitAnalysis(AnalysisRecord):
@@ -68,6 +69,7 @@ class CircuitAnalysis(AnalysisRecord):
     existing_nets: tuple[CircuitNet, ...]
     planned_nets: tuple[CircuitNet, ...]
     source_no_connects: tuple[PinEndpoint, ...]
+    planned_no_connects: tuple[PinEndpoint, ...] = ()
 
 
 class FunctionalBlock(AnalysisRecord):
@@ -104,6 +106,7 @@ def _source_inventory(path: Path, assigned_names: set[str]) -> tuple[
             ref=ref, value=item.findtext("value", ""),
             lcsc_part=item.findtext(f"./fields/field[@name='{LCSC_FIELD}']", ""),
             pins=tuple(sorted({pin.attrib['num'] for pin in item.findall('./units/unit/pins/pin')})),
+            mpn=item.findtext("./fields/field[@name='MPN']", ""),
         )
     nets = []
     explicit_nc = []
@@ -169,11 +172,14 @@ def analyze_circuit(project: SchematicProject, snapshot: SchematicSnapshot, prop
         source_components, existing_nets, confirmed_nc = _source_inventory(source_netlist, labels)
     planned_nets = tuple(CircuitNet(name=net.name, endpoints=tuple(net.endpoints), purpose=net.purpose)
                          for net in proposal.critical_connections)
-    nc = {(pin.ref, pin.pin) for pin in confirmed_nc}
+    planned_no_connects = tuple(PinEndpoint(ref=pin.ref, pin=pin.pin) for pin in proposal.intentional_no_connects)
+    source_nc = {(pin.ref, pin.pin) for pin in confirmed_nc}
+    planned_nc = {(pin.ref, pin.pin) for pin in planned_no_connects}
     existing = {(pin.ref, pin.pin): net.name for net in existing_nets if net.named or len(net.endpoints) > 1
                 for pin in net.endpoints
-                if (pin.ref, pin.pin) not in nc}
+                if (pin.ref, pin.pin) not in source_nc | planned_nc}
     planned = {(pin.ref, pin.pin): net.name for net in planned_nets for pin in net.endpoints}
+    nc = (source_nc - planned.keys()) | planned_nc
 
     components = {}
     selections = {part.ref: part for part in proposal.components}
@@ -226,12 +232,12 @@ def analyze_circuit(project: SchematicProject, snapshot: SchematicSnapshot, prop
             )
 
     actual_pins = {(component.ref, pin.number) for component in components.values() for pin in component.pins}
-    if unknown := planned.keys() - actual_pins:
+    if unknown := (planned.keys() | planned_nc) - actual_pins:
         pins = ", ".join(f"{ref}.{pin}" for ref, pin in sorted(unknown))
         raise DesignError(f"design proposal references pins absent from the imported symbols: {pins}")
     return CircuitAnalysis(sheets=tuple(page.context() for page in snapshot.pages), components=tuple(components.values()),
                            source_components=source_components, existing_nets=existing_nets, planned_nets=planned_nets,
-                           source_no_connects=confirmed_nc)
+                           source_no_connects=confirmed_nc, planned_no_connects=planned_no_connects)
 
 
 def partition_circuit(analysis: CircuitAnalysis, proposal: DesignProposal) -> FunctionalPartition:
@@ -271,10 +277,14 @@ def _endpoint_set(net: CircuitNet) -> frozenset[tuple[str, str]]:
 
 def verify_planned_connectivity(analysis: CircuitAnalysis, final_netlist: Path) -> None:
     source_names = {net.name for net in analysis.existing_nets if net.named}
-    _, nets, _ = _source_inventory(final_netlist, source_names)
+    _, nets, final_nc = _source_inventory(final_netlist, source_names)
     actual = {_endpoint_set(net): net for net in nets if net.named or len(net.endpoints) > 1}
     planned = {_endpoint_set(net): net for net in analysis.planned_nets}
     reassigned = {pin for endpoints in planned for pin in endpoints}
+    expected_nc = {(pin.ref, pin.pin) for pin in analysis.source_no_connects} - reassigned
+    planned_nc = {(pin.ref, pin.pin) for pin in analysis.planned_no_connects}
+    expected_nc |= planned_nc
+    reassigned |= planned_nc
     preserved = {}
     optional = set()
     for net in analysis.existing_nets:
@@ -298,6 +308,11 @@ def verify_planned_connectivity(analysis: CircuitAnalysis, final_netlist: Path) 
     for endpoints in sorted(actual.keys() - expected.keys() - optional, key=lambda group: sorted(group)):
         pins = ", ".join(f"{ref}.{pin}" for ref, pin in sorted(endpoints))
         differences.append(f"unexpected net {actual[endpoints].name}: {pins}")
+    actual_nc = {(pin.ref, pin.pin) for pin in final_nc}
+    for ref, pin in sorted(expected_nc - actual_nc):
+        differences.append(f"missing no-connect marker for {ref}.{pin}")
+    for ref, pin in sorted(actual_nc - expected_nc):
+        differences.append(f"unplanned no-connect marker for {ref}.{pin}")
     if differences:
         raise DesignError("schematic connectivity differs from the design and retained source nets: " + " | ".join(differences))
 
@@ -332,7 +347,9 @@ def verify_source_connectivity(analysis: CircuitAnalysis, final_netlist: Path) -
         new_pins, new_name = after.get(pin, (None, None))
         if old_pins != new_pins or (pin in must_keep_name and old_name != new_name):
             differences.append(f"{pin[0]}.{pin[1]} changed net or endpoints ({old_name!r} → {new_name!r})")
-    removed_nc = {(pin.ref, pin.pin) for pin in analysis.source_no_connects} - {(pin.ref, pin.pin) for pin in nc}
-    differences.extend(f"{ref}.{pin} explicit no-connect removed" for ref, pin in sorted(removed_nc))
+    before_nc = {(pin.ref, pin.pin) for pin in analysis.source_no_connects}
+    after_nc = {(pin.ref, pin.pin) for pin in nc}
+    differences.extend(f"{ref}.{pin} explicit no-connect removed" for ref, pin in sorted(before_nc - after_nc))
+    differences.extend(f"{ref}.{pin} explicit no-connect added" for ref, pin in sorted(after_nc - before_nc))
     if differences:
         raise DesignError("layout changed source schematic electrical design: " + " | ".join(differences))

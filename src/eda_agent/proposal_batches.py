@@ -1,0 +1,390 @@
+"""Draft a proposal from a short architecture, independent modules and a lead synthesis."""
+
+import re
+from itertools import batched
+from typing import Annotated, Sequence
+from xml.etree import ElementTree as ET
+
+from pydantic import Field, ValidationError, model_validator
+
+from .agent_backends import AgentBackend
+from .design_document_sections import ControllerPin, InterfacePin, ProposalDraft, ProposalOverview, RequirementCoverage
+from .design_plan import ComponentSelection, CriticalConnection, IntentionalNoConnect, ModuleCircuit, PlanRecord, Text
+from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, check_framework_length, compact_drafting_agent,
+                              synthesis_excerpt)
+from .spec import AgentOutputLimit, DesignError
+
+
+class ModuleScope(PlanRecord):
+    name: Text = Field(max_length=60)
+    scope: Text = Field(max_length=150)
+    requirement_ids: list[Text]
+    source_refs: list[Text] = Field(default_factory=list)
+    fixed_new_refs: list[Text] = Field(default_factory=list)
+
+
+class SharedNet(PlanRecord):
+    name: Text
+    purpose: Text = Field(max_length=100)
+    modules: list[Text] = Field(min_length=2)
+
+
+class ProposalOutline(PlanRecord):
+    summary: Text = Field(max_length=300)
+    modules: list[ModuleScope] = Field(min_length=1)
+    shared_nets: list[SharedNet]
+
+    @model_validator(mode="after")
+    def check_length(self) -> "ProposalOutline":
+        check_framework_length([self.summary, *(text for module in self.modules for text in (module.name, module.scope)),
+                                *(net.purpose for net in self.shared_nets)])
+        return self
+
+
+PROPOSAL_SYNTHESIS_TEXT_LIMIT = 2500
+
+
+class ProposalSynthesis(ProposalOverview):
+    block_diagram: list[Annotated[Text, Field(max_length=120)]] = Field(min_length=1)
+    power_tree: list[Annotated[Text, Field(max_length=120)]] = Field(min_length=1)
+    power_sequence: Text = Field(max_length=240)
+    power_circuit: Text = Field(max_length=240)
+    grounding: Text = Field(max_length=240)
+    pcb_layout: Text = Field(max_length=240)
+    environment: Text = Field(max_length=180)
+
+    @model_validator(mode="after")
+    def check_length(self) -> "ProposalSynthesis":
+        text = [self.summary, *self.block_diagram, *self.power_tree, self.power_sequence,
+                self.power_circuit, self.grounding, self.pcb_layout, self.environment,
+                *self.ancillary_design.model_dump().values()]
+        if sum(map(len, text)) > PROPOSAL_SYNTHESIS_TEXT_LIMIT:
+            raise ValueError(f"方案汇总正文最多 {PROPOSAL_SYNTHESIS_TEXT_LIMIT} 字")
+        return self
+
+
+class PartSelection(PlanRecord):
+    components: list[ComponentSelection] = Field(min_length=1)
+
+
+class ModuleSelection(PartSelection):
+    circuit: Text
+
+
+class PartNeed(PlanRecord):
+    ref: Text
+    specification: Text
+
+
+class ModuleInventory(PlanRecord):
+    circuit: Text
+    parts: list[PartNeed] = Field(min_length=1)
+
+
+class ModuleWiring(PlanRecord):
+    critical_connections: list[CriticalConnection]
+    intentional_no_connects: list[IntentionalNoConnect]
+    controller_pins: list[ControllerPin]
+    interface_pins: list[InterfacePin]
+
+
+class CoverageBatch(PlanRecord):
+    coverage: list[RequirementCoverage] = Field(min_length=1)
+
+
+def _source_inventory(xml: str | None) -> tuple[set[str], dict[str, list[dict]]]:
+    if not xml:
+        return set(), {}
+    try:
+        root = ET.fromstring(xml)
+        refs = {row.attrib["ref"] for row in root.findall("./components/comp") if not row.attrib["ref"].startswith("#")}
+        nets = {net.attrib["name"]: [
+            {"ref": node.attrib["ref"], "pin": node.attrib["pin"], "type": node.get("pintype")}
+            for node in net.findall("node") if node.attrib["ref"] in refs
+        ] for net in root.findall("./nets/net")}
+    except (ET.ParseError, KeyError) as error:
+        raise DesignError(f"无法读取分段设计的 KiCad 源网表：{error}") from error
+    return refs, nets
+
+
+def _validate_outline(outline: ProposalOutline, required: dict, source_refs: set[str], layout_only: bool) -> None:
+    modules = [scope.name for scope in outline.modules]
+    assigned = [ref for scope in outline.modules for ref in scope.source_refs]
+    nets = [net.name for net in outline.shared_nets]
+    if len(set(modules)) != len(modules) or len(set(nets)) != len(nets):
+        raise DesignError("方案提纲的模块名称和跨模块网名必须唯一")
+    if len(set(assigned)) != len(assigned) or set(assigned) - source_refs:
+        raise DesignError("方案提纲引用了不存在或重复分配的源器件位号")
+    if layout_only and set(assigned) != source_refs:
+        raise DesignError("仅调整版面时，方案提纲必须分配全部源器件位号")
+    if any(set(scope.requirement_ids) - required.keys() for scope in outline.modules):
+        raise DesignError("方案提纲引用了未批准的需求编号")
+    if any(set(net.modules) - set(modules) or len(set(net.modules)) != len(net.modules) for net in outline.shared_nets):
+        raise DesignError("跨模块网络必须使用已定义且不同的模块名称")
+
+
+def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict,
+                   key: str, title: str) -> ModuleSelection:
+    select = ("\n\nSelect every physical part for the assigned module and describe the circuit, key calculations "
+              "and placement needs. Use exact orderable models, LCSC numbers and applicable manufacturer evidence. "
+              "Reuse researched parts when their complete specifications match. Respect designator ownership. "
+              "Do not enumerate nets, pin maps, or requirement coverage in this response.")
+    try:
+        return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title)
+    except AgentOutputLimit:
+        calls.notify(f"{title} · 输出达到上限，改为先列位号再分批选型")
+    inventory = calls.call(author, ModuleInventory, "draft", instructions + """
+
+Identify every physical part needed in the assigned module. Give a concise circuit design and a list of unique
+designators with the required role, nominal value, electrical ratings and footprint constraints. Respect scoped
+existing parts and all designator assignments. Do not search or write manufacturer evidence in this response.
+""", context, part=f"{key}-inventory", title=f"{title} · 位号清单")
+    refs = [item.ref for item in inventory.parts]
+    if len(set(refs)) != len(refs):
+        raise DesignError(f"{title} 的位号清单重复")
+
+    def select_parts(group: Sequence[PartNeed], part: str, label: str) -> PartSelection:
+        result = calls.call(author, PartSelection, "draft", instructions + """
+
+Select only the assigned designators. Provide one exact orderable part, LCSC number and applicable manufacturer
+evidence per assigned designator. Match the specification and preserve existing parts outside the change scope.
+Do not include other designators, circuit prose, nets or coverage.
+""", {**context, "module_circuit": inventory.circuit, "assigned_parts": [item.model_dump() for item in group]},
+                            part=part, title=label)
+        actual = [item.ref for item in result.components]
+        if len(actual) != len(group) or set(actual) != {item.ref for item in group}:
+            raise DesignError(f"{label} 必须逐项且唯一填写指定器件位号")
+        return result
+
+    groups = list(batched(inventory.parts, 5))
+    batches = calls.run_batches([
+        (group, f"{key}-{index:02d}", f"{title} {index}/{len(groups)}") for index, group in enumerate(groups, 1)
+    ], select_parts)
+    selected = {part.ref: part for batch in batches for part in batch.components}
+    return ModuleSelection(circuit=inventory.circuit, components=[selected[ref] for ref in refs])
+
+
+def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict) -> ProposalDraft:
+    previous = context.get("previous_draft") or {}
+    required = context["approved_requirement_items"]
+    source_refs, source_nets = _source_inventory(context.get("source_netlist_xml"))
+    board = {key: value for key, value in context.items()
+             if key not in {"previous_draft", "approved_requirement_items", "source_schematics",
+                            "source_netlist_xml", "approved_requirements"}}
+    prior_parts = {part["ref"]: part for part in previous.get("components", [])}
+    prior_modules = {module["name"]: module for module in previous.get("modules", [])}
+    compact = compact_drafting_agent(author)
+    plan = calls.call(compact, ProposalOutline, "draft", instructions + f"""
+
+Step 1 of 3. Write only a concise proposal framework in Chinese. Use at most {FRAMEWORK_TEXT_LIMIT}
+characters of prose across the summary, module names/scopes and shared-net purposes. Split the board into
+coherent functional chapters that different authors can design independently. Define shared physical net
+names and exact participating chapters, including power/ground. Assign source designators to their modules.
+Preserve stable module names and scope of prior work where applicable. Assign approved requirement IDs as
+relevant. Include fixed_new_refs only for new designators explicitly fixed by the input or approved
+requirements. Do not select components, detail electrical calculations, enumerate pins or draft full sections.
+""", {**board, "framework_max_chars": FRAMEWORK_TEXT_LIMIT,
+       "approved_requirement_items": required,
+       "source_refs": sorted(source_refs), "previous_modules": {
+           name: module["component_refs"] for name, module in prior_modules.items()
+       }}, part="framework", title=f"起草步骤 1/3 · 方案框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）")
+    _validate_outline(plan, required, source_refs, bool(context["layout_only"]))
+
+    scopes = plan.modules
+    shared_nets = {net.name: set(net.modules) for net in plan.shared_nets}
+    source_owners = {ref: scope.name for scope in scopes for ref in scope.source_refs}
+    allowed_shared = dict(shared_nets)
+    for name, endpoints in source_nets.items():
+        participants = {source_owners[pin["ref"]] for pin in endpoints if pin["ref"] in source_owners}
+        if len(participants) > 1:
+            allowed_shared.setdefault(name, participants)
+
+    # Allocate disjoint numeric sequences for new parts before the module authors start.
+    # Source and previously selected designators keep their explicit ownership.
+    reserved = {ref: None for ref in source_refs | prior_parts.keys()}
+    reserved.update((ref, name) for name, module in prior_modules.items() for ref in module["component_refs"]
+                    if ref in prior_parts and ref not in source_refs)
+    reserved.update(source_owners)
+    reference_number = re.compile(r"[A-Z]+(\d+)")
+    fixed = set()
+    for scope in scopes:
+        for ref in scope.fixed_new_refs:
+            if (ref in fixed or ref in source_refs or not reference_number.fullmatch(ref)
+                    or (ref in reserved and reserved[ref] != scope.name)):
+                raise DesignError(f"方案框架重复或错误分配固定位号 {ref}")
+            fixed.add(ref)
+            reserved[ref] = scope.name
+    start = 1 + max((int(match[1]) for ref in reserved if (match := reference_number.fullmatch(ref.upper()))),
+                    default=0)
+    plan_context = {**board, "framework": plan.summary, "module_plan": [scope.model_dump() for scope in scopes],
+                    "shared_nets": [net.model_dump() for net in plan.shared_nets]}
+
+    def write_module(group: Sequence[tuple[int, ModuleScope]], key: str, title: str
+                     ) -> tuple[ModuleCircuit, list[ComponentSelection], list[ModuleWiring]]:
+        index, scope = group[0]
+        local_previous = prior_modules.get(scope.name, {})
+        first = start + index
+        stride = len(scopes)
+        module_context = {
+            **plan_context, "assigned_module": scope.model_dump(),
+            "approved_requirement_items": {identifier: required[identifier] for identifier in scope.requirement_ids},
+            "owned_designators": sorted(ref for ref, owner in reserved.items() if owner == scope.name),
+            "existing_designators": sorted(source_refs),
+            "new_reference_numbers": {"first": first, "step": stride,
+                                      "examples": list(range(first, first + 8 * stride, stride))},
+            "previous_module": local_previous, "previous_module_parts": [
+                prior_parts[ref] for ref in local_previous.get("component_refs", []) if ref in prior_parts
+            ],
+        }
+        selection = _select_module(calls, author, instructions + """
+
+Step 2 of 3. Enrich only this module chapter. Use its owned designators for source, prior or explicitly fixed parts.
+For other new designators, use the given numeric sequence with the correct KiCad prefix, such as R, C or U.
+Do not take a designator from another chapter. If only adjusting layout, keep exactly the assigned source parts.
+""", module_context, f"{key}-parts", f"{title} · 器件选型")
+        refs = [part.ref for part in selection.components]
+        if len(set(refs)) != len(refs):
+            raise DesignError(f"{title} 的器件位号重复")
+        for ref in refs:
+            if ref in reserved:
+                owned = reserved[ref] == scope.name
+            else:
+                match = reference_number.fullmatch(ref)
+                owned = match is not None and int(match[1]) >= first and (int(match[1]) - first) % stride == 0
+            if not owned:
+                raise DesignError(f"{title} 的器件位号 {ref} 不属于本章节")
+        if context["layout_only"] and set(refs) != set(scope.source_refs):
+            raise DesignError(f"{scope.name} 在仅调整版面时增删了器件")
+        if missing := set(scope.fixed_new_refs) - set(refs):
+            raise DesignError(f"{title} 缺少任务指定的固定位号：{'、'.join(sorted(missing))}")
+
+        module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
+        pin_groups = list(batched(selection.components, 6))
+        local_source = {name: pins for name, pins in source_nets.items()
+                        if any(pin["ref"] in refs for pin in pins)}
+        known = {net.name: net.purpose for net in plan.shared_nets if module.name in net.modules}
+
+        def write_pins(parts: Sequence[ComponentSelection], part: str, label: str) -> ModuleWiring:
+            local_refs = {component.ref for component in parts}
+            result = calls.call(author, ModuleWiring, "draft", instructions + """
+
+Step 2 of 3. Develop the pin and network content for this module chapter. Assign nets and intentional
+no-connects only for the physical pins of the assigned parts. Each owned pin can appear once.
+For nets spanning batches use the existing name and list only endpoints in this batch. For nets spanning
+chapters use the exact shared net name. Keep existing names and connections outside the edit scope.
+Include controller and external interface annotations only for the assigned parts. Treat other chapters'
+parts as read-only. The program joins a local one-pin fragment of a shared net to its other endpoints.
+""", {**plan_context, "assigned_module": module.model_dump(),
+       "assigned_parts": [component.model_dump() for component in parts],
+       "module_part_designators": refs, "known_nets": known,
+       "allowed_shared_nets": {name: sorted(participants) for name, participants in allowed_shared.items()
+                               if module.name in participants},
+       "source_nets_for_module": local_source}, part=part, title=label)
+            used = {pin.ref for net in result.critical_connections for pin in net.endpoints}
+            used.update(pin.ref for pin in [*result.intentional_no_connects, *result.controller_pins, *result.interface_pins])
+            if used - local_refs:
+                raise DesignError(f"{label} 引用了本批未分配的器件位号：{'、'.join(sorted(used - local_refs))}")
+            for net in result.critical_connections:
+                if net.name in allowed_shared and module.name not in allowed_shared[net.name]:
+                    raise DesignError(f"网络 {net.name} 不属于章节 {module.name} 的跨模块接口")
+                known.setdefault(net.name, net.purpose)
+            return result
+
+        wiring = [batch for j, parts in enumerate(pin_groups, 1) for batch in calls.subdivide(
+            parts, f"{key}-pins-{j:02d}", f"{title} · 引脚与网络 {j}/{len(pin_groups)}", write_pins
+        )]
+        return module, selection.components, wiring
+
+    chapters = calls.run_batches([
+        (((index, scope),), f"module-{index + 1:02d}",
+         f"起草步骤 2/3 · 方案章节 {index + 1}/{len(scopes)} · {scope.name}")
+        for index, scope in enumerate(scopes)
+    ], write_module)
+
+    modules = [module for module, _, _ in chapters]
+    components = [component for _, parts, _ in chapters for component in parts]
+    wiring: dict[str, CriticalConnection] = {}
+    wired_by: dict[str, set[str]] = {}
+    no_connects = []
+    controllers = []
+    interfaces = []
+    for module, _, batches in chapters:
+        for pins in batches:
+            no_connects.extend(pins.intentional_no_connects)
+            controllers.extend(pins.controller_pins)
+            interfaces.extend(pins.interface_pins)
+            for net in pins.critical_connections:
+                participants = wired_by.setdefault(net.name, set())
+                participants.add(module.name)
+                if len(participants) > 1 and net.name not in allowed_shared:
+                    raise DesignError(f"网络 {net.name} 在多个章节中重复且未声明为共享网络")
+                if earlier := wiring.get(net.name):
+                    net = earlier.model_copy(update={"endpoints": [*earlier.endpoints, *net.endpoints],
+                                                     "single_endpoint_reason": None})
+                wiring[net.name] = net
+
+    for net, expected in shared_nets.items():
+        if wired_by.get(net) != expected:
+            raise DesignError(f"跨模块网络 {net} 缺少已声明模块的实际端点")
+
+    def cover_rows(group: Sequence[str], key: str, title: str) -> CoverageBatch:
+        result = calls.call(author, CoverageBatch, "draft", instructions + """
+
+Step 2 of 3. Draft the assigned requirement-coverage rows. Output every assigned requirement exactly once
+with a concrete implementation and verification backed by the completed modules. Mark genuinely out-of-scope
+requirements not_applicable and unresolved ones blocked. Do not propose new circuits.
+""", {**board, "framework": plan.summary, "assigned_requirements": {identifier: required[identifier] for identifier in group},
+       "implemented_modules": [module.model_dump() for module in modules]}, part=key, title=title)
+        ids = [item.requirement_id for item in result.coverage]
+        if len(ids) != len(group) or set(ids) != set(group):
+            raise DesignError(f"{title} 必须逐项且唯一填写指定需求编号")
+        return result
+
+    groups = list(batched(required, 7))
+    results = calls.run_batches([
+        (group, f"coverage-{i:02d}", f"起草步骤 2/3 · 需求覆盖分段 {i}/{len(groups)}")
+        for i, group in enumerate(groups, 1)
+    ], cover_rows)
+    coverage = {item.requirement_id: item for result in results for item in result.coverage}
+
+    sections = {"components": components, "modules": modules, "critical_connections": list(wiring.values()),
+                "intentional_no_connects": no_connects, "controller_pins": controllers, "interface_pins": interfaces,
+                "coverage": [coverage[identifier] for identifier in required]}
+    evidence = calls.synthesis_input({
+        "framework": plan.model_dump(mode="json"),
+        "approved_requirements": required,
+        **{name: [row.model_dump(mode="json") for row in values] for name, values in sections.items()},
+    })
+    summary_context = {key: board[key] for key in ("user_task", "autonomy", "deliverables", "board_constraints",
+                                                  "engineering_acceptance") if key in board}
+    summary_context.update(framework=plan.summary, module_scopes={scope.name: scope.scope for scope in scopes},
+                           shared_nets=[net.model_dump() for net in plan.shared_nets])
+    title = "起草步骤 3/3 · 汇总全部方案章节"
+    summary_instructions = f"""
+Step 3 of 3. Write only the integrated board-level sections in Chinese, with no more than
+{PROPOSAL_SYNTHESIS_TEXT_LIMIT} characters in total. Cover the summary, functional diagram, power,
+grounding, layout, environmental and other common design topics. Base your explanation on the supplied
+module scopes and shared nets. The program retains the chapter component tables, wiring and coverage as
+written. Do not reproduce them, invent connections or imply that unperformed checks passed.
+"""
+    try:
+        synthesis = calls.call(compact, ProposalSynthesis, "draft", summary_instructions + """
+Use module_digest and requirement_coverage as your working evidence. Use chapter_draft_file only if
+you need a specific detail, using offset and at most 30 lines. Do not read the whole file.
+""", {**summary_context, **evidence, "module_digest": {
+            module.name: synthesis_excerpt(module.circuit, 240) for module in modules
+        }, "requirement_coverage": [{"id": identifier, "status": coverage[identifier].status,
+                                     "modules": coverage[identifier].module_names} for identifier in required]},
+                               part="synthesis", title=title)
+    except AgentOutputLimit:
+        calls.notify(f"{title} · 输出达到上限，切换为简要汇总")
+        synthesis = calls.call(compact, ProposalSynthesis, "draft", summary_instructions + """
+Use the supplied framework and module scopes. Give one short sentence or diagram line per field and no
+more than 1,200 characters overall. The module circuit text and tables will be merged unchanged.
+""", summary_context, part="synthesis-brief", title=f"{title} · 简要汇总")
+
+    try:
+        return ProposalDraft.model_validate({**synthesis.model_dump(mode="json"), **sections})
+    except ValidationError as error:
+        details = "；".join(item["msg"] for item in error.errors(include_input=False, include_url=False))
+        raise DesignError(f"章节汇总后的方案结构无效：{details}") from error

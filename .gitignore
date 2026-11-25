@@ -9,5 +9,6 @@ __pycache__/
 *.lck
 *-backups/
 /runs/
+/.local-run/
 /.local-archive/
 /dist/

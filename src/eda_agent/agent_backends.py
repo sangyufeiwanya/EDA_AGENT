@@ -5,20 +5,34 @@ import shutil
 import subprocess
 import tomllib
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import ClassVar, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .spec import DesignError
+from .agent_stream import AttemptInterrupted, run_streaming
+from .run_runtime import current_batch_stop, current_runtime
+from .spec import AgentError, AgentOutputLimit, DesignError
 
 
 Response = TypeVar("Response", bound=BaseModel)
 CONFIG_FILE = "agents.toml"
-AgentStage = Literal["design_plan", "schematic_layout", "schematic_design", "schematic_review"]
-DESIGN_STAGES: tuple[AgentStage, ...] = ("design_plan", "schematic_layout", "schematic_design", "schematic_review")
+DEFAULT_TIMEOUT = 900.0
+DEFAULT_MAX_RETRIES = 1
+DEFAULT_DOCUMENT_ROUNDS = 3
+DEFAULT_MAX_PARALLEL_AGENTS = 3
+QODER_PARTIAL_MESSAGES = "--include-partial-messages"
+_UNKNOWN_QODER_PARTIAL = re.compile(rb"(?:unknown|unrecogni[sz]ed|unsupported)\s+(?:option|flag)[^\n]*"
+                                    rb"--include-partial-messages", re.IGNORECASE)
+AgentStage = Literal["design_requirements", "requirements_review", "design_plan", "proposal_review",
+                     "schematic_layout", "schematic_design", "schematic_review"]
+DESIGN_STAGES: tuple[AgentStage, ...] = ("design_requirements", "requirements_review", "design_plan", "proposal_review",
+                                       "schematic_layout", "schematic_design", "schematic_review")
+MATERIAL_RESEARCH_STAGES = {"design_plan", "proposal_review"}
 
 
 class BackendOptions(BaseModel):
@@ -26,6 +40,8 @@ class BackendOptions(BaseModel):
 
     executable: str | None = None
     model: str | None = None
+    timeout: float | None = Field(default=None, gt=0)
+    max_retries: int | None = Field(default=None, ge=0, strict=True)
 
 
 class StageOptions(BaseModel):
@@ -33,6 +49,8 @@ class StageOptions(BaseModel):
 
     backend: str | None = None
     model: str | None = None
+    timeout: float | None = Field(default=None, gt=0)
+    max_retries: int | None = Field(default=None, ge=0, strict=True)
 
 
 class AgentConfig(BaseModel):
@@ -41,12 +59,19 @@ class AgentConfig(BaseModel):
     backend: str = "codexcli"
     backends: dict[str, BackendOptions] = Field(default_factory=dict)
     stages: dict[AgentStage, StageOptions] = Field(default_factory=dict)
+    timeout: float = Field(default=DEFAULT_TIMEOUT, gt=0)
+    max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0, strict=True)
+    max_document_rounds: int = Field(default=DEFAULT_DOCUMENT_ROUNDS, ge=1, strict=True)
+    max_parallel_agents: int = Field(default=DEFAULT_MAX_PARALLEL_AGENTS, ge=1, strict=True)
 
 
 @dataclass(frozen=True)
 class AgentBackend(ABC):
     command: tuple[str, ...]
     model: str | None
+    timeout: float = DEFAULT_TIMEOUT
+    material_research: bool = False
+    max_retries: int = DEFAULT_MAX_RETRIES
     name: ClassVar[str]
     executable_env: ClassVar[str]
     windows_executables: ClassVar[tuple[str, ...]]
@@ -61,6 +86,22 @@ class AgentBackend(ABC):
     def response(self, stdout: bytes, response_file: Path) -> str:
         pass
 
+    def reached_output_limit(self, stdout: bytes, stderr: bytes) -> bool:
+        return False
+
+
+def _json_events(lines):
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+_OUTPUT_LIMIT = re.compile(r"output token limit|max[_ ]output[_ ]tokens|max[_ ]tokens", re.IGNORECASE)
+
 
 class CodexCLI(AgentBackend):
     name = "codexcli"
@@ -73,6 +114,10 @@ class CodexCLI(AgentBackend):
         command = [*self.command, "-a", "never", "exec", "--sandbox", "read-only", "--ephemeral",
                    "--ignore-user-config", "--skip-git-repo-check", "--output-schema", str(schema),
                    "--output-last-message", str(response_file)]
+        if self.material_research:
+            command.extend(["--config", 'web_search="live"'])
+        if self.material_research or current_runtime.get():
+            command.append("--json")
         if self.model:
             command.extend(["--model", self.model])
         return [*command, "-"], prompt
@@ -82,8 +127,15 @@ class CodexCLI(AgentBackend):
             raise DesignError("missing Codex response file")
         return response_file.read_text(encoding="utf-8-sig")
 
+    def reached_output_limit(self, stdout: bytes, stderr: bytes) -> bool:
+        output = stdout.decode("utf-8-sig", errors="replace")
+        return any(_OUTPUT_LIMIT.search(str(event.get("error") or event.get("message") or ""))
+                   for event in _json_events(output.splitlines()) if event.get("type") in {"error", "turn.failed"})
 
+
+@dataclass(frozen=True)
 class QoderCLI(AgentBackend):
+    thinking_budget: int | None = None
     name = "qodercli"
     executable_env = "EDA_QODER_CLI"
     windows_executables = ("qodercli.exe", "qoder.exe", "qodercli.cmd", "qoder.cmd")
@@ -91,22 +143,35 @@ class QoderCLI(AgentBackend):
     npm_entry = Path("@qoder-ai/qodercli/bundle/qodercli.js")
 
     def invocation(self, prompt: str, schema: Path, response_file: Path) -> tuple[list[str], str]:
-        command = [*self.command, "--print", "--input-format", "text", "--output-format", "json",
+        read_tools = "Read,Glob,Grep"
+        live = current_runtime.get() is not None
+        output_format = "stream-json" if self.material_research or live else "json"
+        if self.material_research:
+            read_tools += ",WebSearch,WebFetch"
+        command = [*self.command, "--print", "--input-format", "text", "--output-format", output_format,
                    "--no-session-persistence", "--permission-mode", "dont_ask", "--strict-mcp-config",
-                   "--tools", "Read,Glob,Grep"]
+                   "--tools", read_tools]
+        if live:
+            command.append(QODER_PARTIAL_MESSAGES)
+        if self.material_research:
+            command.extend(["--allowed-tools", "WebSearch,WebFetch"])
+        if self.thinking_budget is not None:
+            command.extend(["--thinking-budget", str(self.thinking_budget)])
         if self.model:
             command.extend(["--model", self.model])
         instructions = ("Return one JSON object that conforms to this JSON Schema. "
-                        "Put only the JSON object in the final answer, without Markdown.\n"
+                        "Put only the JSON object in the final answer, without Markdown. "
+                        "Escape line breaks and other control characters in JSON strings.\n"
                         + schema.read_text(encoding="utf-8"))
         return command, f"{instructions}\n\n{prompt}"
 
     def response(self, stdout: bytes, response_file: Path) -> str:
         try:
-            envelope = json.loads(stdout.decode("utf-8-sig"))
-        except (UnicodeError, json.JSONDecodeError) as error:
+            output = stdout.decode("utf-8-sig")
+        except UnicodeError as error:
             raise DesignError("Qoder output is not a JSON result envelope") from error
-        if not isinstance(envelope, dict) or envelope.get("type") != "result":
+        envelope = self._result(output)
+        if envelope is None:
             raise DesignError("Qoder output did not contain a final result")
         if envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
             raise DesignError(f"Qoder reported an unsuccessful session ({envelope.get('subtype', 'error')})")
@@ -117,7 +182,51 @@ class QoderCLI(AgentBackend):
             raise DesignError("Qoder result did not contain a structured response")
         payload = payload.strip()
         fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", payload, re.IGNORECASE | re.DOTALL)
-        return fence.group(1) if fence else payload
+        payload = fence.group(1) if fence else payload
+        try:
+            json.loads(extract_json_object(payload))
+        except ValueError:
+            # A successful Qoder result can concatenate text from an earlier truncated turn.
+            # Use the final standalone assistant response, never an object nested in the failed text.
+            if final_text := self._final_assistant_text(output, envelope.get("session_id")):
+                return final_text
+        return payload
+
+    @staticmethod
+    def _final_assistant_text(output: str, session_id: str | None) -> str | None:
+        for event in _json_events(reversed(output.split("\n"))):
+            if (event.get("type") != "assistant" or event.get("parent_tool_use_id")
+                    or (session_id and event.get("session_id") not in {None, session_id})):
+                continue
+            message = event.get("message")
+            if not isinstance(message, dict) or message.get("stop_reason") != "end_turn":
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                content = "".join(block["text"] for block in content if isinstance(block, dict)
+                                  and block.get("type") == "text" and isinstance(block.get("text"), str))
+            candidate = extract_json_object(content) if isinstance(content, str) else ""
+            try:
+                return candidate if isinstance(json.loads(candidate), dict) else None
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _result(output: str) -> dict | None:
+        try:
+            envelope = json.loads(output)
+        except ValueError:
+            envelope = next((event for event in _json_events(reversed(output.split("\n")))
+                             if event.get("type") == "result"), None)
+        return envelope if isinstance(envelope, dict) and envelope.get("type") == "result" else None
+
+    def reached_output_limit(self, stdout: bytes, stderr: bytes) -> bool:
+        result = self._result(stdout.decode("utf-8-sig", errors="replace")) or {}
+        if result.get("stop_reason") in {"max_tokens", "max_output_tokens"}:
+            return True
+        return bool(_OUTPUT_LIMIT.search(str(result.get("errors") or ""))
+                    or _OUTPUT_LIMIT.search(stderr.decode("utf-8", errors="replace")))
 
 
 BACKENDS: dict[str, type[AgentBackend]] = {CodexCLI.name: CodexCLI, QoderCLI.name: QoderCLI}
@@ -178,7 +287,9 @@ def selected_backend(name: str, path: Path | None, stage: AgentStage | None = No
 
 
 def make_backend(backend: type[AgentBackend], config: AgentConfig, path: Path | None, *,
-                 codex_override: Path | None, model_override: str | None) -> AgentBackend:
+                 codex_override: Path | None, model_override: str | None,
+                 stage_timeout: float | None = None, stage_max_retries: int | None = None,
+                 material_research: bool = False) -> AgentBackend:
     options = config.backends.get(backend.name, BackendOptions())
     value = options.executable
     base = path.parent if path else Path.cwd()
@@ -186,55 +297,159 @@ def make_backend(backend: type[AgentBackend], config: AgentConfig, path: Path | 
     if override is not None or not value:
         value = str(override.resolve()) if override is not None else os.environ.get(backend.executable_env)
         base = Path.cwd()
-    return backend(resolve_command(backend, value, base), model_override or options.model)
-
-
-def load_backend(config_path: Path | None, *, codex_override: Path | None = None,
-                 model_override: str | None = None) -> AgentBackend:
-    config, path = read_config(config_path)
-    backend = selected_backend(config.backend, path)
-    if codex_override is not None and backend is not CodexCLI:
-        raise DesignError(f"--codex-cli requires backend = 'codexcli' in {path or CONFIG_FILE}")
-    return make_backend(backend, config, path, codex_override=codex_override, model_override=model_override)
+    max_retries = next(retries for retries in (stage_max_retries, options.max_retries, config.max_retries)
+                       if retries is not None)
+    return backend(resolve_command(backend, value, base), model_override or options.model,
+                   timeout=stage_timeout or options.timeout or config.timeout,
+                   material_research=material_research, max_retries=max_retries)
 
 
 def load_stage_backends(config_path: Path | None, stages: tuple[AgentStage, ...], *,
                        codex_override: Path | None = None,
                        model_override: str | None = None) -> dict[AgentStage, AgentBackend]:
     config, path = read_config(config_path)
+    return resolve_stage_backends(config, path, stages, codex_override=codex_override, model_override=model_override)
+
+
+def resolve_stage_backends(config: AgentConfig, path: Path | None, stages: tuple[AgentStage, ...], *,
+                           codex_override: Path | None = None,
+                           model_override: str | None = None) -> dict[AgentStage, AgentBackend]:
     options = {stage: config.stages.get(stage, StageOptions()) for stage in stages}
     selected = {stage: selected_backend(option.backend or config.backend, path, stage)
                 for stage, option in options.items()}
     if codex_override is not None and CodexCLI not in selected.values():
         raise DesignError("--codex-cli requires at least one active stage using codexcli")
     return {stage: make_backend(backend, config, path, codex_override=codex_override,
-                                model_override=model_override or options[stage].model)
+                                model_override=model_override or options[stage].model,
+                                stage_timeout=options[stage].timeout,
+                                stage_max_retries=options[stage].max_retries,
+                                material_research=stage in MATERIAL_RESEARCH_STAGES)
             for stage, backend in selected.items()}
 
 
+def extract_json_object(text: str) -> str:
+    text = text.strip().lstrip("\ufeff")
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    decoder = json.JSONDecoder()
+    index = text.find("{")
+    if index < 0:
+        return text
+    try:
+        value, end = decoder.raw_decode(text, index)
+    except json.JSONDecodeError as error:
+        if error.msg == "Invalid control character at":
+            try:
+                value, _ = json.JSONDecoder(strict=False).raw_decode(text, index)
+                if isinstance(value, dict):
+                    return json.dumps(value, ensure_ascii=False)
+            except json.JSONDecodeError:
+                pass
+        return text[index:]
+    return text[index:end] if isinstance(value, dict) else text
+
+
 def run_structured(backend: AgentBackend, prompt: str, response_type: type[Response], *, cwd: Path,
-                   schema: Path, response_file: Path, log: Path) -> Response:
+                   schema: Path, response_file: Path, log: Path, role: str | None = None,
+                   label: str | None = None) -> Response:
     log_name = log.relative_to(cwd).as_posix()
     result_name = response_file.relative_to(cwd).as_posix()
-    role = files("eda_agent").joinpath("templates", "schematic_role.md").read_text(encoding="utf-8")
+    if role is None:
+        role = files("eda_agent").joinpath("templates", "schematic_role.md").read_text(encoding="utf-8")
     schema.write_text(json.dumps(response_type.model_json_schema(), indent=2), encoding="utf-8")
     command, payload = backend.invocation(f"{role.rstrip()}\n\n---\n\n{prompt}", schema, response_file)
-    try:
-        result = subprocess.run(command, cwd=cwd, input=payload.encode("utf-8"), capture_output=True,
-                                timeout=300, check=False)
-    except subprocess.TimeoutExpired as error:
-        log.write_bytes((error.stderr or b"") + b"\n" + (error.stdout or b""))
-        raise DesignError(f"{backend.name} timed out, see {log_name}") from error
-    log.write_bytes(result.stderr + b"\n" + result.stdout)
-    if result.returncode:
-        raise DesignError(f"{backend.name} exited with code {result.returncode}, see {log_name}")
-    try:
-        response = backend.response(result.stdout, response_file)
-    except DesignError as error:
-        raise DesignError(f"{backend.name} did not return a result, {error}, see {log_name}") from error
-    response_file.write_text(response, encoding="utf-8")
-    try:
-        return response_type.model_validate_json(response)
-    except ValidationError as error:
-        details = " | ".join(item["msg"] for item in error.errors(include_input=False, include_url=False))
-        raise DesignError(f"invalid {backend.name} response in {result_name}: {details}") from error
+    runtime = current_runtime.get()
+    if runtime and label:
+        emit = runtime.event
+        runtime = replace(runtime, event=lambda kind, message, detail: emit(kind, f"{label} · {message}", detail))
+    batch_stop = current_batch_stop.get()
+    timeout = backend.timeout
+    max_attempts = 1 + backend.max_retries
+    log.write_bytes(b"")
+
+    def progress(message: str) -> None:
+        if runtime:
+            runtime.event("progress", message, log_name)
+
+    def record(number: int, note: str, *streams: bytes | None) -> None:
+        marker = f"=== attempt {number}/{max_attempts}: {note} ===\n".encode("utf-8")
+        with log.open("ab") as stream:
+            stream.write(marker + b"\n".join(output or b"" for output in streams) + b"\n")
+
+    failure: Exception | None = None
+    failure_kind = ""
+    number = 1
+    payload_bytes = payload.encode("utf-8")
+    while number <= max_attempts:
+        if batch_stop is not None and batch_stop.is_set():
+            raise CancelledError()
+        call = "AI 首次调用" if number == 1 else f"AI 调用重试 {number - 1}/{backend.max_retries}"
+        attempt = f"{backend.name} · {call}"
+        try:
+            with runtime.ai_attempt() if runtime else nullcontext():
+                if batch_stop is not None and batch_stop.is_set():
+                    raise CancelledError()
+                progress(f"{attempt}开始，时限 {timeout:g} 秒")
+                response_file.unlink(missing_ok=True)
+                if runtime or batch_stop is not None:
+                    result = run_streaming(command, payload_bytes, cwd, timeout, backend.name, runtime, batch_stop)
+                else:
+                    result = subprocess.run(command, cwd=cwd, input=payload_bytes, capture_output=True,
+                                            timeout=timeout, check=False)
+        except AttemptInterrupted as error:
+            if batch_stop is not None and batch_stop.is_set():
+                record(number, "interrupted after a parallel part failed", error.stderr, error.stdout)
+                progress(f"{attempt}已中断，其他并行分段执行失败")
+                raise CancelledError() from error
+            record(number, "interrupted by run control", error.stderr, error.stdout)
+            progress(f"{attempt}已中断，继续时重做本次调用")
+            continue
+        except subprocess.TimeoutExpired as error:
+            record(number, f"timed out after {timeout:g}s", error.stderr, error.stdout)
+            progress(f"{attempt}超过 {timeout:g} 秒")
+            failure, failure_kind = error, "timeout"
+            number += 1
+            continue
+        record(number, f"exit code {result.returncode}", result.stderr, result.stdout)
+        if (result.returncode and QODER_PARTIAL_MESSAGES in command
+                and _UNKNOWN_QODER_PARTIAL.search(result.stderr + b"\n" + result.stdout)):
+            command = [argument for argument in command if argument != QODER_PARTIAL_MESSAGES]
+            progress(f"{backend.name} 当前版本使用整段消息输出，继续本次调用")
+            continue
+        if backend.reached_output_limit(result.stdout, result.stderr):
+            progress(f"{attempt}触及模型输出上限")
+            raise AgentOutputLimit(f"{backend.name} 达到模型输出上限。详见 {log_name}")
+        number += 1
+        if result.returncode:
+            failure = AgentError(f"{backend.name} exited with code {result.returncode} on attempt "
+                                 f"{number - 1}/{max_attempts}, see {log_name}")
+            failure_kind = "exit"
+            progress(f"{attempt}退出码 {result.returncode}")
+            continue
+        try:
+            response = backend.response(result.stdout, response_file)
+        except DesignError as error:
+            failure, failure_kind = error, "response"
+            progress(f"{attempt}响应不可用 · {error}")
+            continue
+        response = extract_json_object(response)
+        response_file.write_text(response, encoding="utf-8")
+        try:
+            parsed = response_type.model_validate_json(response)
+            progress(f"{attempt}已收到有效响应")
+            return parsed
+        except ValidationError as error:
+            details = " | ".join(item["msg"] for item in error.errors(include_input=False, include_url=False))
+            failure = DesignError(f"invalid {backend.name} response in {result_name}: {details}")
+            failure_kind = "validation"
+            progress(f"{attempt}结构校验失败 · {details}")
+
+    if failure_kind == "timeout":
+        raise AgentError(f"{backend.name} timed out after {max_attempts} attempts of {timeout:g}s, "
+                         f"see {log_name}") from failure
+    if failure_kind == "response":
+        raise AgentError(f"{backend.name} did not return a result, {failure}, see {log_name}") from failure
+    if failure_kind in {"exit", "validation"}:
+        raise failure
+    raise AgentError(f"{backend.name} did not return a result, see {log_name}")

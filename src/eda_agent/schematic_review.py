@@ -9,7 +9,7 @@ from .agent_backends import AgentBackend, run_structured
 from .materials import MaterialLibrary
 from .schematic_ai import TextEdit, apply_edits
 from .schematic_project import SchematicProject, SchematicSnapshot, SheetPage
-from .spec import DesignError
+from .spec import AgentError, DesignError
 
 
 REVIEW_REPORT = "reports/schematic-review.json"
@@ -28,11 +28,14 @@ class ReviewResponse(BaseModel):
     verdict: Literal["pass", "not_applicable", "fixed", "unresolved"]
     finding: str = Field(min_length=1)
     edits: list[TextEdit]
+    repair_scope: Literal["schematic", "proposal"] = "schematic"
 
     @model_validator(mode="after")
     def check_edits(self) -> "ReviewResponse":
         if (self.verdict == "fixed") != bool(self.edits):
             raise ValueError("only a fixed finding may include edits and it must include at least one")
+        if self.repair_scope == "proposal" and self.verdict != "unresolved":
+            raise ValueError("only an unresolved defect may require a proposal revision")
         return self
 
 
@@ -57,6 +60,10 @@ language as the checklist, using not_applicable if it does not pertain to this p
 for a verified defect that cannot be safely corrected on this file with the available evidence or
 without additional authorization. Report pre-existing electrical design defects with their affected
 designators and pins. Only make electrical changes explicitly authorized by the design requirements.
+Use repair_scope=proposal only for an unresolved defect in the design proposal itself, such as a
+missing required circuit, missing verified part selection, or a wrong planned pin or net. Identify
+what the proposal must change. Use repair_scope=schematic if the design is sound and the drawing
+fails to implement it, or for any other verdict.
 For a definite local defect return fixed and the smallest ordered exact text replacements (before,
 after) in this page source. Each before must match exactly once when applied. For other verdicts
 return no edits. Preserve the root UUID, sheet links, sheet instance page numbers, unrelated nets
@@ -64,6 +71,8 @@ and the approved design intent. For readability edits, preserve all device assig
 connections, including net names and cross-sheet connections. Physical files reused in several instances are shared. If a change
 would be inappropriate for another instance, use unresolved. Do not delegate, draw other pages,
 write files, or run ERC. Preserve verified LCSC Part fields and imported library references.
+Do not edit physical embedded library pin definitions. Report a library defect with its LCSC part
+number and the corrected binding or replacement the proposal requires.
 A program applies your proposed edits and checks sourcing on the final pages.
 
 """ + context
@@ -78,7 +87,7 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
     report_file = project.output / REVIEW_REPORT
     calls = report_file.parent / (f"schematic-review-{attempt:02d}" if layout_planned else "schematic-review")
     if backend is not None:
-        calls.mkdir()
+        calls.mkdir(exist_ok=True)
     pages = snapshot.pages
     counts = dict.fromkeys(("pass", "not_applicable", "fixed", "unresolved", "error"), 0)
     report = {"agent_backend": backend.name if backend else None, "agent_model": backend.model if backend else None,
@@ -109,10 +118,18 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
                     verdict, finding = "not_applicable", "本页无实体器件。"
                 source_result["components"] = components
             else:
-                outcome = run_structured(backend, review_prompt(item, current, snapshot, project, requirements, proposal),
-                                         ReviewResponse, cwd=project.output,
-                                         schema=calls / "review-schema.json", response_file=response_file, log=log)
+                for review_attempt in (1, 2):
+                    try:
+                        outcome = run_structured(backend,
+                                                 review_prompt(item, current, snapshot, project, requirements, proposal),
+                                                 ReviewResponse, cwd=project.output,
+                                                 schema=calls / "review-schema.json", response_file=response_file, log=log)
+                        break
+                    except AgentError:
+                        if review_attempt == 2:
+                            raise
                 verdict, finding = outcome.verdict, outcome.finding
+                source_result["repair_scope"] = outcome.repair_scope
                 if outcome.edits:
                     source = snapshot.files[current.file]
                     revised = apply_edits(source, outcome.edits)
@@ -125,6 +142,8 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, requi
                     candidate = project.snapshot({current.file: revised})
                     project.write_schematic(current.file, revised)
                     snapshot = candidate
+        except AgentError:
+            raise
         except (DesignError, OSError, UnicodeError) as error:
             verdict, finding = "error", str(error)
         counts[verdict] += 1

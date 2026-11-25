@@ -5,8 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import sexp
-from .design_plan import DesignProposal
-from .materials import LCSC_FIELD, MaterialLibrary, properties
+from .materials import LCSC_FIELD, properties
 from .spec import BoardRules, DesignError, Point
 
 
@@ -22,11 +21,11 @@ TEMPLATE_FIELDS = {
 }
 
 
-def load_templates(directory: Path | None) -> dict[str, str]:
+def load_templates(directory: Path | None, *, allow_word: bool = False) -> dict[str, str]:
     if directory is not None:
         if not directory.is_dir():
             raise DesignError(f"template directory does not exist: {directory}")
-        if not any((directory / name).is_file() for name in TEMPLATE_FIELDS):
+        if not allow_word and not any((directory / name).is_file() for name in TEMPLATE_FIELDS):
             raise DesignError(f"template directory must contain {REQUIREMENTS} or {PROPOSAL}")
     defaults = files("eda_agent").joinpath("templates")
     templates = {}
@@ -92,35 +91,6 @@ def source_components(sources: list[str]) -> str:
         cells = (markdown_text(str(fields.get(key, ""))) or "—" for key in ("Reference", "Value", LCSC_FIELD, "Footprint"))
         rows.append("| " + " | ".join(cells) + " |")
     return "\n".join(rows)
-
-
-def plan_document_fields(plan: DesignProposal, materials: MaterialLibrary) -> dict[str, str]:
-    components = ["| 位号 | 型号 | 立创料号 | 原理图值 | KiCad 符号 | 封装 | 选型依据 |",
-                  "| --- | --- | --- | --- | --- | --- | --- |"]
-    for component in plan.components:
-        part = materials.parts[component.lcsc_part]
-        cells = (component.ref, part.mpn, part.code, component.value, part.symbol_id, part.footprint_id, component.reason)
-        components.append("| " + " | ".join(markdown_text(cell) or "—" for cell in cells) + " |")
-    modules = []
-    for module in plan.modules:
-        refs = markdown_text(", ".join(module.component_refs))
-        modules.extend([f"**{markdown_text(module.name)}**（{refs}）", markdown_text(module.circuit)])
-    connections = ["| 网络 | 引脚连接 | 用途 |", "| --- | --- | --- |"]
-    for net in plan.critical_connections:
-        pins = ", ".join(f"{endpoint.ref}.{endpoint.pin}" for endpoint in net.endpoints)
-        cells = (net.name, pins, net.purpose)
-        connections.append("| " + " | ".join(map(markdown_text, cells)) + " |")
-    return {"schematic_plan": markdown_text(plan.summary), "component_table": "\n".join(components),
-            "module_circuits": "\n\n".join(modules), "critical_connections": "\n".join(connections)}
-
-
-def complete_plan_template(template: str) -> str:
-    present = {match.group(1) for match in PLACEHOLDER.finditer(template)}
-    if "net_table" in present:
-        present.add("critical_connections")
-    sections = (("component_table", "器件选型"), ("module_circuits", "模块电路方案"),
-                ("critical_connections", "关键连接"))
-    return template + "".join(f"\n\n## {heading}\n\n{{{{ {key} }}}}\n" for key, heading in sections if key not in present)
 
 
 def artifact_link(label: str, path: str) -> str:

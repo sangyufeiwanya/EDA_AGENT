@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .run_runtime import current_runtime
 from .sexp import mm
 from .schematic_project import TopSheet
 from .spec import BoardRules, DesignError
@@ -67,6 +68,7 @@ class KiCad:
     def __init__(self, executable: Path, output: Path, library_root: Path):
         self.executable = executable
         self.output = output
+        self.library_root = library_root
         self.reports = output / "reports"
         self.reports.mkdir(exist_ok=True)
         self.env = {**os.environ, "KICAD_CONFIG_HOME": str(output / ".kicad-config"),
@@ -75,13 +77,22 @@ class KiCad:
 
     def run(self, log_name: str, args: list[str], allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
         log = self.reports / f"{log_name}.log"
+        runtime = current_runtime.get()
+        if runtime:
+            runtime.wait_if_paused()
+            runtime.event("tool", f"KiCad · {log_name}", " ".join(args))
         try:
             result = subprocess.run([str(self.executable), *args], cwd=self.output, env=self.env,
                                     capture_output=True, timeout=120, check=False)
         except subprocess.TimeoutExpired as error:
             log.write_bytes((error.stdout or b"") + b"\n" + (error.stderr or b""))
+            if runtime:
+                runtime.event("tool_result", f"KiCad · {log_name} 超时", f"reports/{log.name}")
             raise DesignError(f"KiCad {log_name} timed out, see reports/{log.name}") from error
         log.write_bytes(result.stdout + b"\n" + result.stderr)
+        if runtime:
+            runtime.event("tool_result", f"KiCad · {log_name} 退出码 {result.returncode}",
+                          f"reports/{log.name}\n" + (result.stdout + result.stderr).decode("utf-8", errors="replace"))
         if result.returncode not in allowed:
             raise DesignError(f"KiCad {log_name} exited with code {result.returncode}, see reports/{log.name}")
         return result

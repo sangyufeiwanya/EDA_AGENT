@@ -13,7 +13,7 @@ from .agent_backends import AgentBackend, run_structured
 from .schematic_analysis import CircuitAnalysis, FunctionalPartition
 from .schematic_layout_check import pin_pose
 from .schematic_project import SchematicProject, new_sheet_path
-from .spec import DesignError
+from .spec import AgentError, DesignError
 
 
 LAYOUT_REPORT = "reports/schematic-layout.json"
@@ -114,7 +114,6 @@ def validate_layout(plan: LayoutPlan, project: SchematicProject, analysis: Circu
         poses = {}
         shared_pin_nets: dict[tuple[str, str, Coordinates], set[str]] = defaultdict(set)
         sheet_anchors: list[PinAnchor] = []
-        nc_positions = {mark.at for mark in sheet.no_connects}
         grid_points: list[Coordinates] = []
         for block in sheet.blocks:
             x0, y0, x1, y1 = block.bounds
@@ -147,7 +146,7 @@ def validate_layout(plan: LayoutPlan, project: SchematicProject, analysis: Circu
                     at, angle = pin_pose(pose, pin.x, pin.y, pin.angle)
                     net = pin.existing_net if layout_only else pin.planned_net or pin.existing_net
                     sheet_anchors.append(PinAnchor(file, pose.ref, pose.unit, pin.number, at, angle, net,
-                                                   net is None and (pin.no_connect or at in nc_positions)))
+                                                   net is None and pin.no_connect))
                     if part.source_uuid and net is not None:
                         shared_pin_nets[part.source_uuid, pin.number, at].add(net)
         for first, second in combinations(sheet.blocks, 2):
@@ -227,10 +226,10 @@ def check_routes(sheet: LayoutSheet, anchors: list[PinAnchor], aliases: dict[str
         if len(joined) > 1:
             problems.append(f"different nets touch at {at}: {', '.join(sorted(joined))}")
     nc_positions = {mark.at for mark in sheet.no_connects}
-    free_pin_anchors = {pin.at for pin in anchors if pin.net is None}
+    confirmed_no_connects = {pin.at for pin in anchors if pin.no_connect}
     positions_by_net = {(label.at, aliases.get(label.net, label.net)) for label in sheet.labels}
-    for at in sorted(nc_positions - free_pin_anchors):
-        problems.append(f"NC marker at {at} does not match a free pin")
+    for at in sorted(nc_positions - confirmed_no_connects):
+        problems.append(f"NC marker at {at} does not match a confirmed no-connect pin")
     for at in sorted(nc_positions):
         if any(wired(at, net) for net in routes) or at in terminals:
             problems.append(f"NC marker at {at} touches a planned connection")
@@ -280,8 +279,8 @@ the same coordinates. Put wires and labels on a known electrical net, using its 
 in `net` and the native KiCad text in label `name`. For changes, planned_net supersedes existing_net
 for that pin. In layout_only mode use existing_net. Connect every known net pin by a wire, a label at
 the pin or a direct same-net pin connection. Distinct nets may cross away from all pins and vertices
-with no junction. Include confirmed NC markers on the exact pin anchors. Confirm any new NC against
-the design intent. For cross-sheet nets use labels with the approved scope and matching sheet ports.
+with no junction. Include NC markers only for analysis pins marked no_connect, at their exact pin
+anchors. For cross-sheet nets use labels with the approved scope and matching sheet ports.
 Virtual power symbols, flags and hierarchy sheet symbols can be drawn at the planned net geometry.
 Keep the wire paths, components and labels clear of the module titles and worksheet text. Treat the
 existing schematic data as the electrical source, and address the visual feedback if supplied.
@@ -296,6 +295,8 @@ Return the structured layout only. Do not write files or modify electrical desig
                                   cwd=project.output, schema=calls / "schema.json",
                                   response_file=calls / f"{stem}.json", log=calls / f"{stem}.log")
             anchors = validate_layout(plan, project, analysis, partition, layout_only=layout_only)
+        except AgentError:
+            raise
         except (DesignError, ValidationError) as error:
             (calls / f"{stem}-validation.txt").write_text(str(error), encoding="utf-8")
             context.update(validation_feedback=str(error), rejected_candidate=plan.model_dump(mode="json") if plan else None)

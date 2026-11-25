@@ -1,0 +1,187 @@
+"""Persistent Web run records, event streams and stage input files."""
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from .spec import DesignError
+
+
+def _json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+@contextmanager
+def history_owner(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise DesignError("此工作目录的 Web 运行记录正被另一个服务使用") from error
+        yield
+
+
+class RunStore:
+    def __init__(self, path: Path | None):
+        self.lock = threading.RLock()
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path if path is not None else ":memory:", check_same_thread=False)
+        self.db.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                created REAL NOT NULL,
+                record TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                event TEXT NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            );
+            CREATE INDEX IF NOT EXISTS events_stage ON events(run_id, stage, seq);
+            CREATE INDEX IF NOT EXISTS events_kind ON events(run_id, kind, seq);
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                stage TEXT NOT NULL,
+                state TEXT NOT NULL,
+                files TEXT NOT NULL,
+                PRIMARY KEY (run_id, stage)
+            );
+            CREATE TABLE IF NOT EXISTS contents (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                digest TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY (run_id, digest)
+            );
+        """)
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    def save(self, record: dict) -> None:
+        with self.lock, self.db:
+            self.db.execute("""INSERT INTO runs VALUES (?, ?, ?)
+                               ON CONFLICT(id) DO UPDATE SET record=excluded.record""",
+                            (record["id"], record["created"], _json(record)))
+
+    def load(self) -> list[dict]:
+        with self.lock:
+            return [json.loads(record) for record, in self.db.execute("SELECT record FROM runs ORDER BY created DESC")]
+
+    def delete(self, run_id: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+
+    def add_event(self, run_id: str, event: dict) -> None:
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                            (run_id, event["seq"], event["stage"], event["kind"], _json(event)))
+
+    def last_sequence(self, run_id: str) -> int:
+        with self.lock:
+            return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+    def events(self, run_id: str, since: int, *, stage: str | None = None, progress: bool = False,
+               limit: int = 180) -> tuple[list[dict], bool]:
+        sql = "SELECT event FROM events WHERE run_id = ? AND seq > ?"
+        args = [run_id, since]
+        if stage is not None:
+            sql += " AND stage = ?"
+            args.append(stage)
+        if progress:
+            sql += " AND kind = 'progress'"
+        sql += " ORDER BY seq LIMIT ?"
+        with self.lock:
+            rows = self.db.execute(sql, (*args, limit + 1)).fetchall()
+        return [json.loads(row[0]) for row in rows[:limit]], len(rows) > limit
+
+    def capture(self, run_id: str, stage: str, state: dict, output: Path) -> None:
+        manifest = {}
+        with self.lock, self.db:
+            if state.get("project_initialized"):
+                self._capture_files(run_id, output, output, manifest)
+            self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
+                            (run_id, stage, _json(state), _json(manifest)))
+
+    def stages(self, run_id: str) -> list[str]:
+        with self.lock:
+            return [stage for stage, in self.db.execute(
+                "SELECT stage FROM checkpoints WHERE run_id = ? ORDER BY rowid", (run_id,))]
+
+    def _capture_files(self, run_id: str, folder: Path, output: Path, manifest: dict) -> None:
+        if not folder.resolve().is_relative_to(output.resolve()) or folder.is_symlink() or folder.is_junction():
+            raise DesignError("阶段报告目录超出原运行目录")
+        for path in _project_files(folder):
+            content = path.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            manifest[path.relative_to(output).as_posix()] = digest
+            self.db.execute("INSERT OR IGNORE INTO contents VALUES (?, ?, ?)", (run_id, digest, content))
+
+    def copy_checkpoint(self, source: str, target: str, stage: str, *, resume_from: Path | None = None) -> None:
+        with self.lock, self.db:
+            state, manifest = self._checkpoint(source, stage)
+            for digest in set(manifest.values()):
+                self.db.execute("""INSERT INTO contents
+                    SELECT ?, digest, body FROM contents WHERE run_id = ? AND digest = ?""", (target, source, digest))
+            if resume_from is not None:
+                folder = resume_from / "reports" / stage.removeprefix("write_")
+                self._capture_files(target, folder, resume_from, manifest)
+            self.db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, ?)", (target, stage, _json(state), _json(manifest)))
+
+    def restore(self, run_id: str, stage: str, output: Path) -> dict:
+        with self.lock:
+            state, manifest = self._checkpoint(run_id, stage)
+            if not state.get("project_initialized"):
+                return state
+            output.mkdir(parents=True, exist_ok=False)
+            for name, digest in manifest.items():
+                path = (output / name).resolve()
+                if not path.is_relative_to(output):
+                    raise DesignError(f"阶段检查点包含无效路径：{name}")
+                row = self.db.execute("SELECT body FROM contents WHERE run_id = ? AND digest = ?",
+                                      (run_id, digest)).fetchone()
+                if row is None:
+                    raise DesignError(f"阶段检查点缺少文件：{name}")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as file:
+                    file.write(row[0])
+        return state
+
+    def _checkpoint(self, run_id: str, stage: str) -> tuple[dict, dict]:
+        row = self.db.execute("SELECT state, files FROM checkpoints WHERE run_id = ? AND stage = ?",
+                              (run_id, stage)).fetchone()
+        if row is None:
+            raise DesignError("该阶段没有可用的检查点")
+        return json.loads(row[0]), json.loads(row[1])
+
+
+def _project_files(output: Path):
+    for directory, names, files in os.walk(output):
+        folder = Path(directory)
+        names[:] = [name for name in names if not (
+            name.startswith(".") or name.endswith("-backups")
+            or (folder / name).is_symlink() or (folder / name).is_junction()
+        )]
+        for name in files:
+            path = folder / name
+            if (not name.startswith(".") and not name.endswith((".lck", ".tmp", ".kicad_prl"))
+                    and path != output / "summary.json" and not path.is_symlink()):
+                yield path
