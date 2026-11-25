@@ -3,9 +3,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from lxml import etree
+from pydantic import ValidationError
 
 from eda_agent.design_document_sections import ProposalDraft, validate_proposal_completeness
-from eda_agent.design_plan import PinEndpoint
+from eda_agent.design_plan import ManufacturerEvidence, PinEndpoint
 from eda_agent.document_review import RequirementItem
 from eda_agent.schematic_analysis import (CircuitAnalysis, CircuitComponent, CircuitNet, CircuitPin, SourceComponent,
                                           verify_planned_connectivity)
@@ -13,6 +14,14 @@ from eda_agent.spec import DesignError
 
 
 class ProposalCompletenessTests(TestCase):
+    def test_manufacturer_document_can_be_a_direct_pdf_mirror(self):
+        details = {"package": "0603", "ratings_reference": "Electrical characteristics",
+                   "pinout_reference": "Termination drawing", "package_reference": "0603 package dimensions"}
+        pdf = "https://datasheet.lcsc.com/datasheet/pdf/part.pdf?productCode=C25804"
+        self.assertEqual(ManufacturerEvidence(datasheet_url=pdf, **details).datasheet_url, pdf)
+        with self.assertRaises(ValidationError):
+            ManufacturerEvidence(datasheet_url="https://www.lcsc.com/product-detail/C25804.html", **details)
+
     def records(self) -> tuple[ProposalDraft, CircuitAnalysis, dict[str, RequirementItem]]:
         evidence = {"datasheet_url": "https://manufacturer.example/data/part.pdf", "package": "SMD2",
                     "ratings_reference": "Table 1", "pinout_reference": "Figure 1",

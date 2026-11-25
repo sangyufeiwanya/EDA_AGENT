@@ -76,7 +76,8 @@ PROPOSAL_CRITERIA = """
 Compare the proposal against the original task, approved requirements, source netlist when present and the
 actual imported part data shown in the selection table. Use public web tools to independently check
 the claimed manufacturer source, exact package, ratings, pinout, dimensions, and LCSC identity. An imported
-model alone does not verify those facts. Check complete REQ coverage, appropriate applicability decisions,
+model alone does not verify those facts. For a distributor-hosted datasheet PDF, verify the manufacturer
+and the covered ordering series in the document. Check complete REQ coverage, appropriate applicability decisions,
 feasible topology, calculations, power/ground, layout constraints and a measurable
 verification plan. Check that the drawing agent can implement the specified networks and that unrelated
 existing circuitry is preserved. Check that the proposal completes the follow-up verification from the approved
