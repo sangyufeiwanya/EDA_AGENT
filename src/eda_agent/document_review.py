@@ -447,7 +447,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
                      max_rounds: int = DEFAULT_DOCUMENT_ROUNDS, rounds_used: int = 0, resume: bool = False,
                      max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS,
                      compose: Callable[[DocumentRound, AgentBackend, str, dict], Draft] | None = None,
-                     sections: Callable[[Draft], list[WordSection]] | None = None) -> tuple[Draft | None, str, str]:
+                     sections: Callable[[Draft], list[WordSection]] | None = None,
+                     initial_draft: Draft | None = None) -> tuple[Draft | None, str, str]:
     folder = output / "reports" / Path(document).stem
     if attempt_number > 1:
         folder = folder / f"attempt-{attempt_number:02d}"
@@ -484,6 +485,10 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
         structured_path = (directory / "draft.json").relative_to(output).as_posix()
         draft = (_read_saved_draft(output, directory, response_type, unfinished)
                  if unfinished and unfinished["round"] == number else None)
+        supplied = draft is None and number == 1 and initial_draft is not None
+        if supplied:
+            draft = initial_draft
+            (directory / "draft.json").write_text(draft.model_dump_json(indent=2), encoding="utf-8")
         if draft is not None:
             attempt["structured_draft"] = structured_path
         rounds.append(attempt)
@@ -502,6 +507,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
                     (directory / "draft.json").write_text(draft.model_dump_json(indent=2), encoding="utf-8")
                 else:
                     draft = calls.call(author, response_type, "draft", draft_instructions, draft_context)
+            elif supplied:
+                calls.notify("载入工程修订稿，继续校验与独立审核")
             else:
                 calls.notify("复用本轮已完成的草稿，重新校验后继续审核")
             attempt["structured_draft"] = structured_path

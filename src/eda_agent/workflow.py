@@ -107,6 +107,7 @@ class RunInputs:
     approval: Callable[[dict], dict] | None = None
     runtime: RunRuntime | None = None
     resume_document: str | None = None
+    requirements_candidate: RequirementsDraft | None = None
 
 
 class State(TypedDict, total=False):
@@ -526,6 +527,7 @@ def write_design_requirements(state: State) -> dict:
                     max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
                     sections=lambda candidate: requirement_sections(candidate, fields),
                     resume=inputs.resume_document == "write_design_requirements",
+                    initial_draft=inputs.requirements_candidate,
                 )
             except (AgentError, TemplateError) as error:
                 artifacts["requirements_review"] = review_path

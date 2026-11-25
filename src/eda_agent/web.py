@@ -26,6 +26,7 @@ from pydantic import ValidationError
 
 from .agent_backends import read_config
 from .agent_stream import redact_log
+from .document_review import RequirementsDraft
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .spec import BoardRules, DesignError, Point
 from .web_store import RunStore, history_owner
@@ -84,6 +85,7 @@ class RunRequest:
     model: str | None = None
     approve: str | None = None
     autonomy: int = 2
+    requirements_candidate: dict | None = None
 
     def record(self) -> dict:
         values = asdict(self)
@@ -108,6 +110,8 @@ class RunRequest:
                          library_root=self.library_root, model=self.model, agent_config=self.agent_config,
                          templates_dir=self.templates_dir, review=self.review, approve=self.approve,
                          autonomy=self.autonomy,
+                         requirements_candidate=(RequirementsDraft.model_validate(self.requirements_candidate)
+                                                 if self.requirements_candidate is not None else None),
                          review_progress=review_progress, stage_progress=stage_progress)
 
 
@@ -643,7 +647,8 @@ class JobManager:
                 raise DesignError("action 必须是 pause 或 resume")
             return job
 
-    def retry(self, job_id: str, stage: str, *, resume: bool = False) -> Job:
+    def retry(self, job_id: str, stage: str, *, resume: bool = False,
+              requirements_candidate: Any = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -654,6 +659,14 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=Path(next_output_path(previous.output, "retry")), approve=None)
+            if requirements_candidate is not None:
+                if stage != "write_design_requirements" or not request.task:
+                    raise DesignError("只有设计需求阶段可以提交工程修订稿")
+                try:
+                    candidate = RequirementsDraft.model_validate(requirements_candidate)
+                except ValidationError as error:
+                    raise DesignError(f"工程修订稿格式无效：{error}") from error
+                request = replace(request, requirements_candidate=candidate.model_dump(mode="json"))
             job = Job(request, store=self.store)
             job.retry_stage, job.parent_run = stage, previous.id
             job.resume_document = stage if resume and stage in DOCUMENT_STAGES else None
@@ -864,7 +877,8 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                     if match[2] == "control":
                         updated = self.manager.control(job.id, _text(payload, "action"))
                     else:
-                        updated = self.manager.retry(job.id, _text(payload, "stage"))
+                        updated = self.manager.retry(job.id, _text(payload, "stage"),
+                                                     requirements_candidate=payload.get("requirements_candidate"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)
                 if method == "DELETE" and match[2] is None:
                     self._require_token()

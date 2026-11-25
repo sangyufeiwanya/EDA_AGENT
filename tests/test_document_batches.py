@@ -120,6 +120,35 @@ class DocumentBatchTests(unittest.TestCase):
         )).encode("utf-8")
         self.assertEqual(json.loads(self.backend.response(stream, Path("unused.json"))), {"target": "完整结论"})
 
+    def test_supplied_revision_still_requires_independent_approval(self):
+        supplied = RequirementsDraft(purpose="采样", overview="工程修订", open_questions=[], items=[
+            {"category": "功能需求", "name": "采集", "target": "16 路", "verification": "查看时序"},
+        ])
+
+        def render(candidate, path):
+            self.assertEqual(candidate, supplied)
+            path.write_text(candidate.overview, encoding="utf-8")
+            return candidate.overview
+
+        def reject(_backend, prompt, model, **kwargs):
+            self.assertIn("独立审核", kwargs["label"])
+            self.assertIn(supplied.overview, prompt)
+            return model(verdict="revise", findings=[{"location": "REQ-01", "issue": "时序缺失", "correction": "补齐"}])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("eda_agent.document_review.run_structured", side_effect=reject) as reviewer:
+                draft, report, _ = draft_and_review(root, "design_requirements.md", RequirementsDraft,
+                                                     author=self.backend, reviewer=self.backend, draft_instructions="草稿",
+                                                     review_criteria="审核", context={}, render=render, max_rounds=1,
+                                                     initial_draft=supplied)
+            self.assertIsNone(draft)
+            reviewer.assert_called_once()
+            self.assertFalse((root / "design_requirements.md").exists())
+            record = json.loads((root / report).read_text(encoding="utf-8"))
+            structured = root / record["rounds"][0]["structured_draft"]
+            self.assertEqual(RequirementsDraft.model_validate_json(structured.read_bytes()), supplied)
+
     def test_long_review_divides_a_failing_batch_and_checks_cross_section_findings(self):
         draft = RequirementsDraft(purpose="采样", overview="说明", open_questions=[], items=[
             {"category": "功能需求", "name": "测量", "target": "16 路", "verification": "时序检查"},

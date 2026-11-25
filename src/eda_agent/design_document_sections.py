@@ -208,6 +208,7 @@ def _part_completeness(draft: ProposalDraft, analysis: CircuitAnalysis, *, new_d
 
 def requirement_sections(draft: RequirementsDraft, fields: dict[str, str]) -> list[WordSection]:
     items = draft.numbered_items()
+    follow_up = [*draft.open_questions, *(f"设计方案须核验 {check}" for check in draft.proposal_checks)]
 
     def rows(category: str):
         return [(identifier, item.name, item.target, item.verification)
@@ -240,8 +241,7 @@ def requirement_sections(draft: RequirementsDraft, fields: dict[str, str]) -> li
         WordSection("环境适应性需求", 3, (environment,)),
         *(WordSection(category, 3, items_as_text(category)) for category in ancillary),
         WordSection("工程验收与待确认事项", 2, (fields["acceptance"],
-                                                   *(draft.open_questions or ["当前无待确认事项。"]),
-                                                   *(f"设计方案须核验 {check}" for check in draft.proposal_checks))),
+                                                   *(follow_up or ["当前无待确认事项。"]))),
     ]
 
 
