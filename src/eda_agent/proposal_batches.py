@@ -190,7 +190,8 @@ Do not include other designators, circuit prose, nets or coverage.
 
 
 def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict, *,
-                   materials: MaterialLibrary | None = None) -> ProposalDraft:
+                   materials: MaterialLibrary | None = None, initial_outline: ProposalOutline | None = None
+                   ) -> ProposalDraft:
     previous = context.get("previous_draft") or {}
     required = context["approved_requirement_items"]
     source_refs, source_nets = _source_inventory(context.get("source_netlist_xml"))
@@ -224,9 +225,13 @@ requirements. Do not select components, detail electrical calculations, enumerat
                                                              if len({pin["ref"] for pin in pins}) > 1),
                          "previous_modules": {name: module["component_refs"] for name, module in prior_modules.items()}}
     framework_title = f"起草步骤 1/3 · 方案框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）"
-    plan = calls.call(compact, ProposalOutline, "draft", framework_prompt, framework_context,
-                      part="framework", title=framework_title)
     layout_only = bool(context["layout_only"])
+    if initial_outline is None:
+        plan = calls.call(compact, ProposalOutline, "draft", framework_prompt, framework_context,
+                          part="framework", title=framework_title)
+    else:
+        plan = initial_outline
+        calls.notify(f"{framework_title} · 载入工程修订框架")
     try:
         _validate_outline(plan, required, source_refs, source_nets, layout_only)
     except DesignError as error:
@@ -237,6 +242,11 @@ requirements. Do not select components, detail electrical calculations, enumerat
                            "previous_framework": plan.model_dump(mode="json")},
                           part="framework-repair", title=f"{framework_title} · 修正接口定义")
         _validate_outline(plan, required, source_refs, source_nets, layout_only)
+
+    if initial_outline is not None:
+        directory = calls.directory / "draft-parts"
+        directory.mkdir(exist_ok=True)
+        (directory / "framework-engineering.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
 
     scopes = plan.modules
     shared_nets = {net.name: set(net.modules) for net in plan.shared_nets}

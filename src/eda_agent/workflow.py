@@ -22,7 +22,7 @@ from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
 from .materials import MaterialLibrary
-from .proposal_batches import draft_proposal
+from .proposal_batches import ProposalOutline, draft_proposal
 from .requirement_batches import draft_requirements
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
@@ -108,6 +108,7 @@ class RunInputs:
     runtime: RunRuntime | None = None
     resume_document: str | None = None
     requirements_candidate: RequirementsDraft | None = None
+    proposal_framework: ProposalOutline | None = None
 
 
 class State(TypedDict, total=False):
@@ -633,7 +634,8 @@ def write_design_proposal(state: State) -> dict:
                     max_rounds=max_rounds - state.get("proposal_rounds_used", 0),
                     rounds_used=state.get("proposal_rounds_used", 0),
                     compose=lambda calls, author, instructions, context: draft_proposal(
-                        calls, author, instructions, context, materials=materials if inputs.schematic is None else None),
+                        calls, author, instructions, context, materials=materials if inputs.schematic is None else None,
+                        initial_outline=inputs.proposal_framework if context["previous_draft"] is None else None),
                     max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
                     sections=lambda candidate: proposal_sections(candidate, inputs.project, materials),
                     resume=inputs.resume_document == "write_design_proposal",

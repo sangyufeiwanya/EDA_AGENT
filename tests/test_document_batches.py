@@ -518,6 +518,14 @@ class DocumentBatchTests(unittest.TestCase):
                 with patch("eda_agent.proposal_batches.import_selected_part", return_value=SimpleNamespace(symbol=symbol)):
                     self.assertEqual(draft_proposal(calls, self.backend, "draft", context, materials=object()), proposal)
                 self.assertTrue(any("修正引脚覆盖" in label for label in labels))
+                labels.clear()
+                outline = ProposalOutline(summary="电路框架", modules=[
+                    {"name": scope, "scope": "功能", "requirement_ids": ["REQ-01"]} for scope in ("A", "B")
+                ], shared_nets=[{"name": "SIGNAL", "purpose": "接口", "modules": ["A", "B"]}])
+                self.assertEqual(draft_proposal(calls, self.backend, "draft", context, initial_outline=outline), proposal)
+                self.assertEqual(len(labels), 6)
+                saved = root / "draft-parts" / "framework-engineering.json"
+                self.assertEqual(ProposalOutline.model_validate_json(saved.read_bytes()), outline)
 
     def test_module_selection_limit_uses_numbered_bom_batches_on_resume(self):
         refs = [f"R{i}" for i in range(1, 7)]

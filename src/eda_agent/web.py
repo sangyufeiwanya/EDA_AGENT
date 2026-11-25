@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from .agent_backends import read_config
 from .agent_stream import redact_log
 from .document_review import RequirementsDraft
+from .proposal_batches import ProposalOutline
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .spec import BoardRules, DesignError, Point
 from .web_store import RunStore, history_owner
@@ -86,6 +87,7 @@ class RunRequest:
     approve: str | None = None
     autonomy: int = 2
     requirements_candidate: dict | None = None
+    proposal_framework: dict | None = None
 
     def record(self) -> dict:
         values = asdict(self)
@@ -112,6 +114,8 @@ class RunRequest:
                          autonomy=self.autonomy,
                          requirements_candidate=(RequirementsDraft.model_validate(self.requirements_candidate)
                                                  if self.requirements_candidate is not None else None),
+                         proposal_framework=(ProposalOutline.model_validate(self.proposal_framework)
+                                             if self.proposal_framework is not None else None),
                          review_progress=review_progress, stage_progress=stage_progress)
 
 
@@ -648,7 +652,8 @@ class JobManager:
             return job
 
     def retry(self, job_id: str, stage: str, *, resume: bool = False,
-              requirements_candidate: Any = None, agent_config: Path | None = None) -> Job:
+              requirements_candidate: Any = None, proposal_framework: Any = None,
+              agent_config: Path | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -670,6 +675,14 @@ class JobManager:
                 except ValidationError as error:
                     raise DesignError(f"工程修订稿格式无效：{error}") from error
                 request = replace(request, requirements_candidate=candidate.model_dump(mode="json"))
+            if proposal_framework is not None:
+                if stage != "write_design_proposal" or not request.task:
+                    raise DesignError("只有设计方案阶段可以提交工程框架")
+                try:
+                    outline = ProposalOutline.model_validate(proposal_framework)
+                except ValidationError as error:
+                    raise DesignError(f"方案工程框架格式无效：{error}") from error
+                request = replace(request, proposal_framework=outline.model_dump(mode="json"))
             job = Job(request, store=self.store)
             job.retry_stage, job.parent_run = stage, previous.id
             job.resume_document = stage if resume and stage in DOCUMENT_STAGES else None
@@ -882,6 +895,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                     else:
                         updated = self.manager.retry(job.id, _text(payload, "stage"),
                                                      requirements_candidate=payload.get("requirements_candidate"),
+                                                     proposal_framework=payload.get("proposal_framework"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)
