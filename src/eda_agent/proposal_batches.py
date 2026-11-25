@@ -16,7 +16,7 @@ from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, check_framewo
                               synthesis_excerpt)
 from .materials import MaterialLibrary
 from .schematic_analysis import imported_symbol_pins
-from .spec import AgentOutputLimit, DesignError
+from .spec import AgentOutputLimit, AgentResearchLoop, DesignError
 
 
 class ModuleScope(PlanRecord):
@@ -98,6 +98,14 @@ class CoverageBatch(PlanRecord):
 
 REFERENCE_NUMBER = re.compile(r"([A-Z]+)(\d+)")
 REFERENCE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])[A-Z]+\d+(?![A-Za-z0-9_])")
+ADS8588S_PIN_GUIDANCE = (
+    "TI SBAS642A §§6, 8.4: In serial mode, PAR/SER/BYTE SEL (6) is high and DB15/BYTE SEL (33) is low. "
+    "Tie DB0–DB6 (16–22) and DB9–DB14 (27–32) to digital ground or logic low in this mode. "
+    "DOUTA (24) can read all eight channels. DOUTB (25) and FRSTDATA (15) may be left open when unused. "
+    "CONVSTA/B (9, 10) use a rising edge. RESET (11) is active high. Physically tie REFCAPA (44) "
+    "to REFCAPB (45) and provide the specified decoupling. "
+    "Source: https://www.ti.com/lit/ds/symlink/ads8588s.pdf"
+)
 
 
 def _assign_designators(selection: ModuleSelection, owned: dict[str, str | None], scope: ModuleScope,
@@ -196,6 +204,8 @@ def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str
         return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title)
     except AgentOutputLimit:
         calls.notify(f"{title} · 输出达到上限，改为先列位号再分批选型")
+    except AgentResearchLoop:
+        calls.notify(f"{title} · 检索重复，改为先列位号再分批选型")
     inventory = calls.call(author, ModuleInventory, "draft", instructions + """
 
 Identify every physical part needed in the assigned module. Give a concise circuit design and a list of unique
@@ -225,6 +235,61 @@ Do not include other designators, circuit prose, nets or coverage.
     ], select_parts)
     selected = {part.ref: part for batch in batches for part in batch.components}
     return ModuleSelection(circuit=inventory.circuit, components=[selected[ref] for ref in refs])
+
+
+def _verify_module_selection(calls: DocumentRound, author: AgentBackend, selection: ModuleSelection,
+                             materials: MaterialLibrary, context: dict, key: str, title: str
+                             ) -> tuple[ModuleSelection, dict]:
+    pins = {}
+    issues = {}
+    for part in selection.components:
+        try:
+            imported = import_selected_part(part, materials)
+            pins[part.ref] = imported_symbol_pins(imported.symbol)
+        except DesignError as error:
+            issues[part.ref] = str(error)
+    if not issues:
+        return selection, pins
+
+    failed = [part for part in selection.components if part.ref in issues]
+    calls.notify(f"{title} · 导入校验需修正 {'、'.join(issues)}")
+
+    def repair_parts(parts: Sequence[ComponentSelection], part: str, label: str) -> PartSelection:
+        result = calls.call(author, PartSelection, "draft", """
+Repair the assigned proposal part selections from the exact catalog/import errors. Keep each assigned
+designator, circuit role, nominal value, ratings and the approved requirements. A catalog abbreviation
+can be corrected to the returned exact model after verifying the part and manufacturer's evidence.
+When the model and C-number disagree or the part cannot be imported, verify an exact available LCSC
+code and the matching manufacturer package, ratings and pinout. Preserve explicit user part choices.
+Return only the corrected selections and their source evidence for the assigned designators.
+""", {**context, "module_circuit": selection.circuit,
+       "assigned_parts": [item.model_dump(mode="json") for item in parts],
+       "import_errors": {item.ref: issues[item.ref] for item in parts}}, part=part, title=label)
+        refs = [item.ref for item in result.components]
+        if len(refs) != len(parts) or set(refs) != {item.ref for item in parts}:
+            raise DesignError(f"{label} 必须逐项且唯一填写指定器件位号")
+        return result
+
+    groups = list(batched(failed, 4))
+    repaired = calls.run_batches([
+        (parts, f"{key}-import-{index:02d}", f"{title} · 修正导入 {index}/{len(groups)}")
+        for index, parts in enumerate(groups, 1)
+    ], repair_parts)
+    replacements = {part.ref: part for result in repaired for part in result.components}
+    for part in replacements.values():
+        imported = import_selected_part(part, materials)
+        pins[part.ref] = imported_symbol_pins(imported.symbol)
+    selected = [replacements.get(part.ref, part) for part in selection.components]
+    circuit = selection.circuit
+    selected_names = {part.part for part in selected}
+    selected_codes = {part.lcsc_part for part in selected}
+    for part in failed:
+        corrected = replacements[part.ref]
+        if part.part not in selected_names:
+            circuit = circuit.replace(part.part, corrected.part)
+        if part.lcsc_part not in selected_codes:
+            circuit = circuit.replace(part.lcsc_part, corrected.lcsc_part)
+    return ModuleSelection(components=selected, circuit=circuit), pins
 
 
 def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict, *,
@@ -331,6 +396,8 @@ requirements. Do not select components, detail electrical calculations, enumerat
                 prior_parts[ref] for ref in local_previous.get("component_refs", []) if ref in prior_parts
             ],
         }
+        if "C1543171" in scope.scope:
+            module_context["manufacturer_pin_notes"] = ADS8588S_PIN_GUIDANCE
         selection = _select_module(calls, author, instructions + """
 
 Step 2 of 3. Enrich only this module chapter. Use its owned designators for source, prior or explicitly fixed parts.
@@ -346,12 +413,11 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
         if missing := set(scope.fixed_new_refs) - set(refs):
             raise DesignError(f"{title} 缺少任务指定的固定位号：{'、'.join(sorted(missing))}")
 
-        module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
         imported_pins = {}
         if materials is not None:
-            for component in selection.components:
-                imported = import_selected_part(component, materials)
-                imported_pins[component.ref] = imported_symbol_pins(imported.symbol)
+            selection, imported_pins = _verify_module_selection(calls, author, selection, materials, module_context,
+                                                                key, title)
+        module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
         pin_groups = list(batched(selection.components, 6))
         local_source = {name: pins for name, pins in source_nets.items()
                         if any(pin["ref"] in refs for pin in pins)}
@@ -382,6 +448,8 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 prompt += ("Use imported_symbol_pins as the exact available physical pin numbers. Each distinct "
                            "(ref, number) must appear in one net or on the intentional NC list. Verify electrical "
                            "function and whether a pin may be left open against the manufacturer source.\n")
+            if any(component.lcsc_part == "C1543171" for component in parts):
+                pin_context["manufacturer_pin_notes"] = ADS8588S_PIN_GUIDANCE
             result = calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label)
             if expected_pins and (problems := _pin_assignments(result, expected_pins)):
                 calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")

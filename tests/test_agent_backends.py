@@ -12,7 +12,7 @@ from eda_agent.agent_backends import (AgentBackend, CodexCLI, DEFAULT_TIMEOUT, Q
                                       load_stage_backends, read_config, run_structured)
 from eda_agent.document_review import RequirementsDraft, draft_and_review
 from eda_agent.run_runtime import RunRuntime, current_runtime
-from eda_agent.spec import AgentError, AgentUnavailable, DesignError
+from eda_agent.spec import AgentError, AgentResearchLoop, AgentUnavailable, DesignError
 
 
 class Answer(BaseModel):
@@ -185,6 +185,21 @@ class RunStructuredTests(unittest.TestCase):
                 log = (cwd / "draft.log").read_text(encoding="utf-8")
                 self.assertEqual(log.count("backend error"), max_attempts)
                 self.assertIn(f"attempt {max_attempts}/{max_attempts}: exit code 1", log)
+
+    def test_qoder_changes_research_strategy_once_for_repeated_tool_calls(self):
+        stdout = (b'{"type":"result","subtype":"error_during_execution","stop_reason":"tool_use",'
+                  b'"errors":["Repeated tool execution was stopped. Change your prompt and continue."]}\n')
+        backend = QoderCLI(("qoder",), "Fast", material_research=True, max_retries=10)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("eda_agent.agent_backends.subprocess.run",
+                       return_value=completed(stdout=stdout, returncode=1)) as run:
+                with self.assertRaisesRegex(AgentResearchLoop, "重复工具调用"):
+                    run_structured(backend, "prompt", Answer, cwd=root, schema=root / "schema.json",
+                                   response_file=root / "draft.json", log=root / "draft.log")
+            self.assertEqual(run.call_count, 2)
+            self.assertNotIn(b"Use each distinct lookup at most once", run.call_args_list[0].kwargs["input"])
+            self.assertIn(b"Use each distinct lookup at most once", run.call_args_list[1].kwargs["input"])
 
     def test_zero_retries_stops_after_the_first_failed_attempt(self):
         backend = FakeBackend(["not json", '{"ok": true}'], max_retries=0)

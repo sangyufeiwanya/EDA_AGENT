@@ -22,6 +22,10 @@ class AgentOutputLimit(AgentError):
     pass
 
 
+class AgentResearchLoop(AgentError):
+    pass
+
+
 class TemplateError(DesignError):
     pass
 

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .agent_stream import AttemptInterrupted, run_streaming
 from .run_runtime import current_batch_stop, current_runtime
-from .spec import AgentError, AgentOutputLimit, AgentUnavailable, DesignError
+from .spec import AgentError, AgentOutputLimit, AgentResearchLoop, AgentUnavailable, DesignError
 
 
 Response = TypeVar("Response", bound=BaseModel)
@@ -104,6 +104,12 @@ def _json_events(lines):
 
 
 _OUTPUT_LIMIT = re.compile(r"output token limit|max[_ ]output[_ ]tokens|max[_ ]tokens", re.IGNORECASE)
+_RESEARCH_LOOP = "repeated tool execution was stopped"
+_RESEARCH_RETRY_GUIDANCE = (
+    "\n\nThe previous call was stopped for repeating tool requests. Use each distinct lookup at most once. "
+    "Group identical parts by exact orderable model and share the verified source. If a source is unavailable, "
+    "try a different source, then report any missing evidence honestly. Finish with the requested JSON."
+)
 _CREDITS_EXHAUSTED = re.compile(r"\bout of credits\b|\binsufficient_quota\b", re.IGNORECASE)
 
 
@@ -243,6 +249,11 @@ class QoderCLI(AgentBackend):
             return True
         return bool(_OUTPUT_LIMIT.search(str(result.get("errors") or ""))
                     or _OUTPUT_LIMIT.search(stderr.decode("utf-8", errors="replace")))
+
+    def stopped_repeated_tools(self, stdout: bytes, stderr: bytes) -> bool:
+        result = self._result(stdout.decode("utf-8-sig", errors="replace")) or {}
+        return (_RESEARCH_LOOP in str(result.get("errors") or "").casefold()
+                or _RESEARCH_LOOP in stderr.decode("utf-8", errors="replace").casefold())
 
 
 BACKENDS: dict[str, type[AgentBackend]] = {CodexCLI.name: CodexCLI, QoderCLI.name: QoderCLI}
@@ -441,6 +452,16 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             raise AgentOutputLimit(f"{backend.name} 达到模型输出上限。详见 {log_name}")
         number += 1
         if result.returncode:
+            if isinstance(backend, QoderCLI) and backend.stopped_repeated_tools(result.stdout, result.stderr):
+                failure = AgentResearchLoop(f"{backend.name} 停止了重复工具调用，见 {log_name}")
+                failure_kind = "exit"
+                if _RESEARCH_RETRY_GUIDANCE in payload or number > max_attempts:
+                    progress(f"{attempt}重复工具调用已终止")
+                    raise failure
+                payload += _RESEARCH_RETRY_GUIDANCE
+                payload_bytes = payload.encode("utf-8")
+                progress(f"{attempt}重复工具调用被停止，调整检索策略后重试")
+                continue
             failure = AgentError(f"{backend.name} exited with code {result.returncode} on attempt "
                                  f"{number - 1}/{max_attempts}, see {log_name}")
             failure_kind = "exit"

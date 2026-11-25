@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
-from eda_agent.proposal_batches import ProposalOutline, _select_module, draft_proposal
+from eda_agent.proposal_batches import ModuleSelection, ProposalOutline, _select_module, _verify_module_selection, draft_proposal
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
 from eda_agent.spec import AgentOutputLimit, DesignError
@@ -560,6 +560,37 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertEqual(_select_module(resumed, self.backend, "draft", {}, "module-01-parts", "元件选型"),
                                  selected)
             invoke.assert_not_called()
+
+    def test_proposal_repairs_only_the_material_selection_that_failed_import(self):
+        selection = ModuleSelection(circuit="R1限流，2.54-1x6P为J2接口。", components=[
+            {"ref": "R1", "part": "电阻", "value": "1k", "lcsc_part": "C1234", "reason": "限流"},
+            {"ref": "J2", "part": "2.54-1x6P", "value": "1x6", "lcsc_part": "C37208", "reason": "接口"},
+        ])
+        symbol = sexp.parse('(symbol "demo" (symbol "demo_1_1" '
+                            '(pin passive line (at 0 0 0) (name "Signal") (number "1"))))')
+        checked = []
+
+        def verify(part, _materials):
+            checked.append((part.ref, part.part))
+            if part.part == "2.54-1x6P":
+                raise DesignError("C37208 对应型号 2.54-1x6P直针")
+            return SimpleNamespace(symbol=symbol)
+
+        def respond(_backend, prompt, model, **_options):
+            context = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertEqual(list(context["import_errors"]), ["J2"])
+            self.assertEqual([item["ref"] for item in context["assigned_parts"]], ["J2"])
+            return model(components=[{**context["assigned_parts"][0], "part": "2.54-1x6P直针"}])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "方案", None, False)
+            with (patch("eda_agent.proposal_batches.import_selected_part", side_effect=verify),
+                  patch("eda_agent.document_review.run_structured", side_effect=respond)):
+                repaired, pins = _verify_module_selection(calls, self.backend, selection, object(), {}, "module-01", "电源")
+        self.assertEqual(checked, [("R1", "电阻"), ("J2", "2.54-1x6P"), ("J2", "2.54-1x6P直针")])
+        self.assertEqual(set(pins), {"R1", "J2"})
+        self.assertEqual(repaired.circuit, "R1限流，2.54-1x6P直针为J2接口。")
 
 
 if __name__ == "__main__":
