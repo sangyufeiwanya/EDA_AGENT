@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
-from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalOutline, _select_module,
+from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalOutline, _power_pin_problems, _select_module,
                                         _verify_module_selection, _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
@@ -611,6 +611,35 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual([(net.name, [pin.ref for pin in net.endpoints]) for net in local.critical_connections],
                          [("GND", ["U2"]), ("UNKNOWN", ["D99"])])
         self.assertEqual(local.intentional_no_connects, [])
+
+    def test_proposal_power_wiring_checks_efuse_reference_and_24v_enable(self):
+        parts = ModuleSelection(circuit="电源", components=[
+            {"ref": "U1", "lcsc_part": "C2155767", "part": "TPS26600RHFR", "value": "eFuse", "reason": "反接"},
+            {"ref": "U2", "lcsc_part": "C44377", "part": "TPS54360DDAR", "value": "Buck", "reason": "降压"},
+        ]).components
+        def wiring(nets):
+            return ModuleWiring(
+                critical_connections=[
+                    {"name": name, "purpose": "电源", "endpoints": [{"ref": ref, "pin": pin} for ref, pin in pins]}
+                    for name, pins in nets.items()
+                ], intentional_no_connects=[], interface_pins=[], controller_pins=[],
+            )
+
+        wrong = wiring({
+            "24V": [("U1", "8"), ("U1", "14"), ("U2", "2"), ("U2", "3")],
+            "GND": [("U1", "15"), ("U1", "17")],
+            "EP": [("U1", "25")],
+        })
+        problems = _power_pin_problems(wrong, parts, input_24v=True)
+        self.assertEqual(len(problems), 4)
+        self.assertTrue(any("8.4 V" in error for error in problems))
+        self.assertEqual(len(_power_pin_problems(wrong, parts, input_24v=False)), 3)
+        good = wiring({
+            "24V": [("U1", "8"), ("U2", "2")],
+            "RTN": [("U1", "15"), ("U1", "25")],
+            "GND": [("U1", "17")],
+        })
+        self.assertEqual(_power_pin_problems(good, parts, input_24v=True), [])
 
 
 if __name__ == "__main__":

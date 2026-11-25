@@ -106,6 +106,28 @@ ADS8588S_PIN_GUIDANCE = (
     "to REFCAPB (45) and provide the specified decoupling. "
     "Source: https://www.ti.com/lit/ds/symlink/ads8588s.pdf"
 )
+PUBLISHED_PIN_GUIDANCE = {
+    "C1543171": ADS8588S_PIN_GUIDANCE,
+    "C2155767": (
+        "TI SLVSDG2G §§6, 7.3, 9.3.5.5 and 10.4: Keep RTN (15) electrically separate from GND (17) "
+        "for reverse polarity protection. Connect EP (25) to RTN, and use RTN for the ILIM resistor, dVdT "
+        "capacitor and other programming components. SHDN (14) operates over 0–4 V and contains an internal "
+        "pullup. The input and output bypass capacitors return to system GND. "
+        "Source: https://www.ti.com/lit/ds/symlink/tps2660.pdf"
+    ),
+    "C44377": (
+        "TI SLVSBB4G §§6.1, 7.1 and 8.2.2.6: EN (3) has an internal pullup for a default-on design and "
+        "an 8.4 V absolute maximum. A 24 V rail exceeds that limit. Connect EN to a separately rated control "
+        "or leave it open where the design uses default enable. At VIN (2) provide at least 3 µF effective "
+        "capacitance after DC-bias and temperature derating. "
+        "Source: https://www.ti.com/lit/ds/symlink/tps54360.pdf"
+    ),
+    "C69527": (
+        "TI SNVSA56B §8.2.2.3: after derating, LM2776 requires at least 0.7 µF at VIN, 0.2 µF flying, "
+        "and 0.5 µF at VOUT. Use a 10 V or higher output capacitor and verify ripple at the planned load. "
+        "Source: https://www.ti.com/lit/ds/symlink/lm2776.pdf"
+    ),
+}
 
 
 def _assign_designators(selection: ModuleSelection, owned: dict[str, str | None], scope: ModuleScope,
@@ -154,6 +176,24 @@ def _pin_assignments(wiring: ModuleWiring, expected: set[tuple[str, str]]) -> li
     ):
         if pins:
             problems.append(f"{name} {'、'.join(f'{ref}.{pin}' for ref, pin in sorted(pins))}")
+    return problems
+
+
+def _power_pin_problems(wiring: ModuleWiring, parts: Sequence[ComponentSelection], *, input_24v: bool) -> list[str]:
+    nets = {(pin.ref, pin.pin): net.name for net in wiring.critical_connections for pin in net.endpoints}
+    problems = []
+    for part in parts:
+        if part.lcsc_part == "C2155767":
+            rtn = nets.get((part.ref, "15"))
+            if rtn and rtn == nets.get((part.ref, "17")):
+                problems.append(f"{part.ref}.15 RTN 与 .17 GND 必须分开以保留反接保护")
+            if rtn is None or nets.get((part.ref, "25")) != rtn:
+                problems.append(f"{part.ref}.25 EP 必须接到 .15 RTN")
+            if (supply := nets.get((part.ref, "8"))) and nets.get((part.ref, "14")) == supply:
+                problems.append(f"{part.ref}.14 SHDN 推荐范围为 0–4 V，须使用内部上拉或合规控制")
+        if part.lcsc_part == "C44377" and input_24v:
+            if (supply := nets.get((part.ref, "2"))) and nets.get((part.ref, "3")) == supply:
+                problems.append(f"{part.ref}.3 EN 绝对最大值 8.4 V，24 V 输入使用内部上拉或合规控制")
     return problems
 
 
@@ -470,16 +510,25 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 prompt += ("Use imported_symbol_pins as the exact available physical pin numbers. Each distinct "
                            "(ref, number) must appear in one net or on the intentional NC list. Verify electrical "
                            "function and whether a pin may be left open against the manufacturer source.\n")
-            if any(component.lcsc_part == "C1543171" for component in parts):
-                pin_context["manufacturer_pin_notes"] = ADS8588S_PIN_GUIDANCE
+            notes = {component.lcsc_part: PUBLISHED_PIN_GUIDANCE[component.lcsc_part] for component in parts
+                     if component.lcsc_part in PUBLISHED_PIN_GUIDANCE}
+            if notes:
+                pin_context["manufacturer_pin_notes"] = next(iter(notes.values())) if len(notes) == 1 else notes
             def keep_owned(wiring: ModuleWiring) -> ModuleWiring:
                 wiring, ignored = _without_sibling_pins(wiring, sibling_refs)
                 if ignored:
                     calls.notify(f"{label} · 由所属分段处理器件 {'、'.join(sorted(ignored))}")
                 return wiring
 
+            def wiring_problems(wiring: ModuleWiring) -> list[str]:
+                if not expected_pins:
+                    return []
+                problems = _pin_assignments(wiring, expected_pins)
+                input_24v = bool(re.search(r"(?<![0-9])24\s*V(?![A-Za-z0-9])", scope.scope, re.IGNORECASE))
+                return problems + _power_pin_problems(wiring, parts, input_24v=input_24v)
+
             result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label))
-            if expected_pins and (problems := _pin_assignments(result, expected_pins)):
+            if problems := wiring_problems(result):
                 calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")
                 result = keep_owned(calls.call(
                     author, ModuleWiring, "draft", prompt +
@@ -487,7 +536,7 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                     {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
                     part=f"{part}-repair", title=f"{label} · 修正引脚覆盖",
                 ))
-                if problems := _pin_assignments(result, expected_pins):
+                if problems := wiring_problems(result):
                     raise DesignError(f"{label}：{'；'.join(problems)}")
             used = {pin.ref for net in result.critical_connections for pin in net.endpoints}
             used.update(pin.ref for pin in [*result.intentional_no_connects, *result.controller_pins, *result.interface_pins])
