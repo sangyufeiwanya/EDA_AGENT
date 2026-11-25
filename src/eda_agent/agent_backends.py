@@ -136,6 +136,7 @@ class CodexCLI(AgentBackend):
 @dataclass(frozen=True)
 class QoderCLI(AgentBackend):
     thinking_budget: int | None = None
+    read_workspace: bool = True
     name = "qodercli"
     executable_env = "EDA_QODER_CLI"
     windows_executables = ("qodercli.exe", "qoder.exe", "qodercli.cmd", "qoder.cmd")
@@ -143,14 +144,14 @@ class QoderCLI(AgentBackend):
     npm_entry = Path("@qoder-ai/qodercli/bundle/qodercli.js")
 
     def invocation(self, prompt: str, schema: Path, response_file: Path) -> tuple[list[str], str]:
-        read_tools = "Read,Glob,Grep"
+        read_tools = ["Read", "Glob", "Grep"] if self.read_workspace else []
         live = current_runtime.get() is not None
         output_format = "stream-json" if self.material_research or live else "json"
         if self.material_research:
-            read_tools += ",WebSearch,WebFetch"
+            read_tools.extend(("WebSearch", "WebFetch"))
         command = [*self.command, "--print", "--input-format", "text", "--output-format", output_format,
                    "--no-session-persistence", "--permission-mode", "dont_ask", "--strict-mcp-config",
-                   "--tools", read_tools]
+                   "--tools", ",".join(read_tools)]
         if live:
             command.append(QODER_PARTIAL_MESSAGES)
         if self.material_research:

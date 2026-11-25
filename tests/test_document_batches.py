@@ -131,6 +131,7 @@ class DocumentBatchTests(unittest.TestCase):
             return candidate.overview
 
         def reject(_backend, prompt, model, **kwargs):
+            self.assertFalse(_backend.read_workspace)
             self.assertIn("独立审核", kwargs["label"])
             self.assertIn(supplied.overview, prompt)
             return model(verdict="revise", findings=[{"location": "REQ-01", "issue": "时序缺失", "correction": "补齐"}])

@@ -337,11 +337,16 @@ def _review_batches(blocks: list[str]) -> list[list[str]]:
 
 
 def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str, context: dict,
-                     rendered_text: str, sections: Callable[[], list[WordSection]] | None) -> DocumentVerdict:
+                     rendered_text: str, sections: Callable[[], list[WordSection]] | None, *,
+                     inline_evidence: bool = False) -> DocumentVerdict:
     instructions = REVIEW_PROMPT + "\n\n" + criteria
-    if len(rendered_text) <= REVIEW_BATCH_CHARS:
+    inline = inline_evidence and isinstance(reviewer, QoderCLI) and len(rendered_text) <= 2 * REVIEW_BATCH_CHARS
+    if inline or len(rendered_text) <= REVIEW_BATCH_CHARS:
         try:
-            return calls.call(reviewer, DocumentVerdict, "review", instructions,
+            primary = replace(compact_drafting_agent(reviewer), read_workspace=False) if inline else reviewer
+            evidence_note = ("\n\nThe complete current rendered draft and its source input are embedded below. "
+                             "Use these as your evidence for all findings.") if inline else ""
+            return calls.call(primary, DocumentVerdict, "review", instructions + evidence_note,
                               {**context, "rendered_draft": rendered_text})
         except AgentOutputLimit:
             calls.notify("独立审核 · 达到输出上限，改为分段审核")
@@ -488,7 +493,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
         structured_path = (directory / "draft.json").relative_to(output).as_posix()
         draft = (_read_saved_draft(output, directory, response_type, unfinished)
                  if unfinished and unfinished["round"] == number else None)
-        supplied = draft is None and number == 1 and initial_draft is not None
+        initial_candidate = number == 1 and initial_draft is not None
+        supplied = draft is None and initial_candidate
         if supplied:
             draft = initial_draft
             (directory / "draft.json").write_text(draft.model_dump_json(indent=2), encoding="utf-8")
@@ -525,7 +531,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             operation = "review"
             calls.notify("独立审核")
             verdict = _review_document(calls, reviewer, review_criteria, context, rendered_text,
-                                       (lambda: sections(draft)) if sections else None)
+                                       (lambda: sections(draft)) if sections else None,
+                                       inline_evidence=initial_candidate)
             (directory / "review.json").write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
             attempt.update(verdict.model_dump(mode="json"))
             attempt["review_response"] = (directory / "review.json").relative_to(output).as_posix()
