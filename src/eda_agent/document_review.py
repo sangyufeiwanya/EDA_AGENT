@@ -132,9 +132,11 @@ class LowCurrentInputBounds(PlanRecord):
             target=f"【自主设计假设】全工作条件下输入负担电压绝对值 ≤ {self.max_burden_mv:g} mV；"
                    f"传感器最小直流并联电阻 ≥ {self.min_source_resistance_megohms:g} MΩ。"
                    f"依据：{self.basis}",
-            verification=f"核算最坏工况，输入负担电压除以最小源并联电阻得到 {self.source_error_na:g} nA，"
-                         f"不得超过分配的 {self.allocated_source_error_na:g} nA，"
-                         "并将其计入最低量程的总误差预算。",
+            verification="在方案中核算输入串联阻抗、前端偏置和保护支路产生的最坏负担电压。"
+                         "样机阶段在工作温度范围和各适用增益档测量最小、最大输入电流处的端口对参考地电压，"
+                         f"稳定后的绝对值均须 ≤ {self.max_burden_mv:g} mV。"
+                         f"用统一上限核算的源分流误差为 {self.source_error_na:g} nA，"
+                         f"须 ≤ {self.allocated_source_error_na:g} nA 并计入最低量程的总误差预算。",
         )
 
 
