@@ -40,7 +40,10 @@ and power, mechanical and environmental conditions are addressed at the level ne
 Flag assumed or contradictory requirements, invented specifications and material gaps that would prevent
 safe and correct design. Check that proposed sampling timing preserves requested parallel acquisition and that
 interface counts do not depend on unverified integrated peripherals. An explicit open question can remain only
-if it leaves the current scope verifiable.
+if it leaves the current scope verifiable. Check technical claims used to justify acceptance limits, including
+part-specific timing values, against the supplied source evidence. Keep a follow-up check for the proposal when
+the board-level obligation and its acceptance test are definite. A specified verification procedure is sufficient
+at the requirements stage for selecting exact part models and pin assignments later.
 Assess adequacy against this outline:
 """ + REQUIREMENTS_OUTLINE
 
@@ -60,6 +63,8 @@ mark unresolved requirements blocked and state the missing evidence or work. For
 each functional requirement to at least one actual implementation module. Include electrical interfaces
 in interface_pins and MCU/FPGA assignments when applicable in controller_pins. Use plain text.
 Relate ancillary_design to the approved requirements.
+Complete the verification items in approved_requirement_overview.proposal_checks. Where applicable, describe
+the supporting calculation, manufacturer's evidence or selected pin mapping in the relevant module and coverage.
 If revision_feedback is supplied, address it within the drafting step and assigned scope. V04 template outline:
 """ + PROPOSAL_OUTLINE
 PROPOSAL_CRITERIA = """
@@ -69,7 +74,8 @@ the claimed manufacturer source, exact package, ratings, pinout, dimensions, and
 model alone does not verify those facts. Check complete REQ coverage, appropriate applicability decisions,
 feasible topology, calculations, power/ground, layout constraints and a measurable
 verification plan. Check that the drawing agent can implement the specified networks and that unrelated
-existing circuitry is preserved. Findings must cite the relevant requirement, section, part or pin.
+existing circuitry is preserved. Check that the proposal completes the follow-up verification from the approved
+requirements. Findings must cite the relevant requirement, section, part or pin.
 Assess adequacy against this outline:
 """ + PROPOSAL_OUTLINE
 
@@ -228,7 +234,8 @@ def requirement_sections(draft: RequirementsDraft, fields: dict[str, str]) -> li
         WordSection("环境适应性需求", 3, (environment,)),
         *(WordSection(category, 3, items_as_text(category)) for category in ancillary),
         WordSection("工程验收与待确认事项", 2, (fields["acceptance"],
-                                                   *(draft.open_questions or ["当前无待确认事项。"]))),
+                                                   *(draft.open_questions or ["当前无待确认事项。"]),
+                                                   *(f"设计方案须核验 {check}" for check in draft.proposal_checks))),
     ]
 
 

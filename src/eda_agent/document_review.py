@@ -165,6 +165,7 @@ class RequirementsOverview(PlanRecord):
 
 class RequirementsDraft(RequirementsOverview):
     items: list[RequirementItem] = Field(min_length=1)
+    proposal_checks: list[Text] = Field(default_factory=list)
 
     def numbered_items(self) -> list[tuple[str, RequirementItem]]:
         bounds = [limit.requirement() for limit in (self.low_current_input, self.dc_power) if limit is not None]

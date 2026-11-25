@@ -77,6 +77,8 @@ class RequirementsSummary(PlanRecord):
     purpose: Text = Field(max_length=120)
     overview: Text = Field(max_length=500)
     resolved_questions: list[Annotated[int, Field(ge=1, strict=True)]] = Field(default_factory=list)
+    proposal_check_questions: list[Annotated[int, Field(ge=1, strict=True)]] = Field(default_factory=list)
+    proposal_checks: list[Annotated[Text, Field(max_length=180)]] = Field(default_factory=list, max_length=8)
     new_questions: list[Annotated[Text, Field(max_length=160)]] = Field(default_factory=list, max_length=6)
 
 
@@ -104,7 +106,7 @@ def _bound_ids(baseline: dict, item_count: int) -> dict[str, str]:
 def draft_requirements(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict) -> RequirementsDraft:
     previous = context.get("previous_draft") or {}
     prior_items = {f"REQ-{i:02d}": item for i, item in enumerate(previous.get("items", []), 1)}
-    prior_baseline = {key: value for key, value in previous.items() if key != "items"}
+    prior_baseline = {key: value for key, value in previous.items() if key not in {"items", "proposal_checks"}}
     base = {key: value for key, value in context.items() if key != "previous_draft"}
     compact = compact_drafting_agent(author)
     outline = calls.call(compact, RequirementOutline, "draft", instructions + f"""
@@ -225,6 +227,7 @@ assigned requirement. The program assigns its ID. Keep the shared numerical boun
                                                  "engineering_acceptance") if key in base}
     summary_context.update(
         current_overview=synthesis_excerpt(shared["overview"], 950), open_questions_by_number=questions,
+        previous_proposal_checks=previous.get("proposal_checks", []),
         chapters=chapter_index,
         engineering_bounds={field: {key: value for key, value in shared[field].items() if key != "basis"}
                             for field in _BOUND_FIELDS if shared[field] is not None},
@@ -232,11 +235,17 @@ assigned requirement. The program assigns its ID. Keep the shared numerical boun
     title = "起草步骤 3/3 · 汇总全部需求章节"
     summary_instructions = """
 Step 3 of 3. Write only a concise integrated purpose and overview in Chinese. Retain the framework's numerical
-engineering bounds. In resolved_questions return the numbers of existing questions actually resolved by the
-chapter evidence. Leave genuine blockers open; put newly discovered blockers in new_questions. At autonomy
-level 3, explain defensible choices already supported by the chapters without inventing missing evidence.
-An unspecified preference such as sample rate is resolved when the chapters define a realistic design
-assumption, its operating limits and a measurable verification for the requested design scope.
+engineering bounds. In resolved_questions return the numbers of existing questions actually resolved by the chapter evidence.
+If the board-level limit and its acceptance test are already defined, move remaining implementation checks
+to proposal_check_questions by number. Specify newly identified implementation checks in proposal_checks.
+Examples include selecting models or packages, validating the timing of a named ADC, confirming controller
+pin multiplexing, and calculating the margin of a proposed power or interface circuit. These checks must be
+completed in the proposal. In a schematic-only project, mechanical dimensions and mounting holes are outside
+schematic acceptance unless explicitly required. Connector electrical interfaces remain in scope, with the exact
+connector picked in the proposal. Keep actual contradictions in mandatory limits open if they cannot be fixed or justified.
+Use new_questions only for deficiencies that prevent specifying the requested function or measurable acceptance.
+At autonomy level 3, prefer feasible assumptions within the user's scope with measurable verification.
+Shared gain must support the full requested range across the channels, or use independent gain.
 """
     try:
         synthesis = calls.call(compact, RequirementsSynthesis, "draft", summary_instructions + """
@@ -268,8 +277,11 @@ characters. Return only purpose, overview and question updates. The original cha
     if len(keys) != len(rows):
         raise DesignError("需求汇总后存在重复的类别和需求名称")
 
-    unresolved = [question for number, question in questions.items() if number not in synthesis.resolved_questions]
+    deferred = [question for number, question in questions.items() if number in synthesis.proposal_check_questions]
+    unresolved = [question for number, question in questions.items()
+                  if number not in synthesis.resolved_questions and number not in synthesis.proposal_check_questions]
     return RequirementsDraft.model_validate({
         **shared, "purpose": synthesis.purpose, "overview": synthesis.overview,
         "open_questions": list(dict.fromkeys([*unresolved, *synthesis.new_questions])), "items": list(rows.values()),
+        "proposal_checks": list(dict.fromkeys([*previous.get("proposal_checks", []), *deferred, *synthesis.proposal_checks])),
     })

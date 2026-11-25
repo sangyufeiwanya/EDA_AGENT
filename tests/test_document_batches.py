@@ -265,7 +265,8 @@ class DocumentBatchTests(unittest.TestCase):
             labels.append(kwargs["label"])
             payload = json.loads(prompt.rsplit("\n\n", 1)[1])
             if model.__name__ == "RequirementOutline":
-                return model(purpose="采样", overview="共用参数", open_questions=["封装已核实", "源电阻待证实"], chapters=[{
+                return model(purpose="采样", overview="共用参数",
+                             open_questions=["器件范围已核实", "源电阻待证实", "核对 ADC 封装尺寸"], chapters=[{
                     "title": "前端", "scope": "供电和采集", "entries": [
                         {"category": "功能需求", "name": "输入", "intent": "采样"},
                     ],
@@ -277,7 +278,8 @@ class DocumentBatchTests(unittest.TestCase):
                 raise AgentOutputLimit("汇总输出上限")
             self.assertEqual(model.__name__, "RequirementsSummary")
             self.assertNotIn("chapter_draft_file", payload)
-            return model(purpose="采样", overview="简要汇总", resolved_questions=[1])
+            return model(purpose="采样", overview="简要汇总", resolved_questions=[1], proposal_check_questions=[3],
+                         proposal_checks=["核对复用引脚"])
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -290,6 +292,7 @@ class DocumentBatchTests(unittest.TestCase):
                 invoke.assert_not_called()
         self.assertEqual(draft.items[0].target, accepted_text)
         self.assertEqual(draft.open_questions, ["源电阻待证实"])
+        self.assertEqual(draft.proposal_checks, ["核对 ADC 封装尺寸", "核对复用引脚"])
         self.assertEqual(len(labels), 4)
         self.assertIn("简要汇总", labels[-1])
 
