@@ -22,12 +22,12 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from .agent_backends import read_config
 from .agent_stream import redact_log
 from .document_review import RequirementsDraft
-from .proposal_batches import ProposalOutline
+from .proposal_batches import ProposalChapter, ProposalOutline
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .spec import BoardRules, DesignError, Point
 from .web_store import RunStore, history_owner
@@ -88,6 +88,7 @@ class RunRequest:
     autonomy: int = 2
     requirements_candidate: dict | None = None
     proposal_framework: dict | None = None
+    proposal_chapters: list[dict] = field(default_factory=list)
 
     def record(self) -> dict:
         values = asdict(self)
@@ -116,6 +117,7 @@ class RunRequest:
                                                  if self.requirements_candidate is not None else None),
                          proposal_framework=(ProposalOutline.model_validate(self.proposal_framework)
                                              if self.proposal_framework is not None else None),
+                         proposal_chapters=tuple(ProposalChapter.model_validate(chapter) for chapter in self.proposal_chapters),
                          review_progress=review_progress, stage_progress=stage_progress)
 
 
@@ -653,7 +655,7 @@ class JobManager:
 
     def retry(self, job_id: str, stage: str, *, resume: bool = False,
               requirements_candidate: Any = None, proposal_framework: Any = None,
-              agent_config: Path | None = None) -> Job:
+              proposal_chapters: Any = None, agent_config: Path | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -683,6 +685,19 @@ class JobManager:
                 except ValidationError as error:
                     raise DesignError(f"方案工程框架格式无效：{error}") from error
                 request = replace(request, proposal_framework=outline.model_dump(mode="json"))
+            if proposal_chapters is not None:
+                if stage != "write_design_proposal" or not request.task or request.schematic:
+                    raise DesignError("只有新设计的方案阶段可以提交工程章节")
+                try:
+                    chapters = TypeAdapter(list[ProposalChapter]).validate_python(proposal_chapters)
+                except ValidationError as error:
+                    raise DesignError(f"方案工程章节格式无效：{error}") from error
+                if not chapters or len({chapter.name for chapter in chapters}) != len(chapters):
+                    raise DesignError("方案工程章节不能为空，章节名称必须唯一")
+                combined = {chapter["name"]: chapter for chapter in request.proposal_chapters}
+                combined.update((chapter.name, chapter.model_dump(mode="json")) for chapter in chapters)
+                request = replace(request, proposal_chapters=list(combined.values()))
+                resume = True
             job = Job(request, store=self.store)
             job.retry_stage, job.parent_run = stage, previous.id
             job.resume_document = stage if resume and stage in DOCUMENT_STAGES else None
@@ -896,6 +911,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                         updated = self.manager.retry(job.id, _text(payload, "stage"),
                                                      requirements_candidate=payload.get("requirements_candidate"),
                                                      proposal_framework=payload.get("proposal_framework"),
+                                                     proposal_chapters=payload.get("proposal_chapters"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

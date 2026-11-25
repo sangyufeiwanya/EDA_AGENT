@@ -15,8 +15,8 @@ from pydantic import ValidationError
 from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
-from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalOutline, _power_pin_problems, _select_module,
-                                        _verify_module_selection, _without_sibling_pins, draft_proposal)
+from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline, _power_pin_problems,
+                                        _select_module, _verify_module_selection, _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
 from eda_agent.spec import AgentOutputLimit, DesignError
@@ -463,7 +463,10 @@ class DocumentBatchTests(unittest.TestCase):
                 selection_started.wait(timeout=5)
                 ref = "R1" if payload["assigned_module"]["name"] == "A" else "C1"
                 return model(circuit=f"{ref}用于接口", components=[
-                    {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234", "reason": f"{ref}用于接口"}
+                    {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234", "reason": f"{ref}用于接口",
+                     "evidence": {"datasheet_url": "https://manufacturer.example/data/part.pdf", "package": "SMD",
+                                  "ratings_reference": "Table 1", "pinout_reference": "Figure 1",
+                                  "package_reference": "Drawing 1"}}
                 ])
             if model.__name__ == "ModuleWiring":
                 ref = payload["assigned_parts"][0]["ref"]
@@ -530,6 +533,24 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertEqual(len(labels), 6)
                 saved = root / "draft-parts" / "framework-engineering.json"
                 self.assertEqual(ProposalOutline.model_validate_json(saved.read_bytes()), outline)
+                chapters = [ProposalChapter(
+                    name=module.name, selection=ModuleSelection(circuit=module.circuit, components=[component]),
+                    wiring=ModuleWiring(critical_connections=[proposal.critical_connections[0].model_copy(
+                        update={"endpoints": [pin for pin in proposal.critical_connections[0].endpoints
+                                               if pin.ref == component.ref]})],
+                        intentional_no_connects=[], controller_pins=[], interface_pins=[]),
+                ) for module, component in zip(proposal.modules, proposal.components, strict=True)]
+                labels.clear()
+                with patch("eda_agent.proposal_batches.import_selected_part", return_value=SimpleNamespace(symbol=symbol)):
+                    repaired = draft_proposal(calls, self.backend, "draft", context, materials=object(),
+                                              initial_outline=outline, initial_chapters=chapters)
+                    self.assertEqual(repaired, proposal)
+                    self.assertEqual(len(labels), 2)
+                    invalid = chapters[0].model_copy(update={"wiring": chapters[0].wiring.model_copy(
+                        update={"critical_connections": []})})
+                    with self.assertRaisesRegex(DesignError, "缺少连接或 NC"):
+                        draft_proposal(calls, self.backend, "draft", context, materials=object(), initial_outline=outline,
+                                       initial_chapters=[invalid, chapters[1]])
 
     def test_module_selection_limit_uses_numbered_bom_batches_on_resume(self):
         refs = [f"R{i}" for i in range(1, 7)]

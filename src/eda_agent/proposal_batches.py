@@ -10,7 +10,8 @@ from pydantic import Field, ValidationError, model_validator
 
 from .agent_backends import AgentBackend
 from .design_document_sections import ControllerPin, InterfacePin, ProposalDraft, ProposalOverview, RequirementCoverage
-from .design_plan import (ComponentSelection, CriticalConnection, IntentionalNoConnect, ModuleCircuit, PlanRecord, Text,
+from .design_plan import (ComponentSelection, CriticalConnection, IntentionalNoConnect, ManufacturerEvidence,
+                          ModuleCircuit, PlanRecord, Text,
                           import_selected_part)
 from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, check_framework_length, compact_drafting_agent,
                               synthesis_excerpt)
@@ -71,6 +72,15 @@ class PartSelection(PlanRecord):
     components: list[ComponentSelection] = Field(min_length=1)
 
 
+class PartEvidence(PlanRecord):
+    lcsc_part: Text
+    evidence: ManufacturerEvidence
+
+
+class PartEvidenceBatch(PlanRecord):
+    parts: list[PartEvidence] = Field(min_length=1)
+
+
 class ModuleSelection(PartSelection):
     circuit: Text
 
@@ -90,6 +100,12 @@ class ModuleWiring(PlanRecord):
     intentional_no_connects: list[IntentionalNoConnect]
     controller_pins: list[ControllerPin]
     interface_pins: list[InterfacePin]
+
+
+class ProposalChapter(PlanRecord):
+    name: Text
+    selection: ModuleSelection
+    wiring: ModuleWiring
 
 
 class CoverageBatch(PlanRecord):
@@ -119,7 +135,8 @@ PUBLISHED_PIN_GUIDANCE = {
         "TI SLVSBB4G §§6.1, 7.1 and 8.2.2.6: EN (3) has an internal pullup for a default-on design and "
         "an 8.4 V absolute maximum. A 24 V rail exceeds that limit. Connect EN to a separately rated control "
         "or leave it open where the design uses default enable. At VIN (2) provide at least 3 µF effective "
-        "capacitance after DC-bias and temperature derating. "
+        "ceramic capacitance after DC-bias and temperature derating. The DDA package has internal soft-start "
+        "and has no SS/TR pin or external soft-start capacitor. "
         "Source: https://www.ti.com/lit/ds/symlink/tps54360.pdf"
     ),
     "C69527": (
@@ -353,8 +370,42 @@ Return only the corrected selections and their source evidence for the assigned 
     return ModuleSelection(components=selected, circuit=circuit), pins
 
 
+def _complete_manufacturer_evidence(calls: DocumentRound, author: AgentBackend, components: list[ComponentSelection],
+                                    materials: MaterialLibrary) -> list[ComponentSelection]:
+    evidence = {part.lcsc_part: part.evidence for part in components if part.evidence is not None}
+    unresolved = {part.lcsc_part: part for part in components if part.lcsc_part not in evidence}
+    if unresolved:
+        calls.notify(f"起草步骤 2/3 · 补充 {len(unresolved)} 个订货型号的厂家资料")
+
+    def research(parts: Sequence[ComponentSelection], key: str, title: str) -> PartEvidenceBatch:
+        result = calls.call(author, PartEvidenceBatch, "draft", """
+Verify the exact orderable model, ratings, pin assignments and mechanical package from the manufacturer's
+technical documents. Return one record of manufacturer evidence per assigned LCSC code. The verified CAD
+footprint is included to identify the package. Use a manufacturer HTTPS technical document or a direct
+manufacturer-authored PDF mirrored by LCSC. Keep the selected model and package unchanged. Use a single
+lookup for an identical model family and include the relevant sections, tables or drawings.
+""", {"assigned_parts": [{"lcsc_part": part.lcsc_part, "model": part.part, "value": part.value,
+                           "footprint": materials.parts[part.lcsc_part].footprint_id} for part in parts]},
+                            part=key, title=title)
+        codes = [part.lcsc_part for part in result.parts]
+        if len(codes) != len(parts) or set(codes) != {part.lcsc_part for part in parts}:
+            raise DesignError(f"{title} 必须逐项且唯一填写指定立创料号")
+        return result
+
+    groups = list(batched(unresolved.values(), 4))
+    results = calls.run_batches([
+        (group, f"part-evidence-{index:02d}", f"起草步骤 2/3 · 厂家资料 {index}/{len(groups)}")
+        for index, group in enumerate(groups, 1)
+    ], research)
+    for result in results:
+        evidence.update((part.lcsc_part, part.evidence) for part in result.parts)
+    return [part if part.evidence else part.model_copy(update={"evidence": evidence[part.lcsc_part]})
+            for part in components]
+
+
 def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict, *,
-                   materials: MaterialLibrary | None = None, initial_outline: ProposalOutline | None = None
+                   materials: MaterialLibrary | None = None, initial_outline: ProposalOutline | None = None,
+                   initial_chapters: Sequence[ProposalChapter] = (),
                    ) -> ProposalDraft:
     previous = context.get("previous_draft") or {}
     required = context["approved_requirement_items"]
@@ -413,6 +464,9 @@ requirements. Do not select components, detail electrical calculations, enumerat
         (directory / "framework-engineering.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
 
     scopes = plan.modules
+    prepared = {chapter.name: chapter for chapter in initial_chapters}
+    if len(prepared) != len(initial_chapters) or prepared.keys() - {scope.name for scope in scopes}:
+        raise DesignError("方案工程章节名称必须唯一且存在于当前框架")
     shared_nets = {net.name: set(net.modules) for net in plan.shared_nets}
     source_owners = {ref: scope.name for scope in scopes for ref in scope.source_refs}
     allowed_shared = dict(shared_nets)
@@ -444,8 +498,10 @@ requirements. Do not select components, detail electrical calculations, enumerat
                      ) -> tuple[ModuleCircuit, list[ComponentSelection], list[ModuleWiring]]:
         index, scope = group[0]
         local_previous = prior_modules.get(scope.name, {})
+        candidate = prepared.get(scope.name)
         first = start + index
         stride = len(scopes)
+        input_24v = bool(re.search(r"(?<![0-9])24\s*V(?![A-Za-z0-9])", scope.scope, re.IGNORECASE))
         module_context = {
             **plan_context, "assigned_module": scope.model_dump(),
             "approved_requirement_items": {identifier: required[identifier] for identifier in scope.requirement_ids},
@@ -457,9 +513,11 @@ requirements. Do not select components, detail electrical calculations, enumerat
                 prior_parts[ref] for ref in local_previous.get("component_refs", []) if ref in prior_parts
             ],
         }
-        if "C1543171" in scope.scope:
-            module_context["manufacturer_pin_notes"] = ADS8588S_PIN_GUIDANCE
-        selection = _select_module(calls, author, instructions + """
+        scope_notes = {code: notes for code, notes in PUBLISHED_PIN_GUIDANCE.items() if code in scope.scope}
+        if scope_notes:
+            module_context["manufacturer_pin_notes"] = (next(iter(scope_notes.values()))
+                                                       if len(scope_notes) == 1 else scope_notes)
+        selection = candidate.selection if candidate else _select_module(calls, author, instructions + """
 
 Step 2 of 3. Enrich only this module chapter. Use its owned designators for source, prior or explicitly fixed parts.
 For other new designators, use the given numeric sequence with the correct KiCad prefix, such as R, C or U.
@@ -467,12 +525,33 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
 """, module_context, f"{key}-parts", f"{title} · 器件选型")
         selection, renumbered = _assign_designators(selection, reserved, scope, first, stride, title)
         if renumbered:
+            if candidate:
+                raise DesignError(f"{title} 的工程章节位号必须使用本章分配序列")
             calls.notify(f"{title} · 分配新器件位号 · {'、'.join(f'{old}→{new}' for old, new in renumbered.items())}")
         refs = [part.ref for part in selection.components]
         if context["layout_only"] and set(refs) != set(scope.source_refs):
             raise DesignError(f"{scope.name} 在仅调整版面时增删了器件")
         if missing := set(scope.fixed_new_refs) - set(refs):
             raise DesignError(f"{title} 缺少任务指定的固定位号：{'、'.join(sorted(missing))}")
+
+        if candidate:
+            if materials is None:
+                raise DesignError(f"{title} 缺少用于核对工程章节的立创工程库")
+            calls.notify(f"{title} · 核对工程修订章节")
+            expected = {(item.ref, pin["number"]) for item in selection.components
+                        for pin in imported_symbol_pins(import_selected_part(item, materials).symbol)}
+            problems = (_pin_assignments(candidate.wiring, expected) +
+                        _power_pin_problems(candidate.wiring, selection.components, input_24v=input_24v))
+            for net in candidate.wiring.critical_connections:
+                if net.name in allowed_shared and scope.name not in allowed_shared[net.name]:
+                    problems.append(f"网络 {net.name} 不属于章节 {scope.name} 的跨模块接口")
+            if problems:
+                raise DesignError(f"{title}：{'、'.join(problems)}")
+            folder = calls.directory / "draft-parts"
+            folder.mkdir(exist_ok=True)
+            (folder / f"{key}-engineering.json").write_text(candidate.model_dump_json(indent=2), encoding="utf-8")
+            module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
+            return module, selection.components, [candidate.wiring]
 
         imported_pins = {}
         if materials is not None:
@@ -524,7 +603,6 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 if not expected_pins:
                     return []
                 problems = _pin_assignments(wiring, expected_pins)
-                input_24v = bool(re.search(r"(?<![0-9])24\s*V(?![A-Za-z0-9])", scope.scope, re.IGNORECASE))
                 return problems + _power_pin_problems(wiring, parts, input_24v=input_24v)
 
             result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label))
@@ -584,6 +662,8 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
     for net, expected in shared_nets.items():
         if wired_by.get(net) != expected:
             raise DesignError(f"跨模块网络 {net} 缺少已声明模块的实际端点")
+    if materials is not None:
+        components = _complete_manufacturer_evidence(calls, author, components, materials)
 
     def cover_rows(group: Sequence[str], key: str, title: str) -> CoverageBatch:
         result = calls.call(author, CoverageBatch, "draft", instructions + """
