@@ -109,6 +109,22 @@ def draft_requirements(calls: DocumentRound, author: AgentBackend, instructions:
     prior_baseline = {key: value for key, value in previous.items() if key not in {"items", "proposal_checks"}}
     base = {key: value for key, value in context.items() if key != "previous_draft"}
     compact = compact_drafting_agent(author)
+
+    def validate_framework(outline: RequirementOutline) -> None:
+        assigned = [identifier for chapter in outline.chapters for identifier in chapter.previous_ids]
+        titles = [chapter.title for chapter in outline.chapters]
+        if len(set(titles)) != len(titles):
+            raise DesignError("需求框架中的章节名称必须唯一")
+        if len(assigned) != len(prior_items) or set(assigned) != prior_items.keys():
+            raise DesignError("需求框架必须将每条已有需求唯一分配到一个章节")
+        seen = {(item["category"], item["name"]) for item in prior_items.values()}
+        for chapter in outline.chapters:
+            for item in chapter.entries:
+                pair = item.category, item.name
+                if pair in seen:
+                    raise DesignError(f"需求框架重复定义 {item.category} · {item.name}")
+                seen.add(pair)
+
     outline = calls.call(compact, RequirementOutline, "draft", instructions + f"""
 
 Step 1 of 3. Write only a concise requirements framework in Chinese, with at most {FRAMEWORK_TEXT_LIMIT}
@@ -126,27 +142,15 @@ explicit in open_questions. Use the task and review feedback to set chapter scop
        "previous_requirements": {identifier: {"name": item["name"], "category": item["category"]}
                                  for identifier, item in prior_items.items()}},
                          part="framework", title=f"起草步骤 1/3 · 需求框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）",
-                         reuse_previous=True)
-
-    assigned = [identifier for chapter in outline.chapters for identifier in chapter.previous_ids]
-    titles = [chapter.title for chapter in outline.chapters]
-    if len(set(titles)) != len(titles):
-        raise DesignError("需求框架中的章节名称必须唯一")
-    if len(assigned) != len(prior_items) or set(assigned) != prior_items.keys():
-        raise DesignError("需求框架必须将每条已有需求唯一分配到一个章节")
+                         reuse_previous=True, validate=validate_framework)
 
     entries = {identifier: {key: item[key] for key in ("category", "name", "function") if key in item}
                for identifier, item in prior_items.items()}
-    seen = {(item["category"], item["name"]) for item in entries.values()}
     chapter_index: dict[str, list[str]] = {}
     chapter_by_id: dict[str, RequirementChapter] = {}
     for chapter in outline.chapters:
         identifiers = chapter_index[chapter.title] = list(chapter.previous_ids)
         for item in chapter.entries:
-            pair = item.category, item.name
-            if pair in seen:
-                raise DesignError(f"需求框架重复定义 {item.category} · {item.name}")
-            seen.add(pair)
             identifier = f"REQ-{len(entries) + 1:02d}"
             entries[identifier] = item.model_dump(mode="json")
             identifiers.append(identifier)
