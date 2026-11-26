@@ -124,8 +124,8 @@ class CodexCLI(AgentBackend):
         command = [*self.command, "-a", "never", "exec", "--sandbox", "read-only", "--ephemeral",
                    "--ignore-user-config", "--skip-git-repo-check", "--output-schema", str(schema),
                    "--output-last-message", str(response_file)]
-        if self.material_research:
-            command.extend(["--config", 'web_search="live"'])
+        web_search = "live" if self.material_research else "disabled"
+        command.extend(["--config", f'web_search="{web_search}"'])
         if self.material_research or current_runtime.get():
             command.append("--json")
         if self.model:

@@ -10,7 +10,7 @@ from eda_agent.library import Library
 from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES, VERIFIED_PINOUTS,
                                  revise_stm32f103c8_library, revise_two_terminal_resistor, revise_verified_pinout)
 from eda_agent.schematic import blank_schematic, parse_schematic
-from eda_agent.spec import DesignError
+from eda_agent.spec import DesignError, MaterialSourceUnavailable
 
 
 def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
@@ -77,6 +77,35 @@ class MaterialTests(unittest.TestCase):
                 download.assert_not_called()
             self.assertIn("Reuse verified easyeda2kicad export",
                           (resumed / "reports/easyeda2kicad-C1234.log").read_text(encoding="utf-8"))
+
+    def test_import_distinguishes_dns_access_and_bad_catalog_results(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "reports").mkdir()
+            materials = MaterialLibrary(root, Library(root, None), include_3d=False)
+
+            def result(message):
+                return subprocess.CompletedProcess([], 1, message)
+
+            with (patch("eda_agent.materials.subprocess.run", side_effect=[
+                result(b"[Errno 11001] getaddrinfo failed"), result(b"[Errno 11001] getaddrinfo failed"),
+                result(b"[Errno 11001] getaddrinfo failed"), result(b"HTTP Error 403: Forbidden"),
+                result(b"HTTP Error 404: Not Found"),
+            ]) as download, patch("eda_agent.materials.sleep") as backoff):
+                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*3 次"):
+                    materials.import_part("C22810")
+                self.assertEqual(download.call_count, 3)
+                self.assertEqual([call.args for call in backoff.call_args_list], [(1,), (2,)])
+                self.assertNotIn("C22810", materials.errors)
+                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*403"):
+                    materials.import_part("C22810")
+                self.assertEqual(download.call_count, 4)
+                self.assertNotIn("C22810", materials.errors)
+                for _ in range(2):
+                    with self.assertRaises(DesignError) as error:
+                        materials.import_part("C22810")
+                    self.assertNotIsInstance(error.exception, MaterialSourceUnavailable)
+                self.assertEqual(download.call_count, 5)
 
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(

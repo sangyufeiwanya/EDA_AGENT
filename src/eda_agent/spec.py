@@ -26,6 +26,10 @@ class AgentResearchLoop(AgentError):
     pass
 
 
+class MaterialSourceUnavailable(AgentError):
+    pass
+
+
 class TemplateError(DesignError):
     pass
 

@@ -18,12 +18,13 @@ from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structur
 from eda_agent.design_document_sections import ProposalDraft
 from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
-from eda_agent.proposal_batches import (ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline, _power_pin_problems,
-                                        _complete_manufacturer_evidence, _select_module, _verify_module_selection,
+from eda_agent.proposal_batches import (ModuleScope, ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline,
+                                        _apply_wiring_patch, _chapter_wiring_problems, _complete_manufacturer_evidence,
+                                        _power_pin_problems, _select_module, _verify_module_selection,
                                         _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
-from eda_agent.spec import AgentOutputLimit, AgentUnavailable, DesignError
+from eda_agent.spec import AgentError, AgentOutputLimit, AgentUnavailable, DesignError, MaterialSourceUnavailable
 from eda_agent.word_template import WordSection
 
 
@@ -593,8 +594,10 @@ class DocumentBatchTests(unittest.TestCase):
         synthesis_limit = False
         selection_started = Barrier(2)
         wiring_started = Barrier(2)
+        source = {"datasheet_url": "https://manufacturer.example/data/part.pdf", "package": "SMD",
+                  "ratings_reference": "Table 1", "pinout_reference": "Figure 1", "package_reference": "Drawing 1"}
 
-        def respond(_backend, prompt, model, **kwargs):
+        def respond(backend, prompt, model, **kwargs):
             labels.append(kwargs["label"])
             payload = json.loads(prompt.rsplit("\n\n", 1)[1])
             if model.__name__ == "ProposalOutline":
@@ -607,7 +610,7 @@ class DocumentBatchTests(unittest.TestCase):
                 return model(summary="电路框架", modules=[
                     {"name": scope, "scope": "功能", "requirement_ids": ["REQ-01"]} for scope in ("A", "B")
                 ], shared_nets=[{"name": name, "purpose": "接口", "modules": ["A", "B"]} for name in names])
-            if model.__name__ == "ModuleSelection":
+            if model.__name__ == "DraftModuleSelection":
                 self.assertIn(1 if payload["assigned_module"]["name"] == "A" else 2,
                               payload["new_reference_numbers"]["examples"])
                 selection_started.wait(timeout=5)
@@ -615,17 +618,24 @@ class DocumentBatchTests(unittest.TestCase):
                 return model(circuit=f"{ref}用于接口", components=[
                     {"ref": ref, "part": ref, "value": ref, "lcsc_part": "C1234" if ref == "R1" else "C1235",
                      "reason": f"{ref}用于接口",
-                     "evidence": {"datasheet_url": "https://manufacturer.example/data/part.pdf", "package": "SMD",
-                                  "ratings_reference": "Table 1", "pinout_reference": "Figure 1",
-                                  "package_reference": "Drawing 1"}}
+                     "evidence": None if backend.material_research and ref == "R1" else source}
                 ])
-            if model.__name__ == "ModuleWiring":
+            if model.__name__ == "PartEvidenceBatch":
+                self.assertEqual([part["lcsc_part"] for part in payload["assigned_parts"]], ["C1234"])
+                return model(parts=[{"lcsc_part": "C1234", "evidence": source}])
+            if model.__name__ in {"WiringDraft", "ModuleWiring"}:
                 ref = payload["assigned_parts"][0]["ref"]
                 self.assertEqual(payload["known_nets"], {"SIGNAL": "接口"})
+                self.assertFalse(backend.read_workspace)
+                self.assertEqual(backend.material_research, "pin_questions" in payload)
+                self.assertNotIn("evidence", payload["assigned_parts"][0])
+                self.assertEqual(len(payload["manufacturer_evidence"]), 1)
+                if "pin_questions" in payload:
+                    self.assertEqual(payload["pin_questions"], [{"ref": "C2", "pin": "1", "question": "接法"}])
                 if "pin_issues" in payload:
                     self.assertEqual(ref, "R1")
                     self.assertEqual(payload["pin_issues"], ["缺少连接或 NC R1.1", "符号中没有这些引脚 R1.99"])
-                else:
+                elif "pin_questions" not in payload:
                     wiring_started.wait(timeout=5)
                 pin = "1"
                 if "imported_symbol_pins" in payload:
@@ -633,9 +643,12 @@ class DocumentBatchTests(unittest.TestCase):
                                      [{"unit": 1, "number": "1", "name": "Signal", "type": "passive"}])
                     if ref == "R1" and "pin_issues" not in payload:
                         pin = "99"
+                extra = {}
+                if ref == "C2" and "imported_symbol_pins" in payload and model.__name__ == "WiringDraft":
+                    extra["missing_evidence"] = [{"ref": "C2", "pin": "1", "question": "接法"}]
                 return model(critical_connections=[{"name": "SIGNAL", "purpose": "接口", "endpoints": [
                     {"ref": "D1" if wrong_ref else ref, "pin": pin},
-                ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[])
+                ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[], **extra)
             if model.__name__ == "ProposalSynthesis":
                 if "简要汇总" in kwargs["label"]:
                     self.assertNotIn("chapter_draft_file", payload)
@@ -677,8 +690,12 @@ class DocumentBatchTests(unittest.TestCase):
                                                    for item in proposal.components})
                 with patch("eda_agent.proposal_batches.import_selected_part",
                            side_effect=lambda item, library: library.parts[item.lcsc_part]):
-                    self.assertEqual(draft_proposal(calls, self.backend, "draft", context, materials=materials), proposal)
+                    research = replace(self.backend, material_research=True)
+                    self.assertEqual(draft_proposal(calls, research, "draft", context, materials=materials), proposal)
                 self.assertTrue(any("修正引脚覆盖" in label for label in labels))
+                self.assertTrue(any("定向查询" in label for label in labels))
+                self.assertLess(next(i for i, label in enumerate(labels) if "厂家资料" in label),
+                                next(i for i, label in enumerate(labels) if "修正引脚覆盖" in label))
                 labels.clear()
                 outline = ProposalOutline(summary="电路框架", modules=[
                     {"name": scope, "scope": "功能", "requirement_ids": ["REQ-01"]} for scope in ("A", "B")
@@ -778,11 +795,11 @@ class DocumentBatchTests(unittest.TestCase):
             name = model.__name__
             started.append(name)
             data = json.loads(prompt.rsplit("\n\n", 1)[1])
-            if name == "ModuleSelection":
+            if name == "DraftModuleSelection":
                 self.assertEqual(data["assigned_module"]["name"], "电源")
                 self.assertEqual(data["revision_feedback"], [finding])
                 return model(circuit="修订的电源计算", components=[old.components[0]])
-            if name == "ModuleWiring":
+            if name == "WiringDraft":
                 return model(critical_connections=[{"name": "SUPPLY", "purpose": "供电", "endpoints": [
                     {"ref": "R1", "pin": "1"},
                 ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[])
@@ -833,7 +850,7 @@ class DocumentBatchTests(unittest.TestCase):
             self.assertEqual(following.critical_connections, revised.critical_connections)
             self.assertEqual(following.modules, revised.modules)
             self.assertEqual(following.coverage[1].verification, "回环验证")
-        self.assertEqual(started, ["ModuleSelection", "ModuleWiring", "CoverageBatch", "CoverageContent", "ProposalSynthesis"])
+        self.assertEqual(started, ["DraftModuleSelection", "WiringDraft", "CoverageBatch", "CoverageContent", "ProposalSynthesis"])
         self.assertEqual(revised.modules[1], old.modules[1])
         self.assertEqual(revised.components[1], old.components[1])
         self.assertEqual(revised.critical_connections, old.critical_connections)
@@ -845,7 +862,7 @@ class DocumentBatchTests(unittest.TestCase):
         sizes = []
 
         def respond(_backend, prompt, model, **kwargs):
-            if model.__name__ == "ModuleSelection":
+            if model.__name__ == "DraftModuleSelection":
                 raise AgentOutputLimit("上限")
             if model.__name__ == "ModuleInventory":
                 return model(circuit="电路", parts=[{"ref": ref, "specification": "阻值及封装"} for ref in refs])
@@ -869,6 +886,88 @@ class DocumentBatchTests(unittest.TestCase):
             with patch("eda_agent.document_review.run_structured") as invoke:
                 self.assertEqual(_select_module(resumed, self.backend, "draft", {}, "module-01-parts", "元件选型"),
                                  selected)
+            invoke.assert_not_called()
+
+    def test_component_schema_repair_keeps_completed_rows_and_resumes_only_the_bad_row(self):
+        rows = []
+        broken = True
+
+        def respond(backend, prompt, model, **_):
+            rows.append(model.__name__)
+            if model.__name__ == "DraftModuleSelection":
+                return model(circuit="电路", components=[
+                    {"reference": "R1", "mpn": "RC0603", "lcsc": "C100", "value": "10k", "rationale": "上拉",
+                     "manufacturer": "Yageo", "placement": "靠近输入", "manufacturerEvidence": {
+                         "datasheet_url": "https://www.lcsc.com/product-detail/C100.html", "package": "0603",
+                         "ratings_reference": "Table 1", "pinout_reference": "Figure 1", "package_reference": "Table 2",
+                     }},
+                    {"ref": "R2", "part": "RC0603-A", "lcsc_part": "C101", "reason": "限流"},
+                ])
+            self.assertEqual(model, ComponentSelection)
+            self.assertFalse(backend.read_workspace)
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertEqual(payload["assigned_ref"], "R2")
+            self.assertEqual(payload["other_designators"], ["R1"])
+            if broken:
+                raise AgentError("simulated interrupted row")
+            return model(ref="R2", part="RC0603-A", value="100R", lcsc_part="C101", reason="限流")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                with self.assertRaisesRegex(AgentError, "interrupted row"):
+                    _select_module(DocumentRound(root, root, "首轮", None, False), self.backend, "draft", {},
+                                   "parts", "器件选型")
+                broken = False
+                selection = _select_module(DocumentRound(root, root, "首轮", None, True), self.backend, "draft", {},
+                                           "parts", "器件选型")
+        self.assertEqual(rows, ["DraftModuleSelection", "ComponentSelection", "ComponentSelection"])
+        first, second = selection.components
+        self.assertEqual((first.ref, first.part, first.lcsc_part, first.reason), ("R1", "RC0603", "C100", "上拉。靠近输入"))
+        self.assertIsNone(first.evidence)
+        self.assertEqual(second.value, "100R")
+
+    def test_chapter_checks_missing_connector_and_orphan_then_preserves_unaffected_pins(self):
+        scope = ModuleScope(name="采样", scope="双通道", requirement_ids=["REQ-01"], external_ports=["CH09", "CH10"])
+        parts = [ComponentSelection(ref=ref, part=ref, value="part", lcsc_part="C100", reason="接线")
+                 for ref in ("U1", "J1", "R1")]
+
+        def wiring(*nets, interfaces=()):
+            return ModuleWiring(critical_connections=[
+                {"name": name, "purpose": name, "endpoints": [{"ref": ref, "pin": pin} for ref, pin in endpoints]}
+                for name, endpoints in nets
+            ], intentional_no_connects=[], controller_pins=[], interface_pins=[
+                {"ref": "J1", "pin": pin, "signal": signal, "direction": "input", "current": "1 mA", "voltage": "5 V"}
+                for pin, signal in interfaces
+            ])
+
+        batches = [wiring(("CH09", [("U1", "1")]), ("MUX_OUT_CH16", [("U1", "2")]),
+                          ("GND", [("U1", "3")])),
+                   wiring(("CH09", [("J1", "1")]), ("GND", [("J1", "3"), ("R1", "1")]),
+                          interfaces=[("1", "CH09")])]
+        self.assertEqual(_chapter_wiring_problems(scope, parts, batches, {}), [
+            "外部端口 CH10 未连接到已标注的实体连接器引脚", "MUX_OUT_CH16 仅连接 U1.2，缺少实际连接或单端点依据",
+        ])
+        patch = wiring(("CH10", [("U1", "2"), ("J1", "2")]), interfaces=[("2", "CH10")])
+        merged = _apply_wiring_patch(batches, patch)
+        self.assertEqual(_chapter_wiring_problems(scope, parts, [merged], {}), [])
+        by_net = {net.name: {(pin.ref, pin.pin) for pin in net.endpoints} for net in merged.critical_connections}
+        self.assertEqual(by_net, {"CH09": {("U1", "1"), ("J1", "1")}, "CH10": {("U1", "2"), ("J1", "2")},
+                                  "GND": {("U1", "3"), ("J1", "3"), ("R1", "1")}})
+        self.assertEqual([pin.signal for pin in merged.interface_pins], ["CH09", "CH10"])
+
+    def test_material_service_unavailable_does_not_trigger_reselection(self):
+        selection = ModuleSelection(circuit="电路", components=[
+            {"ref": "R1", "part": "R", "value": "1k", "lcsc_part": "C22810", "reason": "上拉"},
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with (patch("eda_agent.proposal_batches.import_selected_part",
+                        side_effect=MaterialSourceUnavailable("DNS")),
+                  patch("eda_agent.document_review.run_structured") as invoke):
+                with self.assertRaisesRegex(MaterialSourceUnavailable, "DNS"):
+                    _verify_module_selection(DocumentRound(root, root, "首轮", None, False), self.backend, selection,
+                                             SimpleNamespace(), {}, "module-01", "元件")
             invoke.assert_not_called()
 
     def test_proposal_repairs_only_the_material_selection_that_failed_import(self):

@@ -6,7 +6,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstrain
 
 from .board import load_netlist_xml
 from .materials import LCSC_FIELD, LCSC_PATTERN, ImportedPart, MaterialLibrary
-from .spec import DesignError
+from .spec import DesignError, MaterialSourceUnavailable
 
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -157,6 +157,8 @@ designs specify inter-sheet interfaces. Respect the board limits for PCB runs.
 def import_selected_part(component: ComponentSelection, materials: MaterialLibrary) -> ImportedPart:
     try:
         imported = materials.import_part(component.lcsc_part)
+    except MaterialSourceUnavailable as error:
+        raise MaterialSourceUnavailable(f"{component.ref}: {error}") from error
     except DesignError as error:
         raise DesignError(f"{component.ref}: {error}") from error
     if component.part.casefold() != imported.mpn.casefold():

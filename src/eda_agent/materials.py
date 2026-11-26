@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from time import sleep
 from uuid import uuid4
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
@@ -18,15 +19,19 @@ from .library import Library, library_parts
 from .run_runtime import current_runtime
 from .schematic import Schematic, parse_schematic
 from .schematic_project import SheetPage
-from .spec import DesignError
+from .spec import DesignError, MaterialSourceUnavailable
 
 
 LCSC_FIELD = "LCSC Part"
 LCSC_PATTERN = r"^C[0-9]+$"
 _RETRYABLE_EXPORT = re.compile(
-    rb"TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|UNEXPECTED_EOF_WHILE_READING|HTTP Error (?:429|50[0234])",
+    rb"TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|UNEXPECTED_EOF_WHILE_READING|"
+    rb"getaddrinfo failed|temporary failure in name resolution|name or service not known|"
+    rb"ConnectionRefusedError|ConnectionAbortedError|network is unreachable|"
+    rb"HTTP Error (?:408|429|5\d\d)\b",
     re.IGNORECASE,
 )
+_EXPORT_ACCESS_DENIED = re.compile(rb"HTTP Error (?:401|403)\b", re.IGNORECASE)
 
 # ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
 STM32F103C8_PIN_NAMES = """
@@ -121,6 +126,8 @@ class MaterialLibrary:
             if code not in self.parts:
                 try:
                     self.parts[code] = self.export_part(code)
+                except MaterialSourceUnavailable as error:
+                    raise MaterialSourceUnavailable(f"{code} 导入服务暂不可用（见 reports/easyeda2kicad-{code}.log）：{error}") from error
                 except (DesignError, OSError, ValueError, IndexError, TypeError, ExpectClosingBracket, ExpectNothing) as error:
                     message = f"{code} 导入验证失败（见 reports/easyeda2kicad-{code}.log）：{error}"
                     self.errors[code] = message
@@ -219,8 +226,14 @@ class MaterialLibrary:
                                   data.decode("utf-8", errors="replace"))
                 if success:
                     break
-                if not retry:
-                    raise DesignError(f"easyeda2kicad {status}")
+                if retry:
+                    sleep(attempt)
+                    continue
+                if denied := _EXPORT_ACCESS_DENIED.search(data):
+                    raise MaterialSourceUnavailable(f"EasyEDA 拒绝访问（{denied[0].decode('ascii')}）")
+                if retryable:
+                    raise MaterialSourceUnavailable(f"EasyEDA 网络请求在 {attempt} 次尝试后仍然失败（{status}）")
+                raise DesignError(f"easyeda2kicad {status}")
         symbol_library = sexp.read(symbol_path)
         symbols = [symbol for symbol in sexp.children(symbol_library, "symbol")
                    if properties(symbol).get(LCSC_FIELD) == code]

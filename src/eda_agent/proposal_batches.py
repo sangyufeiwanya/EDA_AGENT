@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from dataclasses import dataclass, replace
 from itertools import batched
 from pathlib import Path
 from typing import Annotated, Callable, Literal, Sequence
@@ -12,7 +13,7 @@ from xml.etree import ElementTree as ET
 
 from pydantic import Field, ValidationError, model_validator
 
-from .agent_backends import AgentBackend
+from .agent_backends import AgentBackend, QoderCLI
 from .design_document_sections import ControllerPin, InterfacePin, ProposalDraft, ProposalOverview, RequirementCoverage
 from .design_plan import (ComponentSelection, CriticalConnection, IntentionalNoConnect, ManufacturerEvidence,
                           ModuleCircuit, PlanRecord, Text,
@@ -21,7 +22,7 @@ from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, check_framewo
                               findings_by_location, synthesis_excerpt)
 from .materials import ImportedPart, MaterialLibrary, pin_signature
 from .schematic_analysis import imported_symbol_pins
-from .spec import AgentOutputLimit, AgentResearchLoop, DesignError
+from .spec import AgentOutputLimit, AgentResearchLoop, DesignError, MaterialSourceUnavailable
 
 
 class ModuleScope(PlanRecord):
@@ -30,6 +31,7 @@ class ModuleScope(PlanRecord):
     requirement_ids: list[Text]
     source_refs: list[Text] = Field(default_factory=list)
     fixed_new_refs: list[Text] = Field(default_factory=list)
+    external_ports: list[Text] = Field(default_factory=list)
 
 
 class SharedNet(PlanRecord):
@@ -104,6 +106,46 @@ class ModuleSelection(PartSelection):
     circuit: Text
 
 
+class DraftComponent(PlanRecord):
+    ref: str | None = None
+    part: str | None = None
+    value: str | None = None
+    lcsc_part: str | None = None
+    reason: str | None = None
+    evidence: ManufacturerEvidence | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_usable_fields(cls, raw: object) -> dict:
+        if isinstance(raw, ComponentSelection):
+            return raw.model_dump()
+        if not isinstance(raw, dict):
+            return {}
+        aliases = {"ref": ("reference",), "part": ("manufacturerPartNumber", "mpn"), "value": (),
+                   "lcsc_part": ("lcscPartNumber", "lcsc"), "reason": ("rationale",)}
+        row = {key: value.strip() for key, alternatives in aliases.items()
+               for value in [next((raw[name] for name in (key, *alternatives) if name in raw), None)]
+               if isinstance(value, str) and value.strip()}
+        placement = raw.get("placement")
+        if isinstance(placement, str) and placement.strip() and "reason" in row:
+            row["reason"] = f"{row['reason']}。{placement.strip()}"
+        evidence = raw.get("evidence", raw.get("manufacturerEvidence"))
+        if evidence is not None:
+            try:
+                row["evidence"] = ManufacturerEvidence.model_validate(evidence)
+            except ValidationError:
+                pass  # The evidence stage verifies incomplete or unusable sources independently.
+        return row
+
+
+class DraftPartSelection(PlanRecord):
+    components: list[DraftComponent] = Field(min_length=1)
+
+
+class DraftModuleSelection(DraftPartSelection):
+    circuit: Text
+
+
 class PartNeed(PlanRecord):
     ref: Text
     specification: Text
@@ -121,10 +163,28 @@ class ModuleWiring(PlanRecord):
     interface_pins: list[InterfacePin]
 
 
+class PinEvidenceRequest(PlanRecord):
+    ref: Text
+    pin: Text
+    question: Text = Field(max_length=200)
+
+
+class WiringDraft(ModuleWiring):
+    missing_evidence: list[PinEvidenceRequest] = Field(default_factory=list, max_length=6)
+
+
 class ProposalChapter(PlanRecord):
     name: Text
     selection: ModuleSelection
     wiring: ModuleWiring
+
+@dataclass
+class SelectedModule:
+    selection: ModuleSelection
+    pins: dict
+    input_24v: bool
+    prepared_wiring: ModuleWiring | None = None
+
 
 
 class CoverageBatch(PlanRecord):
@@ -298,10 +358,115 @@ def _validate_outline(outline: ProposalOutline, required: dict, source_refs: set
         raise DesignError("方案提纲引用了未批准的需求编号")
     if any(set(net.modules) - set(modules) or len(set(net.modules)) != len(net.modules) for net in outline.shared_nets):
         raise DesignError("跨模块网络必须使用已定义且不同的模块名称")
-    grouped = [name for name in nets if name not in source_nets and
+    for scope in outline.modules:
+        if len(set(scope.external_ports)) != len(scope.external_ports):
+            raise DesignError(f"方案提纲的章节 {scope.name} 重复列出外部端口")
+    grouped = [name for name in [*nets, *(port for scope in outline.modules for port in scope.external_ports)]
+               if name not in source_nets and
                re.search(r"\.\.|…|(?:^|_)(?:H/L|L/H|TX[/_]RX|RX[/_]TX)$", name, re.IGNORECASE)]
     if grouped:
         raise DesignError(f"跨模块网名必须逐根导体定义，不能合并范围、差分对或收发线：{'、'.join(grouped)}")
+
+
+def _connector_refs(refs: Sequence[str]) -> set[str]:
+    return {ref for ref in refs if re.fullmatch(r"(?:J|CN|CON|P|TB|X)\d+", ref, re.IGNORECASE)}
+
+
+def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelection],
+                             batches: Sequence[ModuleWiring], shared: dict[str, set[str]], *,
+                             existing_single_ends: dict[str, tuple[str, str]] | None = None) -> list[str]:
+    endpoints = {}
+    annotations = set()
+    explained = set()
+    for batch in batches:
+        for net in batch.critical_connections:
+            endpoints.setdefault(net.name, set()).update((pin.ref, pin.pin) for pin in net.endpoints)
+            if net.single_endpoint_reason:
+                explained.add(net.name)
+        annotations.update((pin.ref, pin.pin) for pin in batch.interface_pins)
+    connectors = _connector_refs([part.ref for part in parts])
+    problems = []
+    for port in scope.external_ports:
+        port_pins = endpoints.get(port, set())
+        if not any(ref in connectors and (ref, pin) in annotations for ref, pin in port_pins):
+            problems.append(f"外部端口 {port} 未连接到已标注的实体连接器引脚")
+    for name, pins in endpoints.items():
+        if len(pins) == 1 and name not in shared and name not in explained:
+            ref, pin = next(iter(pins))
+            if existing_single_ends and existing_single_ends.get(name) == (ref, pin):
+                continue
+            problems.append(f"{name} 仅连接 {ref}.{pin}，缺少实际连接或单端点依据")
+    return problems
+
+
+def _apply_wiring_patch(batches: Sequence[ModuleWiring], patch: ModuleWiring) -> ModuleWiring:
+    replaced = {(pin.ref, pin.pin) for net in patch.critical_connections for pin in net.endpoints}
+    replaced.update((pin.ref, pin.pin) for pin in patch.intentional_no_connects)
+    nets = {}
+    for batch in [*batches, patch]:
+        for net in batch.critical_connections:
+            endpoints = [pin for pin in net.endpoints if batch is patch or (pin.ref, pin.pin) not in replaced]
+            if endpoints:
+                if previous := nets.get(net.name):
+                    endpoints = [*previous.endpoints, *endpoints]
+                nets[net.name] = net.model_copy(update={"endpoints": endpoints,
+                                                        "single_endpoint_reason": net.single_endpoint_reason
+                                                        if len(endpoints) == 1 else None})
+
+    def merge_annotations(field: str) -> list:
+        updates = getattr(patch, field)
+        updated = replaced | {(pin.ref, pin.pin) for pin in updates}
+        return [pin for batch in batches for pin in getattr(batch, field)
+                if (pin.ref, pin.pin) not in updated] + updates
+
+    return ModuleWiring(critical_connections=list(nets.values()),
+                        intentional_no_connects=merge_annotations("intentional_no_connects"),
+                        controller_pins=merge_annotations("controller_pins"), interface_pins=merge_annotations("interface_pins"))
+
+
+def _resolve_selection_rows(calls: DocumentRound, author: AgentBackend, result: DraftPartSelection,
+                            context: dict, key: str, title: str, *,
+                            assigned: Sequence[PartNeed] = ()) -> list[ComponentSelection]:
+    rows = [item.model_dump(exclude_none=True) for item in result.components]
+    counts = Counter(row["ref"] for row in rows if "ref" in row)
+    if assigned:
+        unique = {row["ref"]: row for row in rows if "ref" in row and counts[row["ref"]] == 1}
+        pending = [(need.ref, need.specification, unique.get(need.ref, {})) for need in assigned]
+    else:
+        pending = [(ref if counts[ref] == 1 else None, None, row)
+                   for row in rows for ref in (row.get("ref"),)]
+    occupied = {ref for ref, _, _ in pending if ref}
+    checked = []
+    for index, (ref, specification, row) in enumerate(pending, 1):
+        try:
+            if ref is None:
+                raise DesignError("缺少唯一的位号")
+            checked.append(ComponentSelection.model_validate(row))
+            continue
+        except (ValidationError, DesignError) as error:
+            issue = str(error)
+        forbidden = occupied - {ref}
+
+        def validate(repaired: ComponentSelection) -> None:
+            if (ref and repaired.ref != ref) or repaired.ref in forbidden:
+                raise DesignError(f"{title} 的补写结果必须使用分配的唯一位号")
+
+        correction = {**context, "assigned_ref": ref, "specification": specification, "record_issue": issue,
+                      "existing_record": {name: value for name, value in row.items() if name != "evidence"},
+                      "other_designators": sorted(forbidden)}
+        backend = compact_drafting_agent(author)
+        if isinstance(backend, QoderCLI):
+            backend = replace(backend, read_workspace=False)
+        if row.get("part") and row.get("lcsc_part") and row.get("value"):
+            backend = replace(backend, material_research=False)
+        repaired = calls.call(backend, ComponentSelection, "draft", """
+Correct this one component record using its assigned designator, engineering role and known selection.
+Keep the existing exact model and LCSC number if valid. Never invent an orderable part number or source.
+Leave manufacturer evidence empty when it cannot be verified. Do not output any other component.
+""", correction, part=f"{key}-row-{index:02d}", title=f"{title} · 补写器件 {ref or index}", validate=validate)
+        checked.append(repaired)
+        occupied.add(repaired.ref)
+    return checked
 
 
 def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict,
@@ -311,17 +476,23 @@ def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str
               "Reuse researched parts when their complete specifications match. Respect designator ownership. "
               "For repeated identical parts, verify each orderable model only once and reuse its evidence. "
               "Do not enumerate nets, pin maps, or requirement coverage in this response.")
-    def validate_selection(selection: ModuleSelection) -> None:
-        if validate_refs is not None:
-            validate_refs([part.ref for part in selection.components])
+    def validate_selection(selection: DraftModuleSelection) -> None:
+        refs = [part.ref for part in selection.components]
+        if validate_refs is not None and all(refs) and len(set(refs)) == len(refs):
+            validate_refs(refs)
 
     try:
-        return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title,
-                          validate=validate_selection)
+        result = calls.call(author, DraftModuleSelection, "draft", instructions + select, context, part=key, title=title,
+                            validate=validate_selection, checkpoint_model=ModuleSelection)
     except AgentOutputLimit:
         calls.notify(f"{title} · 输出达到上限，改为先列位号再分批选型")
     except AgentResearchLoop:
         calls.notify(f"{title} · 检索重复，改为先列位号再分批选型")
+    else:
+        components = _resolve_selection_rows(calls, author, result, context, key, title)
+        if validate_refs is not None:
+            validate_refs([part.ref for part in components])
+        return ModuleSelection(components=components, circuit=result.circuit)
 
     def validate_inventory(inventory: ModuleInventory) -> None:
         refs = [item.ref for item in inventory.parts]
@@ -339,18 +510,16 @@ existing parts and all designator assignments. Do not search or write manufactur
     refs = [item.ref for item in inventory.parts]
 
     def select_parts(group: Sequence[PartNeed], part: str, label: str) -> PartSelection:
-        def validate_parts(result: PartSelection) -> None:
-            actual = [item.ref for item in result.components]
-            if len(actual) != len(group) or set(actual) != {item.ref for item in group}:
-                raise DesignError(f"{label} 必须逐项且唯一填写指定器件位号")
-
-        return calls.call(author, PartSelection, "draft", instructions + """
+        selection_context = {**context, "module_circuit": inventory.circuit,
+                             "assigned_parts": [item.model_dump() for item in group]}
+        result = calls.call(author, DraftPartSelection, "draft", instructions + """
 
 Select only the assigned designators. Provide one exact orderable part, LCSC number and applicable manufacturer
 evidence per assigned designator. Match the specification and preserve existing parts outside the change scope.
 Do not include other designators, circuit prose, nets or coverage.
-""", {**context, "module_circuit": inventory.circuit, "assigned_parts": [item.model_dump() for item in group]},
-                            part=part, title=label, validate=validate_parts)
+""", selection_context, part=part, title=label, checkpoint_model=PartSelection)
+        return PartSelection(components=_resolve_selection_rows(calls, author, result, selection_context,
+                                                                 part, label, assigned=group))
 
     groups = list(batched(inventory.parts, 5))
     batches = calls.run_batches([
@@ -369,6 +538,8 @@ def _verify_module_selection(calls: DocumentRound, author: AgentBackend, selecti
         try:
             imported = import_selected_part(part, materials)
             pins[part.ref] = imported_symbol_pins(imported.symbol)
+        except MaterialSourceUnavailable:
+            raise
         except DesignError as error:
             issues[part.ref] = str(error)
     if not issues:
@@ -565,6 +736,11 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
     prior_modules = {module["name"]: module for module in previous.get("modules", [])}
     compact = compact_drafting_agent(author)
     inline = compact_drafting_agent(author, read_workspace=False)
+    local_wiring = replace(author, material_research=False)
+    targeted_research = author
+    if isinstance(author, QoderCLI):
+        local_wiring = replace(local_wiring, read_workspace=False)
+        targeted_research = replace(author, read_workspace=False)
     synthesis_agent = compact_drafting_agent(author, read_workspace=True)
     feedback = context.get("revision_feedback") or []
     coverage_locations = {f"coverage:{identifier}" for identifier in required}
@@ -640,6 +816,8 @@ test point component on that conductor. Use short net purposes. Preserve existin
 Preserve stable module names and scope of prior work where applicable. Assign approved requirement IDs as
 relevant. Include fixed_new_refs only for new designators explicitly fixed by the input or approved
 requirements. Do not select components, detail electrical calculations, enumerate pins or draft full sections.
+In external_ports, list the exact net name for each required physical connector signal owned by the chapter,
+one entry per channel or conductor. Do not include internal nets or test points in external_ports.
 """
     framework_context = {**board, "framework_max_chars": FRAMEWORK_TEXT_LIMIT,
                          "approved_requirement_items": required, "source_refs": sorted(source_refs),
@@ -647,7 +825,11 @@ requirements. Do not select components, detail electrical calculations, enumerat
                                                              if len({pin["ref"] for pin in pins}) > 1),
                          "previous_modules": {name: module["component_refs"] for name, module in prior_modules.items()}}
     framework_title = f"起草步骤 1/3 · 方案框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）"
-    if initial_outline is None:
+    saved_outline = _read_proposal_outline(calls.directory, required) if calls.resume and initial_outline is None else None
+    if saved_outline is not None:
+        plan = saved_outline
+        calls.notify(f"{framework_title} · 复用已保存框架")
+    elif initial_outline is None:
         plan = calls.call(compact, ProposalOutline, "draft", framework_prompt, framework_context,
                           part="framework", title=framework_title, reuse_previous=True)
     else:
@@ -701,11 +883,12 @@ requirements. Do not select components, detail electrical calculations, enumerat
             reserved[ref] = scope.name
     start = 1 + max((int(match[2]) for ref in reserved if (match := REFERENCE_NUMBER.fullmatch(ref.upper()))),
                     default=0)
-    plan_context = {**board, "framework": plan.summary, "module_plan": [scope.model_dump() for scope in scopes],
+    plan_context = {**board, "framework": plan.summary,
+                    "module_plan": [scope.model_dump(exclude=set() if scope.external_ports else {"external_ports"})
+                                    for scope in scopes],
                     "shared_nets": [net.model_dump() for net in plan.shared_nets]}
 
-    def write_module(group: Sequence[tuple[int, ModuleScope]], key: str, title: str
-                     ) -> tuple[ModuleCircuit, list[ComponentSelection], list[ModuleWiring]]:
+    def select_module(group: Sequence[tuple[int, ModuleScope]], key: str, title: str) -> SelectedModule:
         index, scope = group[0]
         local_previous = prior_modules.get(scope.name, {})
         candidate = prepared.get(scope.name)
@@ -713,7 +896,7 @@ requirements. Do not select components, detail electrical calculations, enumerat
         stride = len(scopes)
         input_24v = bool(re.search(r"(?<![0-9])24\s*V(?![A-Za-z0-9])", scope.scope, re.IGNORECASE))
         module_context = {
-            **plan_context, "assigned_module": scope.model_dump(),
+            **plan_context, "assigned_module": plan_context["module_plan"][index],
             "approved_requirement_items": {identifier: required[identifier] for identifier in scope.requirement_ids},
             "owned_designators": sorted(ref for ref, owner in reserved.items() if owner == scope.name),
             "existing_designators": sorted(source_refs),
@@ -736,6 +919,8 @@ requirements. Do not select components, detail electrical calculations, enumerat
                 raise DesignError(f"{scope.name} 在仅调整版面时增删了器件")
             if missing := set(scope.fixed_new_refs) - set(refs):
                 raise DesignError(f"{title} 缺少任务指定的固定位号：{'、'.join(sorted(missing))}")
+            if scope.external_ports and not _connector_refs(refs):
+                raise DesignError(f"{title} 缺少用于外部端口的实体连接器：{'、'.join(scope.external_ports)}")
 
         selection = candidate.selection if candidate else _select_module(calls, author, instructions + """
 
@@ -750,16 +935,16 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
             if candidate:
                 raise DesignError(f"{title} 的工程章节位号必须使用本章分配序列")
             calls.notify(f"{title} · 分配新器件位号 · {'、'.join(f'{old}→{new}' for old, new in renumbered.items())}")
-        refs = [part.ref for part in selection.components]
-
+        imported_pins = {}
         if candidate:
             if materials is None and scope.name not in retained:
                 raise DesignError(f"{title} 缺少用于核对工程章节的立创工程库")
             calls.notify(f"{title} · {'沿用并核对已完成章节' if scope.name in retained else '核对工程修订章节'}")
             problems = _power_pin_problems(candidate.wiring, selection.components, input_24v=input_24v)
             if materials is not None:
-                expected = {(item.ref, pin["number"]) for item in selection.components
-                            for pin in imported_symbol_pins(import_selected_part(item, materials).symbol)}
+                imported_pins = {item.ref: imported_symbol_pins(import_selected_part(item, materials).symbol)
+                                 for item in selection.components}
+                expected = {(ref, pin["number"]) for ref, pins in imported_pins.items() for pin in pins}
                 problems.extend(_pin_assignments(candidate.wiring, expected))
             for net in candidate.wiring.critical_connections:
                 if net.name in allowed_shared and scope.name not in allowed_shared[net.name]:
@@ -769,39 +954,66 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
             folder = calls.directory / "draft-parts"
             folder.mkdir(exist_ok=True)
             (folder / f"{key}-engineering.json").write_text(candidate.model_dump_json(indent=2), encoding="utf-8")
-            module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
-            return module, selection.components, [candidate.wiring]
-
-        imported_pins = {}
-        if materials is not None:
+        elif materials is not None:
             selection, imported_pins = _verify_module_selection(calls, author, selection, materials, module_context,
                                                                 key, title)
+        return SelectedModule(selection, imported_pins, input_24v, candidate.wiring if candidate else None)
+
+    module_batches = [
+        (((index, scope),), f"module-{index + 1:02d}",
+         f"起草步骤 2/3 · 方案章节 {index + 1}/{len(scopes)} · {scope.name}")
+        for index, scope in enumerate(scopes)
+    ]
+    selected_modules = calls.run_batches(module_batches, select_module)
+    parts = [item for chapter in selected_modules for item in chapter.selection.components]
+    if materials is not None:
+        parts = _complete_manufacturer_evidence(calls, author, parts, materials, refresh=source_feedback)
+    parts_by_ref = {item.ref: item for item in parts}
+
+    def write_module(group: Sequence[tuple[int, ModuleScope]], key: str, title: str
+                     ) -> tuple[ModuleCircuit, list[ComponentSelection], list[ModuleWiring]]:
+        index, scope = group[0]
+        selected = selected_modules[index]
+        selection, imported_pins = selected.selection, selected.pins
+        refs = [part.ref for part in selection.components]
+        components = [parts_by_ref[ref] for ref in refs]
         module = ModuleCircuit(name=scope.name, component_refs=refs, circuit=selection.circuit)
-        pin_groups = list(batched(selection.components, 6))
+        pin_groups = list(batched(components, 6))
         local_source = {name: pins for name, pins in source_nets.items()
                         if any(pin["ref"] in refs for pin in pins)}
+        existing_single_ends = {name: (pins[0]["ref"], pins[0]["pin"]) for name, pins in local_source.items()
+                                if len(pins) == 1}
         known = {net.name: net.purpose for net in plan.shared_nets if module.name in net.modules}
+        evidence = {item.lcsc_part: item.evidence.model_dump() for item in components if item.evidence is not None}
+        shared_for_module = {name: sorted(owners) for name, owners in allowed_shared.items() if module.name in owners}
+        wiring_context = {"framework": plan.summary, "assigned_module": module.model_dump(),
+                          "assigned_requirements": {identifier: required[identifier] for identifier in scope.requirement_ids},
+                          "external_ports": scope.external_ports, "layout_only": layout_only,
+                          "module_part_designators": refs, "allowed_shared_nets": shared_for_module,
+                          "source_nets_for_module": local_source}
+        if retained and module.name in module_feedback:
+            wiring_context["revision_feedback"] = module_feedback[module.name]
 
         def write_pins(parts: Sequence[ComponentSelection], part: str, label: str) -> ModuleWiring:
             local_refs = {component.ref for component in parts}
             sibling_refs = set(refs) - local_refs
-            prompt = instructions + """
-
-Step 2 of 3. Develop the pin and network content for this module chapter. Assign nets and intentional
+            prompt = """
+Develop the pin and network content for this module chapter. Use concise plain text in Chinese for notes.
+Give external connector direction, current and voltage. Preserve source nets and NCs for layout-only runs.
+Assign nets and intentional
 no-connects only for the physical pins of the assigned parts. Each owned pin can appear once.
 For nets spanning batches use the existing name and list only endpoints in this batch. For nets spanning
 chapters use the exact shared net name. Keep existing names and connections outside the edit scope.
 Include controller and external interface annotations only for the assigned parts. Treat other chapters'
 parts as read-only. The program joins a local one-pin fragment of a shared net to its other endpoints.
+Use the supplied part and manufacturer evidence, with no general catalog or web research in this pass.
+If that evidence cannot resolve a specific physical pin, request only its ref, pin and exact technical
+question in missing_evidence. Put each owned external port on the exact listed net and annotate its connector pin.
 """
-            pin_context = {**plan_context, "assigned_module": module.model_dump(),
-                           "assigned_parts": [component.model_dump() for component in parts],
-                           "module_part_designators": refs, "known_nets": known,
-                           "allowed_shared_nets": {name: sorted(participants) for name, participants in allowed_shared.items()
-                                                   if module.name in participants},
-                           "source_nets_for_module": local_source}
-            if retained and module.name in module_feedback:
-                pin_context["revision_feedback"] = module_feedback[module.name]
+            pin_context = {**wiring_context, "known_nets": dict(known),
+                           "assigned_parts": [component.model_dump(exclude={"evidence"}) for component in parts],
+                           "manufacturer_evidence": {code: evidence[code] for code in
+                                                     dict.fromkeys(item.lcsc_part for item in parts) if code in evidence}}
             expected_pins = set()
             if imported_pins:
                 pinout = {component.ref: imported_pins[component.ref] for component in parts}
@@ -810,6 +1022,8 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 prompt += ("Use imported_symbol_pins as the exact available physical pin numbers. Each distinct "
                            "(ref, number) must appear in one net or on the intentional NC list. Verify electrical "
                            "function and whether a pin may be left open against the manufacturer source.\n")
+            lookup_pins = expected_pins or {(pin["ref"], pin["pin"]) for pins in local_source.values()
+                                            for pin in pins if pin["ref"] in local_refs}
             notes = {component.lcsc_part: PUBLISHED_PIN_GUIDANCE[component.lcsc_part] for component in parts
                      if component.lcsc_part in PUBLISHED_PIN_GUIDANCE}
             if notes:
@@ -822,7 +1036,7 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
 
             def wiring_problems(wiring: ModuleWiring) -> list[str]:
                 problems = (_pin_assignments(wiring, expected_pins) +
-                            _power_pin_problems(wiring, parts, input_24v=input_24v)) if expected_pins else []
+                            _power_pin_problems(wiring, parts, input_24v=selected.input_24v)) if expected_pins else []
                 problems.extend(f"网络 {net.name} 不属于章节 {module.name} 的跨模块接口"
                                 for net in wiring.critical_connections
                                 if net.name in allowed_shared and module.name not in allowed_shared[net.name])
@@ -840,13 +1054,31 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 if problems := wiring_problems(local):
                     raise DesignError(f"{label}：{'；'.join(problems)}")
 
-            result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label,
-                                           validate=validate_references))
+            def validate_local(wiring: WiringDraft) -> None:
+                validate_references(wiring)
+                requested = [(item.ref, item.pin) for item in wiring.missing_evidence]
+                if set(requested) - lookup_pins or len(set(requested)) != len(requested):
+                    raise DesignError(f"{label} 只能查询当前分段已有符号或源网表中的唯一物理引脚")
+
+            draft = calls.call(local_wiring, WiringDraft, "draft", prompt, pin_context, part=part, title=label,
+                               validate=validate_local)
+            if draft.missing_evidence:
+                requested = [request.model_dump() for request in draft.missing_evidence]
+                calls.notify(f"{label} · 补查物理引脚 {'、'.join(f'{item.ref}.{item.pin}' for item in draft.missing_evidence)}")
+                draft = calls.call(targeted_research, ModuleWiring, "draft", """
+Resolve only the listed physical pin questions using the selected exact orderable part's supplied manufacturer
+document. Open that document first. If it does not answer the question, query only that exact model and pin
+function at the manufacturer. Keep all unrelated assignments. Return the completed wiring for this batch after
+checking every assigned physical pin. Keep connector annotations and the approved net names.
+""", {**pin_context, "pin_questions": requested,
+       "previous_wiring": draft.model_dump(exclude={"missing_evidence"})}, part=f"{part}-pin-evidence", title=f"{label} · 定向查询",
+                                   validate=validate_repair)
+            result = keep_owned(draft)
             if problems := wiring_problems(result):
                 calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")
                 result = keep_owned(calls.call(
-                    author, ModuleWiring, "draft", prompt +
-                    "Correct the listed pin assignments and keep other verified connections.\n",
+                    local_wiring, ModuleWiring, "draft", prompt +
+                    "Correct the listed pin assignments using the supplied evidence and keep other verified connections.\n",
                     {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
                     part=f"{part}-repair", title=f"{label} · 修正引脚覆盖", validate=validate_repair,
                 ))
@@ -854,16 +1086,51 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 known.setdefault(net.name, net.purpose)
             return result
 
-        wiring = [batch for j, parts in enumerate(pin_groups, 1) for batch in calls.subdivide(
-            parts, f"{key}-pins-{j:02d}", f"{title} · 引脚与网络 {j}/{len(pin_groups)}", write_pins
-        )]
-        return module, selection.components, wiring
+        if selected.prepared_wiring is not None:
+            wiring = [selected.prepared_wiring]
+        else:
+            wiring = [batch for j, parts in enumerate(pin_groups, 1) for batch in calls.subdivide(
+                parts, f"{key}-pins-{j:02d}", f"{title} · 引脚与网络 {j}/{len(pin_groups)}", write_pins
+            )]
+        if problems := _chapter_wiring_problems(scope, components, wiring, allowed_shared,
+                                               existing_single_ends=existing_single_ends):
+            calls.notify(f"{title} · 章节连线校验 · {'；'.join(problems)}")
+            if selected.prepared_wiring is not None:
+                raise DesignError(f"{title}：{'；'.join(problems)}")
+            expected = {(ref, pin["number"]) for ref, pins in imported_pins.items() for pin in pins}
 
-    chapters = calls.run_batches([
-        (((index, scope),), f"module-{index + 1:02d}",
-         f"起草步骤 2/3 · 方案章节 {index + 1}/{len(scopes)} · {scope.name}")
-        for index, scope in enumerate(scopes)
-    ], write_module)
+            def validate_chapter(patch: ModuleWiring) -> None:
+                repaired = _apply_wiring_patch(wiring, patch)
+                violations = _chapter_wiring_problems(scope, components, [repaired], allowed_shared,
+                                                      existing_single_ends=existing_single_ends)
+                foreign = {pin.ref for net in repaired.critical_connections for pin in net.endpoints} - set(refs)
+                foreign.update(pin.ref for pin in [*repaired.intentional_no_connects, *repaired.controller_pins,
+                                                   *repaired.interface_pins] if pin.ref not in refs)
+                if foreign:
+                    violations.append(f"引用未分配器件 {'、'.join(sorted(foreign))}")
+                violations.extend(f"网络 {net.name} 不属于章节 {scope.name} 的跨模块接口"
+                                  for net in repaired.critical_connections
+                                  if net.name in allowed_shared and scope.name not in allowed_shared[net.name])
+                if expected:
+                    violations.extend(_pin_assignments(repaired, expected))
+                    violations.extend(_power_pin_problems(repaired, components, input_24v=selected.input_24v))
+                if violations:
+                    raise DesignError(f"{title}：{'；'.join(violations)}")
+
+            patch = calls.call(local_wiring, ModuleWiring, "draft", """
+Correct the reported connector wiring or orphan net in this one chapter. Return a patch containing only the
+physical pins whose assignment must change and any interface/controller annotations for those pins. The program
+will replace old assignments for output pins and keep all other assignments. To correct one annotation or justify
+an intentional one-pin net, include only that annotation or one-pin net. Use the approved external port names,
+exact physical pin numbers and supplied manufacturer evidence only.
+""", {**wiring_context, "chapter_issues": problems, "imported_symbol_pins": imported_pins,
+       "assigned_parts": [item.model_dump(exclude={"evidence"}) for item in components],
+       "manufacturer_evidence": evidence, "existing_batches": [batch.model_dump() for batch in wiring]},
+                               part=f"{key}-connections-repair", title=f"{title} · 修正章节网络", validate=validate_chapter)
+            wiring = [_apply_wiring_patch(wiring, patch)]
+        return module, components, wiring
+
+    chapters = calls.run_batches(module_batches, write_module)
 
     modules = [module for module, _, _ in chapters]
     components = [component for _, parts, _ in chapters for component in parts]
@@ -890,9 +1157,6 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
     for net, expected in shared_nets.items():
         if wired_by.get(net) != expected:
             raise DesignError(f"跨模块网络 {net} 缺少已声明模块的实际端点")
-    if materials is not None:
-        components = _complete_manufacturer_evidence(calls, author, components, materials, refresh=source_feedback)
-
     def cover_rows(group: Sequence[str], key: str, title: str) -> CoverageBatch:
         coverage_context = {**board, "framework": plan.summary,
                             "implemented_modules": [module.model_dump() for module in modules]}

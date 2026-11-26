@@ -224,7 +224,8 @@ class DocumentRound:
 
     def call(self, backend: AgentBackend, model: type[Draft], phase: Literal["draft", "review"],
              instructions: str, context: dict, *, part: str = "", title: str = "",
-             reuse_previous: bool = True, validate: Callable[[Draft], None] | None = None) -> Draft:
+             reuse_previous: bool = True, validate: Callable[[Draft], None] | None = None,
+             checkpoint_model: type[PlanRecord] | None = None) -> Draft:
         if runtime := current_runtime.get():
             runtime.wait_if_paused()
         role, phase_label = (AUTHOR_ROLE, "独立起草") if phase == "draft" else (REVIEWER_ROLE, "独立审核")
@@ -237,29 +238,38 @@ class DocumentRound:
         stamp = stem.with_suffix(".sha256")
         limit_stamp = stem.with_suffix(".limit")
         if part:
-            signature = [role, prompt, model.model_json_schema(), backend.name, backend.model]
+            settings = [backend.name, backend.model]
             if (thinking_budget := getattr(backend, "thinking_budget", None)) is not None:
-                signature.append(thinking_budget)
+                settings.append(thinking_budget)
             if isinstance(backend, QoderCLI) and (not backend.read_workspace or backend.thinking_mode is not None):
-                signature.append([backend.read_workspace, backend.thinking_mode, backend.material_research])
-            fingerprint = hashlib.sha256(json.dumps(signature, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                settings.append([backend.read_workspace, backend.thinking_mode, backend.material_research])
+
+            def fingerprint_for(response_type: type[PlanRecord]) -> str:
+                signature = [role, prompt, response_type.model_json_schema(), *settings]
+                return hashlib.sha256(json.dumps(signature, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+            fingerprint = fingerprint_for(model)
+            compatible = {fingerprint}
+            if checkpoint_model is not None:
+                compatible.add(fingerprint_for(checkpoint_model))
             checkpoints = [stem] if self.resume else []
             if phase == "draft" and reuse_previous:
                 checkpoints.extend(path / "draft-parts" / part for path in self.draft_checkpoints)
             for checkpoint in checkpoints:
                 try:
                     saved_limit = checkpoint.with_suffix(".limit")
-                    if saved_limit.is_file() and saved_limit.read_text("ascii") == fingerprint:
+                    if saved_limit.is_file() and saved_limit.read_text("ascii") in compatible:
                         raise AgentOutputLimit(f"{title} 已记录模型输出上限")
                     content = checkpoint.with_suffix(".json").read_bytes()
-                    receipt = fingerprint + ":" + hashlib.sha256(content).hexdigest()
-                    if receipt == checkpoint.with_suffix(".sha256").read_text("ascii"):
+                    digest = hashlib.sha256(content).hexdigest()
+                    saved, _, saved_digest = checkpoint.with_suffix(".sha256").read_text("ascii").partition(":")
+                    if saved in compatible and saved_digest == digest:
                         result = model.model_validate_json(content)
                         if validate is not None:
                             validate(result)
                         if checkpoint != stem:
                             response.write_bytes(content)
-                            stamp.write_text(receipt, encoding="ascii")
+                            stamp.write_text(f"{fingerprint}:{digest}", encoding="ascii")
                             limit_stamp.unlink(missing_ok=True)
                         origin = " · 上一轮检查点" if checkpoint != stem else ""
                         self.notify(f"{phase_label} · {title} · 复用已完成分段{origin}")
