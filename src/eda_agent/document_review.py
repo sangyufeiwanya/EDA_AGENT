@@ -185,6 +185,7 @@ class DocumentRound:
     progress: Callable[[str], None] | None
     resume: bool
     max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS
+    draft_checkpoints: tuple[Path, ...] = ()
 
     def notify(self, message: str) -> None:
         if self.progress:
@@ -198,7 +199,8 @@ class DocumentRound:
                 "chapter_draft_sha256": hashlib.sha256(content).hexdigest()}
 
     def call(self, backend: AgentBackend, model: type[Draft], phase: Literal["draft", "review"],
-             instructions: str, context: dict, *, part: str = "", title: str = "") -> Draft:
+             instructions: str, context: dict, *, part: str = "", title: str = "",
+             reuse_previous: bool = False, validate: Callable[[Draft], None] | None = None) -> Draft:
         if runtime := current_runtime.get():
             runtime.wait_if_paused()
         role, phase_label = (AUTHOR_ROLE, "独立起草") if phase == "draft" else (REVIEWER_ROLE, "独立审核")
@@ -215,17 +217,33 @@ class DocumentRound:
             if (thinking_budget := getattr(backend, "thinking_budget", None)) is not None:
                 signature.append(thinking_budget)
             fingerprint = hashlib.sha256(json.dumps(signature, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-            if self.resume:
+            checkpoints = [stem] if self.resume else []
+            if phase == "draft" and reuse_previous:
+                checkpoints.extend(path / "draft-parts" / part for path in self.draft_checkpoints)
+            for checkpoint in checkpoints:
                 try:
-                    if limit_stamp.is_file() and limit_stamp.read_text("ascii") == fingerprint:
+                    if (checkpoint == stem and limit_stamp.is_file()
+                            and limit_stamp.read_text("ascii") == fingerprint):
                         raise AgentOutputLimit(f"{title} 已记录模型输出上限")
-                    content = response.read_bytes()
-                    if fingerprint + ":" + hashlib.sha256(content).hexdigest() == stamp.read_text("ascii"):
+                    content = checkpoint.with_suffix(".json").read_bytes()
+                    receipt = fingerprint + ":" + hashlib.sha256(content).hexdigest()
+                    if receipt == checkpoint.with_suffix(".sha256").read_text("ascii"):
                         result = model.model_validate_json(content)
-                        self.notify(f"{phase_label} · {title} · 复用已完成分段")
+                        if validate is not None:
+                            validate(result)
+                        if checkpoint != stem:
+                            response.write_bytes(content)
+                            stamp.write_text(receipt, encoding="ascii")
+                            limit_stamp.unlink(missing_ok=True)
+                        origin = " · 上一轮检查点" if checkpoint != stem else ""
+                        self.notify(f"{phase_label} · {title} · 复用已完成分段{origin}")
                         return result
+                except AgentOutputLimit:
+                    raise
                 except (OSError, ValueError, ValidationError):
                     pass
+                except DesignError:
+                    self.notify(f"{phase_label} · {title} · 已保存分段未通过当前校验，重新生成")
             self.notify(f"{phase_label} · {title}")
             stamp.unlink(missing_ok=True)
             limit_stamp.unlink(missing_ok=True)
@@ -237,6 +255,8 @@ class DocumentRound:
             if part:
                 limit_stamp.write_text(fingerprint, encoding="ascii")
             raise
+        if validate is not None:
+            validate(result)
         if part:
             content = result.model_dump_json(indent=2).encode("utf-8")
             response.write_bytes(content)
@@ -474,9 +494,11 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
         "reviewer": {"backend": reviewer.name, "model": reviewer.model, "max_retries": reviewer.max_retries},
     }
     feedback = list(feedback or [])
+    history_feedback = feedback
     approved, approved_text = None, ""
     if rounds:
-        feedback = rounds[-1].get("revision_feedback", rounds[-1]["findings"])
+        history_feedback = rounds[-1].get("revision_feedback", rounds[-1]["findings"])
+        feedback = rounds[-1].get("draft_feedback", history_feedback)
         for entry in reversed(rounds):
             directory = folder / f"round-{entry['round']:02d}"
             if draft := _read_saved_draft(output, directory, response_type, entry):
@@ -508,7 +530,9 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
         label = f"{document} · 文档第 {rounds_used + number}/{rounds_used + max_rounds} 轮"
         if attempt_number > 1:
             label += f" · 修订批次 {attempt_number}"
-        calls = DocumentRound(output, directory, label, progress, resume, max_parallel_agents)
+        checkpoints = tuple(folder / f"round-{entry['round']:02d}" for entry in reversed(rounds[:-1])
+                            if entry.get("verdict") == "error")
+        calls = DocumentRound(output, directory, label, progress, resume, max_parallel_agents, checkpoints)
         operation = "draft"
         try:
             if draft is None:
@@ -539,7 +563,7 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             (directory / "review.json").write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
             attempt.update(verdict.model_dump(mode="json"))
             attempt["review_response"] = (directory / "review.json").relative_to(output).as_posix()
-            feedback = attempt["findings"]
+            feedback = history_feedback = attempt["findings"]
             if verdict.verdict == "approved":
                 target = output / document
                 pending = target.with_name(f"{target.name}.tmp")
@@ -562,18 +586,20 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             raise
         except DesignError as error:
             issue = {"location": operation, "issue": str(error), "correction": "修正当前步骤并保留前次审核意见。"}
-            if issue not in feedback:
-                feedback = [*feedback, issue]
-            attempt.update(verdict="error", findings=[issue], revision_feedback=feedback)
+            if issue not in history_feedback:
+                history_feedback = [*history_feedback, issue]
+            if operation != "draft" or not compose:
+                feedback = history_feedback
+            attempt.update(verdict="error", findings=[issue], revision_feedback=history_feedback, draft_feedback=feedback)
         save_report()
         if approved is not None:
             break
     else:
         record["status"] = "failed" if autonomous else "needs_human_review"
-        record["final_findings"] = feedback
+        record["final_findings"] = history_feedback
         if not autonomous:
             record["handoff"] = {
-                "findings": feedback,
+                "findings": history_feedback,
                 "action": "请人工核对最后一轮草稿与审核记录。修正输入后可在原目录重新运行；"
                           "如果目录中已生成设计文件，请改用新的工程目录。",
             }

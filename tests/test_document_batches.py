@@ -154,6 +154,43 @@ class DocumentBatchTests(unittest.TestCase):
             structured = root / record["rounds"][0]["structured_draft"]
             self.assertEqual(RequirementsDraft.model_validate_json(structured.read_bytes()), supplied)
 
+    def test_technical_draft_retry_reuses_completed_parts_and_independently_reviews(self):
+        candidate = RequirementsDraft(purpose="采样", overview="两段需求", open_questions=[], items=[
+            {"category": "功能需求", "name": "采集", "target": "16 路", "verification": "时序"},
+        ])
+        started, progress = [], []
+
+        def respond(_backend, _prompt, model, **kwargs):
+            started.append(kwargs["response_file"].name)
+            if model is RequirementsDraft:
+                return candidate
+            return model(verdict="approved", findings=[])
+
+        def compose(calls, author, instructions, context):
+            calls.call(author, RequirementsDraft, "draft", instructions, context, part="completed", title="已完成章节",
+                       reuse_previous=True)
+            if calls.directory.name == "round-01":
+                raise DesignError("另一个章节数据缺失")
+            return calls.call(author, RequirementsDraft, "draft", instructions, context, part="missing", title="补写章节",
+                              reuse_previous=True)
+
+        def render(draft, path):
+            path.write_text(draft.overview, encoding="utf-8")
+            return draft.overview
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                approved, report, _ = draft_and_review(root, "design_requirements.md", RequirementsDraft,
+                                                        author=self.backend, reviewer=self.backend, draft_instructions="draft",
+                                                        review_criteria="review", context={}, render=render, compose=compose,
+                                                        max_rounds=2, progress=progress.append)
+            self.assertEqual(approved, candidate)
+            self.assertEqual(started, ["completed.json", "missing.json", "review.json"])
+            self.assertTrue(any("复用已完成分段 · 上一轮检查点" in message for message in progress))
+            record = json.loads((root / report).read_text(encoding="utf-8"))
+            self.assertEqual([entry["verdict"] for entry in record["rounds"]], ["error", "approved"])
+
     def test_long_review_divides_a_failing_batch_and_checks_cross_section_findings(self):
         draft = RequirementsDraft(purpose="采样", overview="说明", open_questions=[], items=[
             {"category": "功能需求", "name": "测量", "target": "16 路", "verification": "时序检查"},

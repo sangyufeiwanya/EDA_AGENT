@@ -125,7 +125,8 @@ explicit in open_questions. Use the task and review feedback to set chapter scop
 """, {**base, "framework_max_chars": FRAMEWORK_TEXT_LIMIT, "previous_baseline": prior_baseline,
        "previous_requirements": {identifier: {"name": item["name"], "category": item["category"]}
                                  for identifier, item in prior_items.items()}},
-                         part="framework", title=f"起草步骤 1/3 · 需求框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）")
+                         part="framework", title=f"起草步骤 1/3 · 需求框架（正文最多 {FRAMEWORK_TEXT_LIMIT} 字）",
+                         reuse_previous=True)
 
     assigned = [identifier for chapter in outline.chapters for identifier in chapter.previous_ids]
     titles = [chapter.title for chapter in outline.chapters]
@@ -179,7 +180,7 @@ Step 2 of 3. Draft only the assigned chapter and return one detailed row per ass
 shared engineering assumptions and numerical limits. Preserve applicable requirements in previous_rows.
 Resolve assigned review findings and account for related chapters without modifying their rows. Target
 and verification must be measurable and consistent. Use only the identifiers assigned by the program.
-""", chapter_context, part=key, title=title)
+""", chapter_context, part=key, title=title, reuse_previous=True)
 
         assigned, accepted, conflicts, ignored = set(group), {}, set(), set()
         for item in result.items:
@@ -204,7 +205,8 @@ Step 2 of 3. Supply only the complete target, measurable verification and short 
 assigned requirement. The program assigns its ID. Keep the shared numerical bounds and do not add other rows.
 """, {**chapter_context, "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]}],
        "previous_rows": {identifier: prior_items[identifier]} if identifier in prior_items else {}},
-                                  part=f"{key}-{identifier.lower()}", title=f"{title} · 补写 {identifier}")
+                                  part=f"{key}-{identifier.lower()}", title=f"{title} · 补写 {identifier}",
+                                  reuse_previous=True)
             accepted[identifier] = RequirementDetail(requirement_id=identifier, **repaired.model_dump())
         return RequirementDetails(items=[accepted[identifier] for identifier in group])
 

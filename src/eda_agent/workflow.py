@@ -639,7 +639,7 @@ def write_design_proposal(state: State) -> dict:
                     rounds_used=state.get("proposal_rounds_used", 0),
                     compose=lambda calls, author, instructions, context: draft_proposal(
                         calls, author, instructions, context, materials=materials if inputs.schematic is None else None,
-                        initial_outline=inputs.proposal_framework if context["previous_draft"] is None else None,
+                        initial_outline=inputs.proposal_framework,
                         initial_chapters=inputs.proposal_chapters if context["previous_draft"] is None else ()),
                     max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
                     sections=lambda candidate: proposal_sections(candidate, inputs.project, materials),

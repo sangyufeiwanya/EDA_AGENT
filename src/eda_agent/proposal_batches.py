@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 from itertools import batched
-from typing import Annotated, Sequence
+from typing import Annotated, Literal, Sequence
 from xml.etree import ElementTree as ET
 
 from pydantic import Field, ValidationError, model_validator
@@ -110,6 +110,13 @@ class ProposalChapter(PlanRecord):
 
 class CoverageBatch(PlanRecord):
     coverage: list[RequirementCoverage] = Field(min_length=1)
+
+
+class CoverageContent(PlanRecord):
+    design: Text
+    verification: Text
+    status: Literal["addressed", "not_applicable", "blocked"]
+    module_names: list[Text]
 
 
 REFERENCE_NUMBER = re.compile(r"([A-Z]+)(\d+)")
@@ -279,7 +286,8 @@ def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str
               "For repeated identical parts, verify each orderable model only once and reuse its evidence. "
               "Do not enumerate nets, pin maps, or requirement coverage in this response.")
     try:
-        return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title)
+        return calls.call(author, ModuleSelection, "draft", instructions + select, context, part=key, title=title,
+                          reuse_previous=True)
     except AgentOutputLimit:
         calls.notify(f"{title} · 输出达到上限，改为先列位号再分批选型")
     except AgentResearchLoop:
@@ -443,7 +451,7 @@ requirements. Do not select components, detail electrical calculations, enumerat
     layout_only = bool(context["layout_only"])
     if initial_outline is None:
         plan = calls.call(compact, ProposalOutline, "draft", framework_prompt, framework_context,
-                          part="framework", title=framework_title)
+                          part="framework", title=framework_title, reuse_previous=True)
     else:
         plan = initial_outline
         calls.notify(f"{framework_title} · 载入工程修订框架")
@@ -455,7 +463,8 @@ requirements. Do not select components, detail electrical calculations, enumerat
                           "Correct the reported framework problem and preserve the verified content.\n",
                           {**framework_context, "framework_issue": str(error),
                            "previous_framework": plan.model_dump(mode="json")},
-                          part="framework-repair", title=f"{framework_title} · 修正接口定义")
+                          part="framework-repair", title=f"{framework_title} · 修正接口定义", reuse_previous=True,
+                          validate=lambda outline: _validate_outline(outline, required, source_refs, source_nets, layout_only))
         _validate_outline(plan, required, source_refs, source_nets, layout_only)
 
     if initial_outline is not None:
@@ -600,12 +609,15 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
                 return wiring
 
             def wiring_problems(wiring: ModuleWiring) -> list[str]:
-                if not expected_pins:
-                    return []
-                problems = _pin_assignments(wiring, expected_pins)
-                return problems + _power_pin_problems(wiring, parts, input_24v=input_24v)
+                problems = (_pin_assignments(wiring, expected_pins) +
+                            _power_pin_problems(wiring, parts, input_24v=input_24v)) if expected_pins else []
+                problems.extend(f"网络 {net.name} 不属于章节 {module.name} 的跨模块接口"
+                                for net in wiring.critical_connections
+                                if net.name in allowed_shared and module.name not in allowed_shared[net.name])
+                return problems
 
-            result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label))
+            result = keep_owned(calls.call(author, ModuleWiring, "draft", prompt, pin_context, part=part, title=label,
+                                           reuse_previous=True))
             if problems := wiring_problems(result):
                 calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")
                 result = keep_owned(calls.call(
@@ -621,8 +633,6 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
             if used - local_refs:
                 raise DesignError(f"{label} 引用了本批未分配的器件位号：{'、'.join(sorted(used - local_refs))}")
             for net in result.critical_connections:
-                if net.name in allowed_shared and module.name not in allowed_shared[net.name]:
-                    raise DesignError(f"网络 {net.name} 不属于章节 {module.name} 的跨模块接口")
                 known.setdefault(net.name, net.purpose)
             return result
 
@@ -666,17 +676,30 @@ parts as read-only. The program joins a local one-pin fragment of a shared net t
         components = _complete_manufacturer_evidence(calls, author, components, materials)
 
     def cover_rows(group: Sequence[str], key: str, title: str) -> CoverageBatch:
+        coverage_context = {**board, "framework": plan.summary,
+                            "implemented_modules": [module.model_dump() for module in modules]}
         result = calls.call(author, CoverageBatch, "draft", instructions + """
 
 Step 2 of 3. Draft the assigned requirement-coverage rows. Output every assigned requirement exactly once
 with a concrete implementation and verification backed by the completed modules. Mark genuinely out-of-scope
 requirements not_applicable and unresolved ones blocked. Do not propose new circuits.
-""", {**board, "framework": plan.summary, "assigned_requirements": {identifier: required[identifier] for identifier in group},
-       "implemented_modules": [module.model_dump() for module in modules]}, part=key, title=title)
-        ids = [item.requirement_id for item in result.coverage]
-        if len(ids) != len(group) or set(ids) != set(group):
-            raise DesignError(f"{title} 必须逐项且唯一填写指定需求编号")
-        return result
+""", {**coverage_context, "assigned_requirements": {identifier: required[identifier] for identifier in group}},
+                            part=key, title=title, reuse_previous=True)
+        counts = Counter(item.requirement_id for item in result.coverage)
+        rows = {item.requirement_id: item for item in result.coverage if counts[item.requirement_id] == 1}
+        for identifier in group:
+            if identifier in rows:
+                continue
+            repaired = calls.call(compact, CoverageContent, "draft", instructions + """
+
+Supply the implementation and verification for just the assigned requirement. The program assigns the ID.
+Use existing chapter evidence. Mark unsupported implementation blocked and genuine scope exclusions
+not_applicable. Do not propose new circuits or claim unperformed measurements.
+""", {**coverage_context, "assigned_requirement": {identifier: required[identifier]}},
+                                  part=f"{key}-{identifier.lower()}", title=f"{title} · 补写 {identifier}",
+                                  reuse_previous=True)
+            rows[identifier] = RequirementCoverage(requirement_id=identifier, **repaired.model_dump())
+        return CoverageBatch(coverage=[rows[identifier] for identifier in group])
 
     groups = list(batched(required, 7))
     results = calls.run_batches([
