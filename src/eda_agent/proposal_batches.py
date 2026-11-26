@@ -87,6 +87,31 @@ class PartEvidenceBatch(PlanRecord):
     parts: list[PartEvidence] = Field(min_length=1)
 
 
+def _usable_manufacturer_evidence(value: object) -> ManufacturerEvidence | None:
+    if value is not None:
+        try:
+            return ManufacturerEvidence.model_validate(value)
+        except ValidationError:
+            pass
+    return None
+
+
+class DraftPartEvidence(PlanRecord):
+    lcsc_part: Text
+    evidence: ManufacturerEvidence | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_usable_evidence(cls, raw: object) -> object:
+        if not isinstance(raw, dict):
+            return raw
+        return {**raw, "evidence": _usable_manufacturer_evidence(raw.get("evidence"))}
+
+
+class DraftPartEvidenceBatch(PlanRecord):
+    parts: list[DraftPartEvidence] = Field(min_length=1)
+
+
 class VerifiedPartEvidence(PartEvidence):
     model: Text
     symbol: Text
@@ -129,12 +154,7 @@ class DraftComponent(PlanRecord):
         placement = raw.get("placement")
         if isinstance(placement, str) and placement.strip() and "reason" in row:
             row["reason"] = f"{row['reason']}。{placement.strip()}"
-        evidence = raw.get("evidence", raw.get("manufacturerEvidence"))
-        if evidence is not None:
-            try:
-                row["evidence"] = ManufacturerEvidence.model_validate(evidence)
-            except ValidationError:
-                pass  # The evidence stage verifies incomplete or unusable sources independently.
+        row["evidence"] = _usable_manufacturer_evidence(raw.get("evidence", raw.get("manufacturerEvidence")))
         return row
 
 
@@ -549,26 +569,28 @@ def _verify_module_selection(calls: DocumentRound, author: AgentBackend, selecti
     calls.notify(f"{title} · 导入校验需修正 {'、'.join(issues)}")
 
     def repair_parts(parts: Sequence[ComponentSelection], part: str, label: str) -> tuple[PartSelection, dict]:
-        repaired_pins = {}
+        repair_context = {**context, "module_circuit": selection.circuit,
+                          "assigned_parts": [item.model_dump(mode="json") for item in parts],
+                          "import_errors": {item.ref: issues[item.ref] for item in parts}}
+        assigned = [PartNeed(ref=item.ref, specification=f"{item.value} · {item.reason}") for item in parts]
+        verified: list[ComponentSelection] = []
+        repaired_pins: dict = {}
 
-        def verify_result(result: PartSelection) -> None:
-            refs = [item.ref for item in result.components]
-            if len(refs) != len(parts) or set(refs) != {item.ref for item in parts}:
-                raise DesignError(f"{label} 必须逐项且唯一填写指定器件位号")
-            for item in result.components:
-                repaired_pins[item.ref] = imported_symbol_pins(import_selected_part(item, materials).symbol)
+        def verify_result(result: DraftPartSelection) -> None:
+            rows = _resolve_selection_rows(calls, author, result, repair_context, part, label, assigned=assigned)
+            checked = {item.ref: imported_symbol_pins(import_selected_part(item, materials).symbol) for item in rows}
+            verified[:] = rows
+            repaired_pins.update(checked)
 
-        result = calls.call(author, PartSelection, "draft", """
+        calls.call(author, DraftPartSelection, "draft", """
 Repair the assigned proposal part selections from the exact catalog/import errors. Keep each assigned
 designator, circuit role, nominal value, ratings and the approved requirements. A catalog abbreviation
 can be corrected to the returned exact model after verifying the part and manufacturer's evidence.
 When the model and C-number disagree or the part cannot be imported, verify an exact available LCSC
 code and the matching manufacturer package, ratings and pinout. Preserve explicit user part choices.
 Return only the corrected selections and their source evidence for the assigned designators.
-""", {**context, "module_circuit": selection.circuit,
-       "assigned_parts": [item.model_dump(mode="json") for item in parts],
-       "import_errors": {item.ref: issues[item.ref] for item in parts}}, part=part, title=label, validate=verify_result)
-        return result, repaired_pins
+""", repair_context, part=part, title=label, validate=verify_result, checkpoint_model=PartSelection)
+        return PartSelection(components=verified), repaired_pins
 
     groups = list(batched(failed, 4))
     repaired = calls.run_batches([
@@ -644,16 +666,16 @@ def _complete_manufacturer_evidence(calls: DocumentRound, author: AgentBackend, 
         context = {"assigned_parts": list(assigned.values())}
         if corrections := {code: refresh[code] for code in assigned if code in refresh}:
             context.update(reviewed_round=revision, revision_feedback=corrections)
-        result = calls.call(author, PartEvidenceBatch, "draft", """
+        result = calls.call(author, DraftPartEvidenceBatch, "draft", """
 Verify the exact orderable model, ratings, pin assignments and mechanical package from the manufacturer's
 technical documents. Return one record of manufacturer evidence per assigned LCSC code. The verified CAD
 footprint is included to identify the package. Use a manufacturer HTTPS technical document or a direct
 manufacturer-authored PDF mirrored by LCSC. Keep the selected model and package unchanged. Use a single
 lookup for an identical model family and include the relevant sections, tables or drawings.
-""", context, part=key, title=title)
+""", context, part=key, title=title, checkpoint_model=PartEvidenceBatch)
         counts = Counter(row.lcsc_part for row in result.parts)
         verified = {row.lcsc_part: row.evidence for row in result.parts
-                    if row.lcsc_part in assigned and counts[row.lcsc_part] == 1}
+                    if row.evidence is not None and row.lcsc_part in assigned and counts[row.lcsc_part] == 1}
         for code, source in verified.items():
             save(code, source)
         for code in sorted(assigned.keys() - verified.keys()):
@@ -663,6 +685,8 @@ lookup for an identical model family and include the relevant sections, tables o
             source = calls.call(compact_drafting_agent(author), ManufacturerEvidence, "draft", """
 Verify the manufacturer's technical document for this one exact orderable part. The program assigns its
 LCSC code. Use the provided package to locate its ratings, pinout and mechanical drawing.
+Use a manufacturer HTTPS technical document or a direct manufacturer-authored PDF mirrored by LCSC.
+Catalog and distributor product pages do not satisfy the datasheet requirement.
 """, single_context, part=f"part-evidence-{code.lower()}", title=f"{title} · 补写 {code}")
             save(code, source)
             verified[code] = source

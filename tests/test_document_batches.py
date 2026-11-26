@@ -620,7 +620,7 @@ class DocumentBatchTests(unittest.TestCase):
                      "reason": f"{ref}用于接口",
                      "evidence": None if backend.material_research and ref == "R1" else source}
                 ])
-            if model.__name__ == "PartEvidenceBatch":
+            if model.__name__ == "DraftPartEvidenceBatch":
                 self.assertEqual([part["lcsc_part"] for part in payload["assigned_parts"]], ["C1234"])
                 return model(parts=[{"lcsc_part": "C1234", "evidence": source}])
             if model.__name__ in {"WiringDraft", "ModuleWiring"}:
@@ -739,10 +739,14 @@ class DocumentBatchTests(unittest.TestCase):
 
         def respond(agent, prompt, model, **_):
             context = json.loads(prompt.rsplit("\n\n", 1)[1])
-            if model.__name__ == "PartEvidenceBatch":
+            if model.__name__ == "DraftPartEvidenceBatch":
                 codes = [part["lcsc_part"] for part in context["assigned_parts"]]
                 requested.append(codes)
-                return model(parts=[{"lcsc_part": codes[0], "evidence": datasheet}])
+                rows = [{"lcsc_part": codes[0], "evidence": datasheet}]
+                if len(codes) > 1:
+                    rows.append({"lcsc_part": codes[1], "evidence": {**datasheet.model_dump(),
+                                 "datasheet_url": "https://www.lcsc.com/product-detail/C200.html"}})
+                return model(parts=rows)
             self.assertTrue(agent.material_research)
             self.assertEqual(agent.thinking_budget, 2048)
             requested.append([context["assigned_part"]["lcsc_part"]])
@@ -989,7 +993,10 @@ class DocumentBatchTests(unittest.TestCase):
             context = json.loads(prompt.rsplit("\n\n", 1)[1])
             self.assertEqual(list(context["import_errors"]), ["J2"])
             self.assertEqual([item["ref"] for item in context["assigned_parts"]], ["J2"])
-            return model(components=[{**context["assigned_parts"][0], "part": "2.54-1x6P直针"}])
+            return model(components=[{**context["assigned_parts"][0], "part": "2.54-1x6P直针", "evidence": {
+                "datasheet_url": "https://www.lcsc.com/product-detail/C37208.html", "package": "TH",
+                "ratings_reference": "ratings", "pinout_reference": "pins", "package_reference": "drawing",
+            }}])
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1000,6 +1007,7 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual(checked, [("R1", "电阻"), ("J2", "2.54-1x6P"), ("J2", "2.54-1x6P直针")])
         self.assertEqual(set(pins), {"R1", "J2"})
         self.assertEqual(repaired.circuit, "R1限流，2.54-1x6P直针为J2接口。")
+        self.assertIsNone(repaired.components[1].evidence)
 
     def test_proposal_wiring_drops_sibling_fragments_and_keeps_unknown_refs_for_validation(self):
         def endpoint(ref, pin="1"):
