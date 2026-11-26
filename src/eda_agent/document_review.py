@@ -16,7 +16,7 @@ from pydantic import AliasChoices, Field, ValidationError, field_validator, mode
 from .agent_backends import (DEFAULT_DOCUMENT_ROUNDS, DEFAULT_MAX_PARALLEL_AGENTS, AgentBackend, QoderCLI, run_structured)
 from .design_plan import PlanRecord, Text
 from .run_runtime import current_batch_stop, current_runtime
-from .spec import AgentError, AgentOutputLimit, DesignError, TemplateError
+from .spec import AgentError, AgentOutputLimit, AgentUnavailable, DesignError, TemplateError
 from .word_template import WordSection, WordTable
 
 
@@ -32,6 +32,10 @@ REVIEW_PROMPT = (
     "For a claimed conflict, quote the actual relevant value or phrase from each source. Base checks on the current "
     "draft and original input. Distinguish stated user requirements, documented engineering assumptions and "
     "optional implementation suggestions. Include only blocking defects in findings. "
+    "Use an exact REQ identifier for a finding limited to that existing requirement row, and 'coverage:REQ-xx' "
+    "for a finding limited to a proposal coverage row. Use the exact circuit-module name for a finding limited to "
+    "that module's implementation and 'material:Cxxxx' for a finding limited to one part's manufacturer evidence. "
+    "Describe every affected location for issues that span rows, modules, or overall assumptions. "
     "Do not edit or reproduce the document. Keep findings concise."
 )
 REVIEW_BATCH_CHARS = 4800
@@ -43,9 +47,13 @@ def check_framework_length(text: Iterable[str]) -> None:
         raise ValueError(f"框架正文最多 {FRAMEWORK_TEXT_LIMIT} 字")
 
 
-def compact_drafting_agent(author: AgentBackend) -> AgentBackend:
-    if isinstance(author, QoderCLI) and (author.thinking_budget is None or author.thinking_budget > 2048):
-        return replace(author, thinking_budget=2048)
+def compact_drafting_agent(author: AgentBackend, *, read_workspace: bool | None = None) -> AgentBackend:
+    if read_workspace is not None:
+        author = replace(author, material_research=False)
+    if isinstance(author, QoderCLI):
+        budget = author.thinking_budget if author.thinking_budget is not None else 2048
+        return replace(author, thinking_budget=min(budget, 2048),
+                       read_workspace=author.read_workspace if read_workspace is None else read_workspace)
     return author
 
 
@@ -57,6 +65,21 @@ class ReviewFinding(PlanRecord):
     location: Text
     issue: Text
     correction: Text
+
+
+def findings_by_location(feedback: Sequence[dict], locations: set[str]) -> dict[str, list[dict]]:
+    """A revision is local only when every finding explicitly names an eligible location."""
+    grouped = {}
+    for finding in feedback:
+        location = finding.get("location", "")
+        if not isinstance(location, str):
+            return {}
+        targets = [location] if location in locations else re.split(r"\s*[,，、]\s*", location)
+        if any(target not in locations for target in targets):
+            return {}
+        for target in dict.fromkeys(targets):
+            grouped.setdefault(target, []).append(finding)
+    return grouped
 
 
 class DocumentVerdict(PlanRecord):
@@ -186,6 +209,7 @@ class DocumentRound:
     resume: bool
     max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS
     draft_checkpoints: tuple[Path, ...] = ()
+    previous_draft_directory: Path | None = None
 
     def notify(self, message: str) -> None:
         if self.progress:
@@ -200,7 +224,7 @@ class DocumentRound:
 
     def call(self, backend: AgentBackend, model: type[Draft], phase: Literal["draft", "review"],
              instructions: str, context: dict, *, part: str = "", title: str = "",
-             reuse_previous: bool = False, validate: Callable[[Draft], None] | None = None) -> Draft:
+             reuse_previous: bool = True, validate: Callable[[Draft], None] | None = None) -> Draft:
         if runtime := current_runtime.get():
             runtime.wait_if_paused()
         role, phase_label = (AUTHOR_ROLE, "独立起草") if phase == "draft" else (REVIEWER_ROLE, "独立审核")
@@ -216,14 +240,16 @@ class DocumentRound:
             signature = [role, prompt, model.model_json_schema(), backend.name, backend.model]
             if (thinking_budget := getattr(backend, "thinking_budget", None)) is not None:
                 signature.append(thinking_budget)
+            if isinstance(backend, QoderCLI) and (not backend.read_workspace or backend.thinking_mode is not None):
+                signature.append([backend.read_workspace, backend.thinking_mode, backend.material_research])
             fingerprint = hashlib.sha256(json.dumps(signature, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
             checkpoints = [stem] if self.resume else []
             if phase == "draft" and reuse_previous:
                 checkpoints.extend(path / "draft-parts" / part for path in self.draft_checkpoints)
             for checkpoint in checkpoints:
                 try:
-                    if (checkpoint == stem and limit_stamp.is_file()
-                            and limit_stamp.read_text("ascii") == fingerprint):
+                    saved_limit = checkpoint.with_suffix(".limit")
+                    if saved_limit.is_file() and saved_limit.read_text("ascii") == fingerprint:
                         raise AgentOutputLimit(f"{title} 已记录模型输出上限")
                     content = checkpoint.with_suffix(".json").read_bytes()
                     receipt = fingerprint + ":" + hashlib.sha256(content).hexdigest()
@@ -270,8 +296,7 @@ class DocumentRound:
         except AgentOutputLimit:
             if len(items) < 2:
                 raise
-            return [result for group, part, label in self._split_batch(items, key, title)
-                    for result in self.subdivide(group, part, label, run)]
+            return self.run_batches(self._split_batch(items, key, title), run)
 
     def _split_batch(self, items: Sequence[Item], key: str, title: str):
         self.notify(f"{title} · 输出达到上限，继续拆成两段")
@@ -282,13 +307,29 @@ class DocumentRound:
     def run_batches(self, batches: Sequence[tuple[Sequence[Item], str, str]],
                     run: Callable[[Sequence[Item], str, str], BatchResult]) -> list[BatchResult]:
         """Run independent batches, including any output-limit splits, in order of their inputs at merge time."""
+        failures: dict[tuple[int, ...], DesignError] = {}
+
+        def fail(order: tuple[int, ...], title: str, error: DesignError) -> None:
+            if isinstance(error, (AgentUnavailable, TemplateError)):
+                raise error
+            failures[order] = error
+            self.notify(f"{title} · 分段未完成 · {error}")
+
         if self.max_parallel_agents == 1 or not batches or current_batch_stop.get() is not None:
-            return [result for items, key, title in batches for result in self.subdivide(items, key, title, run)]
+            results = []
+            for index, (items, key, title) in enumerate(batches):
+                try:
+                    results.extend(self.subdivide(items, key, title, run))
+                except DesignError as error:
+                    fail((index,), title, error)
+            if failures:
+                raise min(failures.values(), key=lambda error: not isinstance(error, AgentError))
+            return results
         if len(batches) > 1:
             self.notify(f"并行处理 {len(batches)} 个分段 · 最多 {self.max_parallel_agents} 个 Agent 同时运行")
         remaining = deque(((index,), items, key, title) for index, (items, key, title) in enumerate(batches))
         pending = {}
-        results = {}
+        completed = {}
         stop = Event()
 
         def invoke(items, key, title):
@@ -309,19 +350,26 @@ class DocumentRound:
                     for future in sorted(done, key=lambda future: pending[future][0]):
                         order, items, key, title = pending.pop(future)
                         try:
-                            results[order] = future.result()
-                        except AgentOutputLimit:
+                            completed[order] = future.result()
+                        except AgentOutputLimit as error:
                             if len(items) < 2:
-                                raise
-                            children = self._split_batch(items, key, title)
-                            remaining.extendleft(reversed([((*order, i), *batch)
-                                                           for i, batch in enumerate(children)]))
+                                fail(order, title, error)
+                            else:
+                                children = self._split_batch(items, key, title)
+                                remaining.extendleft(reversed([((*order, i), *batch)
+                                                               for i, batch in enumerate(children)]))
+                        except DesignError as error:
+                            fail(order, title, error)
             except BaseException:
                 stop.set()
                 for future in pending:
                     future.cancel()
                 raise
-        return [results[order] for order in sorted(results)]
+        if failures:
+            # Preserve hard backend errors for stage-level continuation, even when a sibling also needs revision.
+            first = min(failures, key=lambda order: (not isinstance(failures[order], AgentError), order))
+            raise failures[first]
+        return [completed[order] for order in sorted(completed)]
 
 
 def _review_blocks(sections: list[WordSection]) -> list[str]:
@@ -496,6 +544,7 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
     feedback = list(feedback or [])
     history_feedback = feedback
     approved, approved_text = None, ""
+    previous_directory = None
     if rounds:
         history_feedback = rounds[-1].get("revision_feedback", rounds[-1]["findings"])
         feedback = rounds[-1].get("draft_feedback", history_feedback)
@@ -503,6 +552,7 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             directory = folder / f"round-{entry['round']:02d}"
             if draft := _read_saved_draft(output, directory, response_type, entry):
                 previous = draft.model_dump(mode="json")
+                previous_directory = directory
                 break
 
     def save_report() -> None:
@@ -532,7 +582,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             label += f" · 修订批次 {attempt_number}"
         checkpoints = tuple(folder / f"round-{entry['round']:02d}" for entry in reversed(rounds[:-1])
                             if entry.get("verdict") == "error")
-        calls = DocumentRound(output, directory, label, progress, resume, max_parallel_agents, checkpoints)
+        calls = DocumentRound(output, directory, label, progress, resume, max_parallel_agents,
+                              checkpoints, previous_directory)
         operation = "draft"
         try:
             if draft is None:
@@ -549,6 +600,7 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
                 calls.notify("复用本轮已完成的草稿，重新校验后继续审核")
             attempt["structured_draft"] = structured_path
             previous = draft.model_dump(mode="json")
+            previous_directory = directory
             operation = "validation"
             rendered_text = render(draft, candidate)
             attempt["draft"] = candidate.relative_to(output).as_posix()
@@ -557,9 +609,18 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
 
             operation = "review"
             calls.notify("独立审核")
-            verdict = _review_document(calls, reviewer, review_criteria, context, rendered_text,
-                                       (lambda: sections(draft)) if sections else None,
-                                       inline_evidence=initial_candidate)
+            review_sections = (lambda: sections(draft)) if sections else None
+            for review_calls in (calls, replace(calls, resume=True)):
+                try:
+                    verdict = _review_document(review_calls, reviewer, review_criteria, context, rendered_text,
+                                               review_sections, inline_evidence=initial_candidate)
+                    break
+                except (AgentError, TemplateError):
+                    raise
+                except DesignError as error:
+                    if review_calls is not calls:
+                        raise AgentError(f"独立审核分段仍未完成，可从当前轮继续：{error}") from error
+                    calls.notify(f"独立审核 · 重试未完成分段 · {error}")
             (directory / "review.json").write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
             attempt.update(verdict.model_dump(mode="json"))
             attempt["review_response"] = (directory / "review.json").relative_to(output).as_posix()

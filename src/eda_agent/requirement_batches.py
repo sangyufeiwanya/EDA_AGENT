@@ -8,7 +8,8 @@ from pydantic import Field, model_validator
 from .agent_backends import AgentBackend
 from .design_plan import PlanRecord, Text
 from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementKey, RequirementsDraft,
-                              RequirementsOverview, check_framework_length, compact_drafting_agent, synthesis_excerpt)
+                              RequirementsOverview, check_framework_length, compact_drafting_agent,
+                              findings_by_location, synthesis_excerpt)
 from .spec import AgentOutputLimit, DesignError
 
 _REQUIREMENT_ID = re.compile(r"(?<![A-Z0-9])REQ[-‐‑–—\s]*(\d+)", re.IGNORECASE)
@@ -109,6 +110,28 @@ def draft_requirements(calls: DocumentRound, author: AgentBackend, instructions:
     prior_baseline = {key: value for key, value in previous.items() if key not in {"items", "proposal_checks"}}
     base = {key: value for key, value in context.items() if key != "previous_draft"}
     compact = compact_drafting_agent(author)
+    inline = compact_drafting_agent(author, read_workspace=False)
+    synthesis_agent = compact_drafting_agent(author, read_workspace=True)
+    local_feedback = findings_by_location(context.get("revision_feedback") or [], set(prior_items))
+    if local_feedback:
+        calls.notify(f"按审核意见修订 {'、'.join(local_feedback)} · 沿用其他已完成条款")
+
+        def revise_row(group: Sequence[str], key: str, title: str) -> tuple[str, RequirementContent]:
+            identifier = group[0]
+            revised = calls.call(inline, RequirementContent, "draft", instructions + """
+
+Revise only the target, verification and function of the assigned existing requirement. Use the supplied review
+findings and shared limits. Keep the requirement's scope and identity. Return the full corrected row fields.
+""", {**base, "revision_feedback": local_feedback[identifier], "assigned_requirement": prior_items[identifier],
+       "requirement_id": identifier, "shared_baseline": prior_baseline}, part=key, title=title)
+            return identifier, revised
+
+        updates = calls.run_batches([
+            ((identifier,), f"revision-{identifier.lower()}", f"单条修订 {identifier}") for identifier in local_feedback
+        ], revise_row)
+        for identifier, revised in updates:
+            prior_items[identifier] = {**prior_items[identifier], **revised.model_dump(exclude_unset=True)}
+        return RequirementsDraft.model_validate({**previous, "items": list(prior_items.values())})
 
     def validate_framework(outline: RequirementOutline) -> None:
         assigned = [identifier for chapter in outline.chapters for identifier in chapter.previous_ids]
@@ -203,11 +226,12 @@ and verification must be measurable and consistent. Use only the identifiers ass
         for identifier in group:
             if identifier in accepted and identifier not in conflicts:
                 continue
-            repaired = calls.call(compact, RequirementContent, "draft", instructions + """
+            repaired = calls.call(inline, RequirementContent, "draft", instructions + """
 
 Step 2 of 3. Supply only the complete target, measurable verification and short function label for the one
 assigned requirement. The program assigns its ID. Keep the shared numerical bounds and do not add other rows.
-""", {**chapter_context, "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]}],
+""", {**{key: value for key, value in chapter_context.items() if key != "requirement_index"},
+       "assigned_requirements": [{"requirement_id": identifier, **entries[identifier]}],
        "previous_rows": {identifier: prior_items[identifier]} if identifier in prior_items else {}},
                                   part=f"{key}-{identifier.lower()}", title=f"{title} · 补写 {identifier}",
                                   reuse_previous=True)
@@ -256,7 +280,7 @@ At autonomy level 3, prefer feasible assumptions within the user's scope with me
 Shared gain must support the full requested range across the channels, or use independent gain.
 """
     try:
-        synthesis = calls.call(compact, RequirementsSynthesis, "draft", summary_instructions + """
+        synthesis = calls.call(synthesis_agent, RequirementsSynthesis, "draft", summary_instructions + """
 Use chapter_digest as your working evidence. The complete chapter_draft_file is available for targeted checks.
 If needed, locate the ID and use offset with a limit of at most 30 lines; do not read the whole file.
 Return at most six essential literal replacements of a short span, with its existing ID and field, and before
@@ -265,7 +289,7 @@ matching exactly once. Leave the rest of each chapter to the program and indepen
                                part="synthesis", title=title)
     except AgentOutputLimit:
         calls.notify(f"{title} · 输出达到上限，切换为简要汇总")
-        synthesis = calls.call(compact, RequirementsSummary, "draft", summary_instructions + """
+        synthesis = calls.call(inline, RequirementsSummary, "draft", summary_instructions + """
 Use the supplied chapter index and target excerpts as your evidence. Keep the overview within 500 Chinese
 characters. Return only purpose, overview and question updates. The original chapter rows remain verbatim.
 """, {**summary_context, "chapter_targets": {chapter: [
