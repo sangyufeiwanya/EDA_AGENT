@@ -20,7 +20,7 @@ from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
 from eda_agent.proposal_batches import (ModuleScope, ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline,
                                         _apply_wiring_patch, _chapter_wiring_problems, _complete_manufacturer_evidence,
-                                        _isolated_part_feedback, _power_pin_problems, _select_module, _verify_module_selection,
+                                        _power_pin_problems, _select_module, _static_proposal_feedback, _verify_module_selection,
                                         _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
@@ -978,9 +978,14 @@ class DocumentBatchTests(unittest.TestCase):
         findings = [{"location": "draft", "issue": "此前未完成的分段"},
                     {"location": "validation", "issue": "设计方案缺少可落实内容：" + problems[0]}]
         modules = {"CAN1": {"component_refs": [part.ref for part in parts]}, "电源": {"component_refs": ["J2"]}}
-        self.assertEqual(_isolated_part_feedback(findings, modules), {"CAN1": [{"location": "CAN1", "issue": problems[0]}]})
+        self.assertEqual(_static_proposal_feedback(findings, modules), {"CAN1": [{"location": "CAN1", "issue": problems[0]}]})
         findings[-1]["issue"] += "；其他未定位问题"
-        self.assertEqual(_isolated_part_feedback(findings, modules), {})
+        self.assertEqual(_static_proposal_feedback(findings, modules), {})
+        coverage = [{"requirement_id": "REQ-12", "design": "已说明测试点；上轮记录待更新", "status": "blocked"}]
+        finding = "REQ-12 未落实：已说明测试点；上轮记录待更新"
+        findings.append({"location": "validation", "issue": "设计方案缺少可落实内容：" + finding})
+        self.assertEqual(_static_proposal_feedback(findings, modules, coverage),
+                         {"coverage:REQ-12": [{"location": "coverage:REQ-12", "issue": finding}]})
         patch = draft.model_copy(update={"critical_connections": [draft.critical_connections[1].model_copy(
             update={"name": "CAN_H", "single_endpoint_reason": None})]})
         merged = _apply_wiring_patch([draft], patch)

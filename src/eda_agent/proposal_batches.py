@@ -732,23 +732,43 @@ def _retain_chapter(draft: ProposalDraft, module: ModuleCircuit) -> ProposalChap
     ))
 
 
-def _isolated_part_feedback(feedback: Sequence[dict], modules: dict[str, dict]) -> dict[str, list[dict]]:
-    """Recover the affected chapters when a complete draft failed only the isolated-part gate."""
-    findings = [item for item in feedback if item.get("location") != "draft"]
-    if len(findings) != 1 or findings[0].get("location") != "validation":
+def _static_proposal_feedback(feedback: Sequence[dict], modules: dict[str, dict],
+                              coverage: Sequence[dict] = ()) -> dict[str, list[dict]]:
+    """Match the latest static findings to records in the complete draft that caused them."""
+    if not feedback or any(item.get("location") not in {"draft", "validation"} for item in feedback):
         return {}
-    finding = findings[0]
+    finding = next((item for item in reversed(feedback) if item["location"] == "validation"), None)
+    if finding is None:
+        return {}
     prefix = "设计方案缺少可落实内容："
     issue = finding.get("issue", "")
     if not issue.startswith(prefix):
         return {}
-    owners = {ref: name for name, module in modules.items() for ref in module["component_refs"]}
+    problems = {ref + ISOLATED_PART: name for name, module in modules.items() for ref in module["component_refs"]}
+    problems.update({f"{row['requirement_id']} 未落实：{row['design']}": f"coverage:{row['requirement_id']}"
+                     for row in coverage if row["status"] == "blocked"})
     locations = {}
-    for problem in issue.removeprefix(prefix).split("；"):
-        if not problem.endswith(ISOLATED_PART) or (ref := problem.removesuffix(ISOLATED_PART)) not in owners:
+    remaining = issue.removeprefix(prefix)
+    while remaining:
+        problem = next((text for text in problems if remaining == text or remaining.startswith(text + "；")), None)
+        if problem is None:
             return {}
-        locations.setdefault(owners[ref], []).append({**finding, "location": owners[ref], "issue": problem})
+        owner = problems[problem]
+        locations.setdefault(owner, []).append({**finding, "location": owner, "issue": problem})
+        remaining = remaining.removeprefix(problem).removeprefix("；")
     return locations
+
+
+def _coverage_pin_evidence(row: RequirementCoverage, draft: ProposalDraft) -> dict:
+    refs = set(re.findall(r"\b[A-Za-z]+\d+\b", f"{row.design}\n{row.verification}", re.ASCII))
+    result = {}
+    for net in draft.critical_connections:
+        for pin in net.endpoints:
+            if pin.ref in refs:
+                others = [f"{other.ref}.{other.pin}" for other in net.endpoints if other.ref != pin.ref]
+                result[f"{pin.ref}.{pin.pin}"] = {"net": net.name, "other_parts": others[:6],
+                                                   "other_pin_count": len(others)}
+    return result
 
 
 def _read_proposal_outline(directory: Path | None, required: dict) -> ProposalOutline | None:
@@ -776,6 +796,8 @@ def _write_coverage_row(calls: DocumentRound, author: AgentBackend, instructions
 Supply the implementation and verification for just the assigned requirement. The program assigns its ID.
 Use the supplied chapter evidence and address any assigned review findings. Mark unsupported implementation
 blocked and genuine scope exclusions not_applicable. Do not propose new circuits or claim unperformed measurements.
+When current_pin_connections is supplied, use it as the current source for these pins and update any outdated
+connection claims from previous_coverage before deciding whether this requirement is addressed.
 """, {**context, "assigned_requirement": {identifier: requirement}}, part=key, title=title)
     return RequirementCoverage(requirement_id=identifier, **result.model_dump())
 
@@ -805,8 +827,10 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
     coverage_locations = {f"coverage:{identifier}" for identifier in required}
     source_locations = {f"material:{part['lcsc_part']}" for part in prior_parts.values()} if materials is not None else set()
     localized = findings_by_location(feedback, set(prior_modules) | coverage_locations | source_locations)
-    isolated_feedback = _isolated_part_feedback(feedback, prior_modules) if materials is not None else {}
-    localized = localized or isolated_feedback
+    validation_feedback = _static_proposal_feedback(feedback, prior_modules, previous.get("coverage", []))
+    localized = localized or validation_feedback
+    isolated_feedback = {name: items for name, items in validation_feedback.items()
+                         if materials is not None and name in prior_modules}
     module_feedback = {name: items for name, items in localized.items() if name in prior_modules}
     coverage_feedback = {key: items for key, items in localized.items() if key in coverage_locations}
     source_feedback = {key.split(":", 1)[1]: items for key, items in localized.items() if key in source_locations}
@@ -831,7 +855,8 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
                 revision_context = {**board, "framework": old.summary, "previous_coverage": row.model_dump(),
                                     "implemented_modules": [module.model_dump() for module in old.modules
                                                             if not related or module.name in related],
-                                    "revision_feedback": coverage_feedback[f"coverage:{identifier}"]}
+                                    "revision_feedback": coverage_feedback[f"coverage:{identifier}"],
+                                    "current_pin_connections": _coverage_pin_evidence(row, old)}
                 return _write_coverage_row(calls, inline, instructions, revision_context, identifier,
                                            required[identifier], key, title)
 
