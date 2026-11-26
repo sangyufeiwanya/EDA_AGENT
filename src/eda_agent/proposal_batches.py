@@ -428,28 +428,36 @@ def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelect
 
 
 def _apply_wiring_patch(batches: Sequence[ModuleWiring], patch: ModuleWiring) -> ModuleWiring:
-    replaced = {(pin.ref, pin.pin) for net in patch.critical_connections for pin in net.endpoints}
-    replaced.update((pin.ref, pin.pin) for pin in patch.intentional_no_connects)
+    previous = {net.name: net for batch in batches for net in batch.critical_connections}
+    assigned = {(pin.ref, pin.pin): net.name for batch in batches for net in batch.critical_connections
+                for pin in net.endpoints}
+    updates = {(pin.ref, pin.pin): net.name for net in patch.critical_connections for pin in net.endpoints}
+    changed = {endpoint for endpoint, name in updates.items() if assigned.get(endpoint) != name}
+    disconnected = {(pin.ref, pin.pin) for pin in patch.intentional_no_connects}
+    changed.update(disconnected & assigned.keys())
+    replaced = updates.keys() | disconnected
     nets = {}
     for batch in [*batches, patch]:
         for net in batch.critical_connections:
             endpoints = [pin for pin in net.endpoints if batch is patch or (pin.ref, pin.pin) not in replaced]
             if endpoints:
-                if previous := nets.get(net.name):
-                    endpoints = [*previous.endpoints, *endpoints]
+                if earlier := nets.get(net.name):
+                    endpoints = [*earlier.endpoints, *endpoints]
                 nets[net.name] = net.model_copy(update={"endpoints": endpoints,
+                                                        "purpose": previous.get(net.name, net).purpose,
                                                         "single_endpoint_reason": net.single_endpoint_reason
                                                         if len(endpoints) == 1 else None})
 
-    def merge_annotations(field: str) -> list:
-        updates = getattr(patch, field)
-        updated = replaced | {(pin.ref, pin.pin) for pin in updates}
+    def merge_annotations(field: str, affected: set[tuple[str, str]]) -> list:
+        incoming = getattr(patch, field)
+        updated = affected | {(pin.ref, pin.pin) for pin in incoming}
         return [pin for batch in batches for pin in getattr(batch, field)
-                if (pin.ref, pin.pin) not in updated] + updates
+                if (pin.ref, pin.pin) not in updated] + incoming
 
     return ModuleWiring(critical_connections=list(nets.values()),
-                        intentional_no_connects=merge_annotations("intentional_no_connects"),
-                        controller_pins=merge_annotations("controller_pins"), interface_pins=merge_annotations("interface_pins"))
+                        intentional_no_connects=merge_annotations("intentional_no_connects", replaced),
+                        controller_pins=merge_annotations("controller_pins", changed),
+                        interface_pins=merge_annotations("interface_pins", changed))
 
 
 def _resolve_selection_rows(calls: DocumentRound, author: AgentBackend, result: DraftPartSelection,

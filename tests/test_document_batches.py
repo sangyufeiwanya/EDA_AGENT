@@ -955,7 +955,8 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual(_chapter_wiring_problems(scope, parts, batches, {}), [
             "外部端口 CH10 未连接到已标注的实体连接器引脚", "MUX_OUT_CH16 仅连接 U1.2，缺少实际连接或单端点依据",
         ])
-        patch = wiring(("CH10", [("U1", "2"), ("J1", "2")]), interfaces=[("2", "CH10")])
+        patch = wiring(("CH10", [("U1", "2"), ("J1", "2")]),
+                       ("CH09", [("U1", "1"), ("J1", "1")]), interfaces=[("2", "CH10")])
         merged = _apply_wiring_patch(batches, patch)
         self.assertEqual(_chapter_wiring_problems(scope, parts, [merged], {}), [])
         by_net = {net.name: {(pin.ref, pin.pin) for pin in net.endpoints} for net in merged.critical_connections}
