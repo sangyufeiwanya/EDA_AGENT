@@ -645,7 +645,10 @@ class DocumentBatchTests(unittest.TestCase):
                         pin = "99"
                 extra = {}
                 if ref == "C2" and "imported_symbol_pins" in payload and model.__name__ == "WiringDraft":
-                    extra["missing_evidence"] = [{"ref": "C2", "pin": "1", "question": "接法"}]
+                    extra["missing_evidence"] = [{"ref": "C2", "pin": "1", "question": "接法"},
+                                                 {"ref": "C2", "pin": "1", "question": "重复"},
+                                                 {"ref": "D9", "pin": "1", "question": "其他器件"},
+                                                 {"ref": "C2", "pin": "99", "question": "不存在的脚号"}]
                 return model(critical_connections=[{"name": "SIGNAL", "purpose": "接口", "endpoints": [
                     {"ref": "D1" if wrong_ref else ref, "pin": pin},
                 ]}], intentional_no_connects=[], controller_pins=[], interface_pins=[], **extra)

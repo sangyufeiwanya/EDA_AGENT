@@ -1078,17 +1078,21 @@ question in missing_evidence. Put each owned external port on the exact listed n
                 if problems := wiring_problems(local):
                     raise DesignError(f"{label}：{'；'.join(problems)}")
 
-            def validate_local(wiring: WiringDraft) -> None:
-                validate_references(wiring)
-                requested = [(item.ref, item.pin) for item in wiring.missing_evidence]
-                if set(requested) - lookup_pins or len(set(requested)) != len(requested):
-                    raise DesignError(f"{label} 只能查询当前分段已有符号或源网表中的唯一物理引脚")
-
             draft = calls.call(local_wiring, WiringDraft, "draft", prompt, pin_context, part=part, title=label,
-                               validate=validate_local)
-            if draft.missing_evidence:
-                requested = [request.model_dump() for request in draft.missing_evidence]
-                calls.notify(f"{label} · 补查物理引脚 {'、'.join(f'{item.ref}.{item.pin}' for item in draft.missing_evidence)}")
+                               validate=validate_references)
+            requests = {}
+            skipped = set()
+            for request in draft.missing_evidence:
+                endpoint = (request.ref, request.pin)
+                if endpoint in lookup_pins:
+                    requests.setdefault(endpoint, request)
+                else:
+                    skipped.add(f"{request.ref}.{request.pin}")
+            if skipped:
+                calls.notify(f"{label} · 跳过不属于当前分段物理引脚的补查 {'、'.join(sorted(skipped))}")
+            if requests:
+                requested = [request.model_dump() for request in requests.values()]
+                calls.notify(f"{label} · 补查物理引脚 {'、'.join(f'{ref}.{pin}' for ref, pin in requests)}")
                 draft = calls.call(targeted_research, ModuleWiring, "draft", """
 Resolve only the listed physical pin questions using the selected exact orderable part's supplied manufacturer
 document. Open that document first. If it does not answer the question, query only that exact model and pin
