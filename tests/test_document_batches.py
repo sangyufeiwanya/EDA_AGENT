@@ -20,7 +20,7 @@ from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
 from eda_agent.proposal_batches import (ModuleScope, ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline,
                                         _apply_wiring_patch, _chapter_wiring_problems, _complete_manufacturer_evidence,
-                                        _power_pin_problems, _select_module, _verify_module_selection,
+                                        _isolated_part_feedback, _power_pin_problems, _select_module, _verify_module_selection,
                                         _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
@@ -962,6 +962,28 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual(by_net, {"CH09": {("U1", "1"), ("J1", "1")}, "CH10": {("U1", "2"), ("J1", "2")},
                                   "GND": {("U1", "3"), ("J1", "3"), ("R1", "1")}})
         self.assertEqual([pin.signal for pin in merged.interface_pins], ["CH09", "CH10"])
+
+    def test_disconnected_test_points_are_scoped_to_their_chapter_even_with_single_pin_notes(self):
+        scope = ModuleScope(name="CAN1", scope="总线", requirement_ids=["REQ-01"])
+        parts = [ComponentSelection(ref=ref, part=ref, value="part", lcsc_part="C100", reason="接线")
+                 for ref in ("U1", "J1", "TP1")]
+        draft = ModuleWiring(critical_connections=[
+            {"name": "CAN_H", "purpose": "总线", "endpoints": [{"ref": "U1", "pin": "1"}, {"ref": "J1", "pin": "1"}]},
+            {"name": "CAN_H_TEST", "purpose": "测试", "endpoints": [{"ref": "TP1", "pin": "1"}],
+             "single_endpoint_reason": "此分段只输出测试点，CAN_H 由其他分段提供。"},
+        ], intentional_no_connects=[], controller_pins=[], interface_pins=[])
+        problems = _chapter_wiring_problems(scope, parts, [draft], {}, require_connected=True)
+        self.assertEqual(problems, ["TP1 没有任何连接至另一实体器件的网络"])
+        findings = [{"location": "draft", "issue": "此前未完成的分段"},
+                    {"location": "validation", "issue": "设计方案缺少可落实内容：" + problems[0]}]
+        modules = {"CAN1": {"component_refs": [part.ref for part in parts]}, "电源": {"component_refs": ["J2"]}}
+        self.assertEqual(_isolated_part_feedback(findings, modules), {"CAN1": [{"location": "CAN1", "issue": problems[0]}]})
+        findings[-1]["issue"] += "；其他未定位问题"
+        self.assertEqual(_isolated_part_feedback(findings, modules), {})
+        patch = draft.model_copy(update={"critical_connections": [draft.critical_connections[1].model_copy(
+            update={"name": "CAN_H", "single_endpoint_reason": None})]})
+        merged = _apply_wiring_patch([draft], patch)
+        self.assertEqual(_chapter_wiring_problems(scope, parts, [merged], {}, require_connected=True), [])
 
     def test_material_service_unavailable_does_not_trigger_reselection(self):
         selection = ModuleSelection(circuit="电路", components=[

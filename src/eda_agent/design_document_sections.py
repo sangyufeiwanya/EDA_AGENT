@@ -168,6 +168,9 @@ def validate_proposal_completeness(draft: ProposalDraft, analysis: CircuitAnalys
         raise DesignError("设计方案缺少可落实内容：" + "；".join(problems))
 
 
+ISOLATED_PART = " 没有任何连接至另一实体器件的网络"
+
+
 def _part_completeness(draft: ProposalDraft, analysis: CircuitAnalysis, *, new_design: bool) -> list[str]:
     source_parts = {part.ref: part for part in analysis.source_components}
     managed_parts = {}
@@ -202,7 +205,7 @@ def _part_completeness(draft: ProposalDraft, analysis: CircuitAnalysis, *, new_d
         problems.append(f"以下引脚缺少逐针连接或明确的 NC 依据：{pins}")
     joined_refs = {ref for refs in pins_by_net.values() if len(refs) > 1 for ref in refs}
     for ref in sorted(managed_parts.keys() - joined_refs):
-        problems.append(f"{ref} 没有任何连接至另一实体器件的网络")
+        problems.append(ref + ISOLATED_PART)
     return problems
 
 

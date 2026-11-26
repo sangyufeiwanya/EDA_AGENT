@@ -14,7 +14,8 @@ from xml.etree import ElementTree as ET
 from pydantic import Field, ValidationError, model_validator
 
 from .agent_backends import AgentBackend, QoderCLI
-from .design_document_sections import ControllerPin, InterfacePin, ProposalDraft, ProposalOverview, RequirementCoverage
+from .design_document_sections import (ISOLATED_PART, ControllerPin, InterfacePin, ProposalDraft, ProposalOverview,
+                                       RequirementCoverage)
 from .design_plan import (ComponentSelection, CriticalConnection, IntentionalNoConnect, ManufacturerEvidence,
                           ModuleCircuit, PlanRecord, Text,
                           import_selected_part)
@@ -394,7 +395,8 @@ def _connector_refs(refs: Sequence[str]) -> set[str]:
 
 def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelection],
                              batches: Sequence[ModuleWiring], shared: dict[str, set[str]], *,
-                             existing_single_ends: dict[str, tuple[str, str]] | None = None) -> list[str]:
+                             existing_single_ends: dict[str, tuple[str, str]] | None = None,
+                             require_connected: bool = False) -> list[str]:
     endpoints = {}
     annotations = set()
     explained = set()
@@ -410,12 +412,18 @@ def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelect
         port_pins = endpoints.get(port, set())
         if not any(ref in connectors and (ref, pin) in annotations for ref, pin in port_pins):
             problems.append(f"外部端口 {port} 未连接到已标注的实体连接器引脚")
+    connected = set()
     for name, pins in endpoints.items():
+        refs = {ref for ref, _ in pins}
+        if len(refs) > 1 or (scope.name in shared.get(name, ()) and len(shared[name]) > 1):
+            connected.update(refs)
         if len(pins) == 1 and name not in shared and name not in explained:
             ref, pin = next(iter(pins))
             if existing_single_ends and existing_single_ends.get(name) == (ref, pin):
                 continue
             problems.append(f"{name} 仅连接 {ref}.{pin}，缺少实际连接或单端点依据")
+    if require_connected:
+        problems.extend(part.ref + ISOLATED_PART for part in parts if part.ref not in connected)
     return problems
 
 
@@ -716,6 +724,25 @@ def _retain_chapter(draft: ProposalDraft, module: ModuleCircuit) -> ProposalChap
     ))
 
 
+def _isolated_part_feedback(feedback: Sequence[dict], modules: dict[str, dict]) -> dict[str, list[dict]]:
+    """Recover the affected chapters when a complete draft failed only the isolated-part gate."""
+    findings = [item for item in feedback if item.get("location") != "draft"]
+    if len(findings) != 1 or findings[0].get("location") != "validation":
+        return {}
+    finding = findings[0]
+    prefix = "设计方案缺少可落实内容："
+    issue = finding.get("issue", "")
+    if not issue.startswith(prefix):
+        return {}
+    owners = {ref: name for name, module in modules.items() for ref in module["component_refs"]}
+    locations = {}
+    for problem in issue.removeprefix(prefix).split("；"):
+        if not problem.endswith(ISOLATED_PART) or (ref := problem.removesuffix(ISOLATED_PART)) not in owners:
+            return {}
+        locations.setdefault(owners[ref], []).append({**finding, "location": owners[ref], "issue": problem})
+    return locations
+
+
 def _read_proposal_outline(directory: Path | None, required: dict) -> ProposalOutline | None:
     if directory is None:
         return None
@@ -770,6 +797,8 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
     coverage_locations = {f"coverage:{identifier}" for identifier in required}
     source_locations = {f"material:{part['lcsc_part']}" for part in prior_parts.values()} if materials is not None else set()
     localized = findings_by_location(feedback, set(prior_modules) | coverage_locations | source_locations)
+    isolated_feedback = _isolated_part_feedback(feedback, prior_modules) if materials is not None else {}
+    localized = localized or isolated_feedback
     module_feedback = {name: items for name, items in localized.items() if name in prior_modules}
     coverage_feedback = {key: items for key, items in localized.items() if key in coverage_locations}
     source_feedback = {key.split(":", 1)[1]: items for key, items in localized.items() if key in source_locations}
@@ -815,10 +844,15 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
             return old
 
     retained = {}
+    wiring_revisions = {}
     if (module_feedback and old_outline is not None and {scope.name for scope in old_outline.modules} == prior_modules.keys()
-            and initial_outline in (None, old_outline) and not initial_chapters):
+            and initial_outline in (None, old_outline) and (not initial_chapters or isolated_feedback)):
         old = ProposalDraft.model_validate(previous)
         retained = {module.name: _retain_chapter(old, module) for module in old.modules if module.name not in module_feedback}
+        wiring_revisions = {module.name: _retain_chapter(old, module) for module in old.modules
+                            if module.name in isolated_feedback}
+        if wiring_revisions:
+            calls.notify(f"按校验结果修补 {'、'.join(wiring_revisions)} 的连接 · 沿用现有器件选型")
         if retained:
             initial_outline = old_outline
             calls.notify(f"按审核意见修订 {'、'.join(module_feedback)} · 沿用 {len(retained)} 个已完成章节")
@@ -883,6 +917,7 @@ one entry per channel or conductor. Do not include internal nets or test points 
     if len(prepared) != len(initial_chapters) or prepared.keys() - {scope.name for scope in scopes}:
         raise DesignError("方案工程章节名称必须唯一且存在于当前框架")
     prepared.update(retained)
+    prepared.update(wiring_revisions)
     shared_nets = {net.name: set(net.modules) for net in plan.shared_nets}
     source_owners = {ref: scope.name for scope in scopes for ref in scope.source_refs}
     allowed_shared = dict(shared_nets)
@@ -1121,16 +1156,18 @@ checking every assigned physical pin. Keep connector annotations and the approve
                 parts, f"{key}-pins-{j:02d}", f"{title} · 引脚与网络 {j}/{len(pin_groups)}", write_pins
             )]
         if problems := _chapter_wiring_problems(scope, components, wiring, allowed_shared,
-                                               existing_single_ends=existing_single_ends):
+                                               existing_single_ends=existing_single_ends,
+                                               require_connected=materials is not None):
             calls.notify(f"{title} · 章节连线校验 · {'；'.join(problems)}")
-            if selected.prepared_wiring is not None:
+            if selected.prepared_wiring is not None and scope.name not in wiring_revisions:
                 raise DesignError(f"{title}：{'；'.join(problems)}")
             expected = {(ref, pin["number"]) for ref, pins in imported_pins.items() for pin in pins}
 
             def validate_chapter(patch: ModuleWiring) -> None:
                 repaired = _apply_wiring_patch(wiring, patch)
                 violations = _chapter_wiring_problems(scope, components, [repaired], allowed_shared,
-                                                      existing_single_ends=existing_single_ends)
+                                                      existing_single_ends=existing_single_ends,
+                                                      require_connected=materials is not None)
                 foreign = {pin.ref for net in repaired.critical_connections for pin in net.endpoints} - set(refs)
                 foreign.update(pin.ref for pin in [*repaired.intentional_no_connects, *repaired.controller_pins,
                                                    *repaired.interface_pins] if pin.ref not in refs)
