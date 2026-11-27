@@ -22,7 +22,7 @@ from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
 from .materials import MaterialLibrary
-from .proposal_batches import ProposalChapter, ProposalOutline, draft_proposal
+from .proposal_batches import PUBLISHED_PIN_GUIDANCE, ProposalChapter, ProposalOutline, draft_proposal
 from .requirement_batches import draft_requirements
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
@@ -584,6 +584,7 @@ def write_design_proposal(state: State) -> dict:
             "source_netlist_xml": source_netlist.read_text(encoding="utf-8-sig") if source_netlist else None,
             "source_netlist_file": proposal_artifacts.get("source_netlist"),
             "source_schematics": {file.as_posix(): page.source for file, page in source_snapshot.files.items()},
+            "verified_pin_notes": PUBLISHED_PIN_GUIDANCE,
         }
 
         def render_proposal(candidate: ProposalDraft, path: Path) -> str:

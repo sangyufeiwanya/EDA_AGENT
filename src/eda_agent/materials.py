@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Lock
 from time import sleep
 from uuid import uuid4
+from random import uniform
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
 
@@ -32,6 +33,11 @@ _RETRYABLE_EXPORT = re.compile(
     re.IGNORECASE,
 )
 _EXPORT_ACCESS_DENIED = re.compile(rb"HTTP Error (?:401|403)\b", re.IGNORECASE)
+# EasyEDA occasionally answers with a dead TLS edge or throttles bursts; imports are cheap
+# compared with draft/review turns, so wait out transient failures instead of ending a round.
+_EXPORT_ATTEMPTS = 5
+_EXPORT_RETRY_DELAYS = (2, 5, 10, 20)
+_EXPORT_GATE = Lock()
 
 # ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
 STM32F103C8_PIN_NAMES = """
@@ -203,7 +209,7 @@ class MaterialLibrary:
             cached = self._copy_schematic_cache(code, base, transcript)
             if cached and runtime:
                 runtime.event("tool_result", f"导入立创器件 {code} · 复用校验通过的导出缓存", f"reports/{log.name}")
-            attempts = () if cached else range(1, 4)
+            attempts = () if cached else range(1, _EXPORT_ATTEMPTS + 1)
             for attempt in attempts:
                 if runtime:
                     runtime.wait_if_paused()
@@ -211,8 +217,9 @@ class MaterialLibrary:
                 # An aborted export may have already written this code's symbol. Refresh it together with its footprint.
                 args = [*command, "--overwrite"] if symbol_path.is_file() else command
                 try:
-                    result = subprocess.run(args, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                            timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                    with _EXPORT_GATE:
+                        result = subprocess.run(args, cwd=self.output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                timeout=120, check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                     data, status = result.stdout, f"退出码 {result.returncode}"
                     success = result.returncode == 0
                     retryable = bool(_RETRYABLE_EXPORT.search(data))
@@ -220,14 +227,14 @@ class MaterialLibrary:
                     data, status, success, retryable = error.output or b"", "执行超时", False, True
                 transcript.write(f"\n[Attempt {attempt}: {status}]\n".encode("utf-8") + data)
                 transcript.flush()
-                retry = not success and retryable and attempt < 3
+                retry = not success and retryable and attempt < _EXPORT_ATTEMPTS
                 if runtime:
                     runtime.event("tool_result", f"导入立创器件 {code} · {status}{'，将重试' if retry else ''}",
                                   data.decode("utf-8", errors="replace"))
                 if success:
                     break
                 if retry:
-                    sleep(attempt)
+                    sleep(_EXPORT_RETRY_DELAYS[attempt - 1] + uniform(0, 1))
                     continue
                 if denied := _EXPORT_ACCESS_DENIED.search(data):
                     raise MaterialSourceUnavailable(f"EasyEDA 拒绝访问（{denied[0].decode('ascii')}）")

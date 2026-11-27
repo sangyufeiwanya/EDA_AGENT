@@ -109,3 +109,29 @@ class ProposalCompletenessTests(TestCase):
                 verify_planned_connectivity(analysis, Path("unused.xml"))
             xml.find(".//node[@pin='2']").set("pintype", "passive+no_connect")
             verify_planned_connectivity(analysis, Path("unused.xml"))
+
+
+class ProposalFindingLocationTests(TestCase):
+    def test_findings_resolve_through_chapters_designators_nets_and_rows(self):
+        from eda_agent.proposal_batches import proposal_finding_locations
+
+        previous = {
+            "modules": [{"name": "同步ADC CH01–08", "component_refs": ["U3", "R422"]},
+                        {"name": "24 V电源与保护", "component_refs": ["U111"]}],
+            "components": [{"ref": "U3", "lcsc_part": "C1543171"}, {"ref": "U111", "lcsc_part": "C44377"},
+                           {"ref": "R422", "lcsc_part": "C25804"}],
+            "critical_connections": [{"name": "ADC1_AIN1P", "endpoints": [{"ref": "U3", "pin": "49"}]}],
+        }
+        coverage, sources = {"coverage:REQ-15"}, {"material:C22790"}
+
+        def locate(location):
+            return proposal_finding_locations([{"location": location, "issue": "x", "correction": "y"}],
+                                              previous, coverage, sources)
+
+        self.assertEqual(set(locate("同步ADC CH01–08、24 V电源与保护")), {"同步ADC CH01–08", "24 V电源与保护"})
+        self.assertEqual(set(locate("U111（TPS54360DDAR，表3-1 U111 行“管脚”栏）")), {"24 V电源与保护"})
+        self.assertEqual(set(locate("关键网络 ADC1_AIN1P（U3.49、R422.2）")), {"同步ADC CH01–08"})
+        self.assertEqual(set(locate("coverage:REQ-15；24 V电源与保护（REQ-18）")),
+                         {"coverage:REQ-15", "24 V电源与保护"})
+        self.assertEqual(set(locate("material:C22790 的厂家资料链接")), {"material:C22790"})
+        self.assertEqual(locate("整体文档的文字风格"), {})

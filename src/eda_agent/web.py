@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -307,6 +308,7 @@ class Job:
             self.completed.set()
         self.events: list[dict] = []
         self.seq = 0
+        self.store_error = ""
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
 
@@ -339,8 +341,17 @@ class Job:
                           ("id", "project", "external", "created", "started", "finished", "status", "stage",
                            "stage_key", "log_stages", "retry_stage", "resume_document", "parent_run", "failed_stage",
                            "reason", "summary")}
-                self.store.save({**record, "output": str(self.output),
-                                 "request": self.request.record() if self.request else None})
+                try:
+                    self.store.save({**record, "output": str(self.output),
+                                     "request": self.request.record() if self.request else None})
+                except sqlite3.OperationalError as error:
+                    self._report_store_error(error)
+
+    def _report_store_error(self, error: Exception) -> None:
+        message = f"{type(error).__name__}: {error}"
+        if message != self.store_error:
+            self.store_error = message
+            print(f"EDA Agent: 运行历史暂时无法写入，工作流继续：{message}", file=sys.stderr, flush=True)
 
     def add_event(self, message: str, *, kind: str = "progress", detail: str | None = None) -> None:
         text = " ".join(redact_log(str(message)).split())
@@ -359,11 +370,15 @@ class Job:
             if detail:
                 event["detail"] = detail
             if self.store:
-                self.store.add_event(self.id, event)
-            else:
-                self.events.append(event)
-                if len(self.events) > MAX_EVENTS:
-                    del self.events[:len(self.events) - MAX_EVENTS]
+                try:
+                    self.store.add_event(self.id, event)
+                    return
+                except sqlite3.OperationalError as error:
+                    # Losing run history must not abort hours of design work.
+                    self._report_store_error(error)
+            self.events.append(event)
+            if len(self.events) > MAX_EVENTS:
+                del self.events[:len(self.events) - MAX_EVENTS]
 
     def log_detail(self, kind: str, message: str, detail: str | None) -> None:
         self.add_event(message, kind=kind, detail=detail)
@@ -380,7 +395,11 @@ class Job:
     def enter_stage(self, name: str, state: State) -> None:
         self.set_stage(name)
         if self.store:
-            self.store.capture(self.id, name, capture_state(state), self.output)
+            try:
+                self.store.capture(self.id, name, capture_state(state), self.output)
+            except (sqlite3.OperationalError, OSError) as error:
+                self._report_store_error(error)
+                self.add_event("阶段检查点保存失败，继续运行", detail=f"{type(error).__name__}: {error}")
             with self.lock:
                 if name not in self.retry_stages:
                     self.retry_stages.append(name)
@@ -909,6 +928,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                         updated = self.manager.control(job.id, _text(payload, "action"))
                     else:
                         updated = self.manager.retry(job.id, _text(payload, "stage"),
+                                                     resume=payload.get("resume") is True,
                                                      requirements_candidate=payload.get("requirements_candidate"),
                                                      proposal_framework=payload.get("proposal_framework"),
                                                      proposal_chapters=payload.get("proposal_chapters"),

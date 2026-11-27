@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -35,12 +36,17 @@ def history_owner(path: Path):
 
 
 class RunStore:
+    LOCK_RETRIES = 6
+
     def __init__(self, path: Path | None):
         self.lock = threading.RLock()
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path if path is not None else ":memory:", check_same_thread=False)
+        self.db = sqlite3.connect(path if path is not None else ":memory:", timeout=60, check_same_thread=False)
         self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 60000;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY,
@@ -76,24 +82,38 @@ class RunStore:
         with self.lock:
             self.db.close()
 
+    def _write(self, action):
+        """Run one transaction, retrying when another process briefly locks the database."""
+        delay = 0.25
+        for attempt in range(self.LOCK_RETRIES):
+            try:
+                with self.db:
+                    return action()
+            except sqlite3.OperationalError as error:
+                message = str(error).lower()
+                if attempt == self.LOCK_RETRIES - 1 or ("locked" not in message and "busy" not in message):
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 4)
+
     def save(self, record: dict) -> None:
-        with self.lock, self.db:
-            self.db.execute("""INSERT INTO runs VALUES (?, ?, ?)
+        with self.lock:
+            self._write(lambda: self.db.execute("""INSERT INTO runs VALUES (?, ?, ?)
                                ON CONFLICT(id) DO UPDATE SET record=excluded.record""",
-                            (record["id"], record["created"], _json(record)))
+                            (record["id"], record["created"], _json(record))))
 
     def load(self) -> list[dict]:
         with self.lock:
             return [json.loads(record) for record, in self.db.execute("SELECT record FROM runs ORDER BY created DESC")]
 
     def delete(self, run_id: str) -> None:
-        with self.lock, self.db:
-            self.db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        with self.lock:
+            self._write(lambda: self.db.execute("DELETE FROM runs WHERE id = ?", (run_id,)))
 
     def add_event(self, run_id: str, event: dict) -> None:
-        with self.lock, self.db:
-            self.db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
-                            (run_id, event["seq"], event["stage"], event["kind"], _json(event)))
+        with self.lock:
+            self._write(lambda: self.db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                            (run_id, event["seq"], event["stage"], event["kind"], _json(event))))
 
     def last_sequence(self, run_id: str) -> int:
         with self.lock:
@@ -115,11 +135,15 @@ class RunStore:
 
     def capture(self, run_id: str, stage: str, state: dict, output: Path) -> None:
         manifest = {}
-        with self.lock, self.db:
+
+        def write() -> None:
             if state.get("project_initialized"):
                 self._capture_files(run_id, output, output, manifest)
             self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
                             (run_id, stage, _json(state), _json(manifest)))
+
+        with self.lock:
+            self._write(write)
 
     def stages(self, run_id: str) -> list[str]:
         with self.lock:
@@ -136,7 +160,7 @@ class RunStore:
             self.db.execute("INSERT OR IGNORE INTO contents VALUES (?, ?, ?)", (run_id, digest, content))
 
     def copy_checkpoint(self, source: str, target: str, stage: str, *, resume_from: Path | None = None) -> None:
-        with self.lock, self.db:
+        def write() -> None:
             state, manifest = self._checkpoint(source, stage)
             for digest in set(manifest.values()):
                 self.db.execute("""INSERT INTO contents
@@ -145,6 +169,9 @@ class RunStore:
                 folder = resume_from / "reports" / stage.removeprefix("write_")
                 self._capture_files(target, folder, resume_from, manifest)
             self.db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, ?)", (target, stage, _json(state), _json(manifest)))
+
+        with self.lock:
+            self._write(write)
 
     def restore(self, run_id: str, stage: str, output: Path) -> dict:
         with self.lock:
@@ -182,6 +209,7 @@ def _project_files(output: Path):
         )]
         for name in files:
             path = folder / name
-            if (not name.startswith(".") and not name.endswith((".lck", ".tmp", ".kicad_prl"))
+            # AI and tool transcripts dominate checkpoint size and are regenerated on demand.
+            if (not name.startswith(".") and not name.endswith((".lck", ".tmp", ".kicad_prl", ".log"))
                     and path != output / "summary.json" and not path.is_symlink()):
                 yield path

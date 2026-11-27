@@ -20,8 +20,8 @@ from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence
 from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
 from eda_agent.proposal_batches import (ModuleScope, ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline,
                                         _apply_wiring_patch, _chapter_wiring_problems, _complete_manufacturer_evidence,
-                                        _power_pin_problems, _select_module, _static_proposal_feedback, _verify_module_selection,
-                                        _without_sibling_pins, draft_proposal)
+                                        _component_registry, _power_pin_problems, _select_module, _static_proposal_feedback,
+                                        _verify_module_selection, _without_sibling_pins, draft_proposal)
 from eda_agent.requirement_batches import RequirementOutline, draft_requirements
 from eda_agent.run_runtime import RunRuntime, current_runtime
 from eda_agent.spec import AgentError, AgentOutputLimit, AgentUnavailable, DesignError, MaterialSourceUnavailable
@@ -299,6 +299,40 @@ class DocumentBatchTests(unittest.TestCase):
                                                   compose=lambda *_: draft, sections=lambda _: sections, max_rounds=1)
             self.assertEqual(approved, draft)
         self.assertCountEqual(started, ["section-01", "section-02", "section-02", "consistency"])
+
+    def test_review_reuses_approved_segments_with_unchanged_text(self):
+        draft = RequirementsDraft(purpose="采样", overview="概述", open_questions=[], items=[
+            {"category": "功能需求", "name": "通道", "target": "16 路", "verification": "检查"},
+        ])
+        chunks = ["A" * 3100, "B" * 3100]
+        sections = [WordSection("章节", 1, tuple(chunks))]
+        started = []
+        finding = {"location": "章节", "issue": "A 段需补测点", "correction": "补测点"}
+
+        def respond(_agent, _prompt, model, **options):
+            called = options["response_file"].stem
+            started.append(called)
+            if called == "section-01":
+                return model(verdict="revise", findings=[finding])
+            return model(verdict="approved", findings=[])
+
+        def render(_draft, path):
+            text = "\n".join(chunks)
+            path.write_text(text, encoding="utf-8")
+            return text
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                approved, _, _ = draft_and_review(root, "design_requirements.md", RequirementsDraft,
+                                                  author=self.backend, reviewer=self.backend, draft_instructions="draft",
+                                                  review_criteria="review", context={}, render=render,
+                                                  compose=lambda *_: draft, sections=lambda _: sections, max_rounds=2)
+            self.assertIsNone(approved)
+            self.assertEqual(list(json.loads((root / "reports" / "design_requirements" / "review-cache.json")
+                                             .read_text(encoding="utf-8")).values()),
+                             [{"reviewed": True}])
+        self.assertCountEqual(started, ["section-01", "section-02", "section-01"])
 
     def test_long_review_divides_a_failing_batch_and_checks_cross_section_findings(self):
         draft = RequirementsDraft(purpose="采样", overview="说明", open_questions=[], items=[
@@ -819,6 +853,8 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertFalse(agent.read_workspace)
                 self.assertEqual(list(data["assigned_requirement"]), ["REQ-01"])
                 self.assertEqual([module["name"] for module in data["implemented_modules"]], ["电源"])
+                self.assertEqual(data["registered_parts"]["distinct_orders"], [
+                    {"value": "1k", "lcsc_part": "C100", "mpn": "R", "package": "", "refs": 2}])
                 return model(design="修订的电源设计", verification="核对", status="addressed", module_names=["电源"])
             self.assertEqual(name, "ProposalSynthesis")
             return model(**overview)
@@ -845,6 +881,8 @@ class DocumentBatchTests(unittest.TestCase):
                 payload = json.loads(prompt.rsplit("\n\n", 1)[1])
                 self.assertEqual(payload["revision_feedback"], [followup])
                 self.assertEqual([module["name"] for module in payload["implemented_modules"]], ["通信"])
+                self.assertEqual(payload["registered_parts"]["part_count"], 2)
+                self.assertFalse(payload["registered_parts"]["all_have_lcsc_and_manufacturer_evidence"])
                 return model(design="通信", verification="回环验证", status="addressed", module_names=["通信"])
 
             with patch("eda_agent.document_review.run_structured", side_effect=revise_coverage) as invoke:
@@ -863,6 +901,119 @@ class DocumentBatchTests(unittest.TestCase):
         self.assertEqual(revised.critical_connections, old.critical_connections)
         self.assertEqual(revised.coverage[1], old.coverage[1])
         self.assertEqual(revised.coverage[0].design, "修订的电源设计")
+
+    def test_each_chapter_receives_its_findings_when_none_is_retained(self):
+        outline = ProposalOutline(summary="双模块", modules=[
+            {"name": name, "scope": "接口", "requirement_ids": [identifier]}
+            for name, identifier in (("电源", "REQ-01"), ("通信", "REQ-02"))
+        ], shared_nets=[{"name": "SUPPLY", "purpose": "供电", "modules": ["电源", "通信"]}])
+        overview = dict(summary="双模块", block_diagram=["电源 → 通信"], power_tree=["电源"],
+                        power_sequence="序列", power_circuit="稳压", grounding="参考", pcb_layout="分区",
+                        environment="室内", ancillary_design=dict.fromkeys((
+                            "reliability", "emc", "testability", "manufacturability", "maintainability", "safety", "cost"
+                        ), "说明"))
+        old = ProposalDraft(**overview, components=[
+            {"ref": "R1", "part": "R", "value": "1k", "lcsc_part": "C100", "reason": "电源"},
+            {"ref": "R2", "part": "R", "value": "1k", "lcsc_part": "C100", "reason": "通信"},
+        ], modules=[{"name": "电源", "component_refs": ["R1"], "circuit": "旧电源"},
+                    {"name": "通信", "component_refs": ["R2"], "circuit": "旧通信"}],
+            critical_connections=[{"name": "SUPPLY", "purpose": "供电", "endpoints": [
+                {"ref": "R1", "pin": "1"}, {"ref": "R2", "pin": "1"},
+            ]}], controller_pins=[], interface_pins=[], coverage=[
+                {"requirement_id": identifier, "design": name, "verification": "核对", "module_names": [name]}
+                for name, identifier in (("电源", "REQ-01"), ("通信", "REQ-02"))
+            ])
+        power = {"location": "电源", "issue": "电源需要补充热计算", "correction": "补算"}
+        comm = {"location": "通信", "issue": "通信需要补充回环", "correction": "补回环"}
+        context = {"layout_only": False, "approved_requirement_items": {"REQ-01": {"name": "电源"},
+                                                                       "REQ-02": {"name": "通信"}},
+                   "previous_draft": old.model_dump(mode="json"), "revision_feedback": [power, comm]}
+        seen = {}
+
+        def respond(_agent, prompt, model, **_):
+            data = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if model.__name__ == "ProposalOutline":
+                return model(**outline.model_dump(mode="json"))
+            if model.__name__ == "DraftModuleSelection":
+                name = data["assigned_module"]["name"]
+                seen[name] = data["revision_feedback"]
+                return model(circuit="修订章节", components=[old.components[0 if name == "电源" else 1]])
+            if model.__name__ == "WiringDraft":
+                ref = "R1" if data["assigned_module"]["name"] == "电源" else "R2"
+                return model(critical_connections=[{"name": "SUPPLY", "purpose": "供电",
+                                                    "endpoints": [{"ref": ref, "pin": "1"}]}],
+                             intentional_no_connects=[], controller_pins=[], interface_pins=[])
+            if model.__name__ == "CoverageBatch":
+                return model(coverage=old.coverage)
+            if model.__name__ == "CoverageContent":
+                return model(design="修订", verification="核对", status="addressed", module_names=["电源"])
+            return model(**overview)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root / "round-01", root / "round-02"
+            for path in (first, second):
+                path.mkdir()
+            (first / "chapter-draft.json").write_text(json.dumps({"framework": outline.model_dump(mode="json"),
+                                                     "approved_requirements": context["approved_requirement_items"]}),
+                                                     encoding="utf-8")
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                draft_proposal(DocumentRound(root, second, "次轮", None, False, previous_draft_directory=first),
+                               self.backend, "draft", context)
+        self.assertEqual(seen, {"电源": [power], "通信": [comm]})
+
+    def test_overview_findings_rewrite_only_the_summary_sections(self):
+        outline = ProposalOutline(summary="双模块", modules=[
+            {"name": name, "scope": "接口", "requirement_ids": [identifier]}
+            for name, identifier in (("电源", "REQ-01"), ("通信", "REQ-02"))
+        ], shared_nets=[{"name": "SUPPLY", "purpose": "供电", "modules": ["电源", "通信"]}])
+        overview = dict(summary="旧概述", block_diagram=["电源 → 通信"], power_tree=["电源"],
+                        power_sequence="序列", power_circuit="稳压", grounding="参考", pcb_layout="分区",
+                        environment="室内", ancillary_design=dict.fromkeys((
+                            "reliability", "emc", "testability", "manufacturability", "maintainability", "safety", "cost"
+                        ), "说明"))
+        old = ProposalDraft(**overview, components=[
+            {"ref": "R1", "part": "R", "value": "1k", "lcsc_part": "C100", "reason": "电源"},
+            {"ref": "R2", "part": "R", "value": "1k", "lcsc_part": "C100", "reason": "通信"},
+        ], modules=[{"name": "电源", "component_refs": ["R1"], "circuit": "旧电源"},
+                    {"name": "通信", "component_refs": ["R2"], "circuit": "已完成通信"}],
+            critical_connections=[{"name": "SUPPLY", "purpose": "供电", "endpoints": [
+                {"ref": "R1", "pin": "1"}, {"ref": "R2", "pin": "1"},
+            ]}], controller_pins=[], interface_pins=[], coverage=[
+                {"requirement_id": identifier, "design": name, "verification": "核对", "module_names": [name]}
+                for name, identifier in (("电源", "REQ-01"), ("通信", "REQ-02"))
+            ])
+        finding = {"location": "设计概述、电路板功能框图", "issue": "概述称回读通道尚未接入，与正文矛盾",
+                   "correction": "按正文更新概述与框图"}
+        context = {"layout_only": False, "approved_requirement_items": {"REQ-01": {"name": "电源"},
+                                                                       "REQ-02": {"name": "通信"}},
+                   "previous_draft": old.model_dump(mode="json"), "revision_feedback": [finding]}
+        started = []
+
+        def respond(_agent, prompt, model, **_):
+            started.append(model.__name__)
+            self.assertEqual(model.__name__, "ProposalSynthesis")
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertEqual(payload["revision_feedback"], [finding])
+            self.assertEqual(list(payload["module_digest"]), ["电源", "通信"])
+            return model(**{**overview, "summary": "按正文更新的概述"})
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root / "round-01", root / "round-02"
+            for path in (first, second):
+                path.mkdir()
+            (first / "chapter-draft.json").write_text(json.dumps({"framework": outline.model_dump(mode="json"),
+                                                     "approved_requirements": context["approved_requirement_items"]}),
+                                                     encoding="utf-8")
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                revised = draft_proposal(DocumentRound(root, second, "次轮", None, False, previous_draft_directory=first),
+                                         self.backend, "draft", context)
+        self.assertEqual(started, ["ProposalSynthesis"])
+        self.assertEqual(revised.summary, "按正文更新的概述")
+        self.assertEqual(revised.coverage, old.coverage)
+        self.assertEqual(revised.modules, old.modules)
+        self.assertEqual(revised.critical_connections, old.critical_connections)
 
     def test_module_selection_limit_uses_numbered_bom_batches_on_resume(self):
         refs = [f"R{i}" for i in range(1, 7)]
@@ -894,6 +1045,30 @@ class DocumentBatchTests(unittest.TestCase):
                 self.assertEqual(_select_module(resumed, self.backend, "draft", {}, "module-01-parts", "元件选型"),
                                  selected)
             invoke.assert_not_called()
+
+    def test_malformed_designator_is_corrected_without_dropping_the_module(self):
+        attempts = []
+
+        def respond(_backend, prompt, model, **kwargs):
+            attempts.append(model.__name__)
+            if model.__name__ != "DraftModuleSelection":
+                raise AssertionError(model.__name__)
+            ref = "U8、U19" if len(attempts) == 1 else "U8"
+            return model(circuit="电路", components=[
+                {"ref": ref, "part": "运放", "value": "OPA", "lcsc_part": "C100", "reason": "放大"}])
+
+        def validate_refs(refs):
+            if any("、" in ref for ref in refs):
+                raise DesignError(f"元件选型 的器件位号 {refs[0]} 格式无效")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            calls = DocumentRound(root, root, "文档第 1/1 轮", None, False)
+            with patch("eda_agent.document_review.run_structured", side_effect=respond):
+                selected = _select_module(calls, self.backend, "draft", {}, "module-01-parts", "元件选型",
+                                          validate_refs=validate_refs)
+        self.assertEqual(attempts, ["DraftModuleSelection", "DraftModuleSelection"])
+        self.assertEqual([part.ref for part in selected.components], ["U8"])
 
     def test_component_schema_repair_keeps_completed_rows_and_resumes_only_the_bad_row(self):
         rows = []
@@ -990,6 +1165,78 @@ class DocumentBatchTests(unittest.TestCase):
             update={"name": "CAN_H", "single_endpoint_reason": None})]})
         merged = _apply_wiring_patch([draft], patch)
         self.assertEqual(_chapter_wiring_problems(scope, parts, [merged], {}, require_connected=True), [])
+
+    def test_strict_chapter_check_requires_shared_endpoints_and_real_counterparts(self):
+        scope = ModuleScope(name="前端", scope="通道", requirement_ids=["REQ-01"])
+        parts = [ComponentSelection(ref=ref, part=ref, value="part", lcsc_part="C100", reason="接线")
+                 for ref in ("U1", "R1", "U2")]
+        draft = ModuleWiring(critical_connections=[
+            {"name": "A2", "purpose": "跨章", "endpoints": [{"ref": "U1", "pin": "1"}]},
+            {"name": "内部", "purpose": "片段", "endpoints": [{"ref": "U1", "pin": "2"}],
+             "single_endpoint_reason": "另一分段稍后提供"},
+            {"name": "A1", "purpose": "跨章", "endpoints": [{"ref": "R1", "pin": "1"}, {"ref": "U2", "pin": "1"}]},
+        ], intentional_no_connects=[], controller_pins=[], interface_pins=[])
+        shared = {"A1": {"前端", "ADC"}, "A2": {"前端", "ADC"}}
+        self.assertEqual(_chapter_wiring_problems(scope, parts, [draft], shared), [])
+        self.assertEqual(_chapter_wiring_problems(scope, parts, [draft], shared, require_endpoints=True,
+                                                 required_shared=["A1", "A2", "A3"]), [
+            "内部 仅连接 U1.2，缺少实际连接或单端点依据",
+            "缺少跨模块网络 A3，本章必须保留其物理端点并使用批准的准确网名",
+        ])
+        wiring = ModuleWiring(critical_connections=[
+            {"name": "DOUT", "purpose": "串行", "endpoints": [
+                {"ref": "R1", "pin": "1"}, {"ref": "R1", "pin": "2"}, {"ref": "U1", "pin": "1"}]},
+        ], intentional_no_connects=[], controller_pins=[], interface_pins=[])
+        self.assertEqual(_chapter_wiring_problems(scope, parts, [wiring], {}, two_pin_refs=["R1"]),
+                         ["R1 的两个引脚同在 DOUT，串联器件被旁路"])
+
+    def test_replayed_round_feeds_its_error_into_the_next_draft_attempt(self):
+        seen = []
+
+        def compose(calls, author, instructions, context):
+            seen.append([item["issue"] for item in context["revision_feedback"]])
+            raise DesignError("另一个章节数据缺失")
+
+        def render(draft, path):
+            raise AssertionError("an incomplete draft is never rendered")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            approved, report, _ = draft_and_review(root, "design_requirements.md", RequirementsDraft,
+                                                    author=self.backend, reviewer=self.backend, draft_instructions="draft",
+                                                    review_criteria="review", context={}, render=render, compose=compose,
+                                                    max_rounds=2, autonomous=True)
+            self.assertIsNone(approved)
+            self.assertEqual(json.loads((root / report).read_text(encoding="utf-8"))["status"], "failed")
+        self.assertEqual(seen, [[], ["另一个章节数据缺失"]])
+
+    def test_unimplemented_segment_still_locates_blocked_coverage_rows(self):
+        issue = "设计方案缺少可落实内容：REQ-01 16 路同步采集 缺少实际实施模块；REQ-12 未落实：已说明测试点"
+        findings = [{"location": "validation", "issue": issue, "correction": "修正"}]
+        coverage = [{"requirement_id": "REQ-12", "design": "已说明测试点", "status": "blocked"}]
+        self.assertEqual(_static_proposal_feedback(findings, {}, coverage), {
+            "coverage:REQ-12": [{"location": "coverage:REQ-12", "issue": "REQ-12 未落实：已说明测试点",
+                                 "correction": "修正"}],
+        })
+
+    def test_component_registry_reports_confirmed_orders_for_material_rows(self):
+        evidence = ManufacturerEvidence(datasheet_url="https://www.ti.com/lit/ds/symlink/ads8588s.pdf",
+                                        package="LQFP-64", ratings_reference="§6", pinout_reference="§6",
+                                        package_reference="§7")
+        parts = [
+            ComponentSelection(ref="R1", part="RC0603", value="47kΩ", lcsc_part="C25833", reason="跨阻",
+                               evidence=evidence),
+            ComponentSelection(ref="R2", part="RC0603", value="47kΩ", lcsc_part="C25833", reason="跨阻",
+                               evidence=evidence),
+            ComponentSelection(ref="C1", part="CC0603", value="100nF", lcsc_part="C1591", reason="去耦"),
+        ]
+        registry = _component_registry(parts)
+        self.assertEqual(registry["part_count"], 3)
+        self.assertFalse(registry["all_have_lcsc_and_manufacturer_evidence"])
+        self.assertEqual(registry["distinct_orders"], [
+            {"value": "47kΩ", "lcsc_part": "C25833", "mpn": "RC0603", "package": "LQFP-64", "refs": 2},
+            {"value": "100nF", "lcsc_part": "C1591", "mpn": "CC0603", "package": "", "refs": 1},
+        ])
 
     def test_material_service_unavailable_does_not_trigger_reselection(self):
         selection = ModuleSelection(circuit="电路", components=[

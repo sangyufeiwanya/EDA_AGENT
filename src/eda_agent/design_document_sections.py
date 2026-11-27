@@ -1,3 +1,4 @@
+from collections import Counter
 from typing import Literal
 
 from pydantic import Field
@@ -75,7 +76,12 @@ If revision_feedback is supplied, address it within the drafting step and assign
 PROPOSAL_CRITERIA = """
 Compare the proposal against the original task, approved requirements, source netlist when present and the
 actual imported part data shown in the selection table. Use public web tools to independently check
-the claimed manufacturer source, exact package, ratings, pinout, dimensions, and LCSC identity. An imported
+the claimed manufacturer source, orderable identity, exact package and pinout for every part. Verify
+numeric body dimensions and recommended land patterns only where the footprint is footprint-critical:
+integrated circuits, connectors, crystals, transformers, power magnetics and modules, and any part whose
+stated footprint differs from its series package. For catalogue passives with a standard package, the
+manufacturer series datasheet plus the recorded package, value and voltage rating is sufficient evidence;
+do not demand per-row body dimensions or land numbers for every passive. An imported
 model alone does not verify those facts. For a distributor-hosted datasheet PDF, verify the manufacturer
 and the covered ordering series in the document. Check complete REQ coverage, appropriate applicability decisions,
 feasible topology, calculations, power/ground, layout constraints and a measurable
@@ -187,6 +193,11 @@ def _part_completeness(draft: ProposalDraft, analysis: CircuitAnalysis, *, new_d
         if (len(net.endpoints) == 1 and net.endpoints[0].ref in managed_parts and not net.single_endpoint_reason):
             pin = net.endpoints[0]
             problems.append(f"{net.name} 仅连接 {pin.ref}.{pin.pin}，必须提供实际连接或说明保留单端点的依据")
+    two_pin = {part.ref for part in analysis.components if len(part.pins) == 2}
+    for net in draft.critical_connections:
+        for ref, count in Counter(pin.ref for pin in net.endpoints).items():
+            if count > 1 and ref in two_pin:
+                problems.append(f"{ref} 的两个引脚同在网络 {net.name}，串联器件被旁路")
 
     pins_by_net: dict[tuple[str, str], set[str]] = {}
     missing_pins = set()

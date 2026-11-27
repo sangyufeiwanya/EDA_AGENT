@@ -20,10 +20,10 @@ from .design_plan import (ComponentSelection, CriticalConnection, IntentionalNoC
                           ModuleCircuit, PlanRecord, Text,
                           import_selected_part)
 from .document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, check_framework_length, compact_drafting_agent,
-                              findings_by_location, synthesis_excerpt)
+                              synthesis_excerpt)
 from .materials import ImportedPart, MaterialLibrary, pin_signature
 from .schematic_analysis import imported_symbol_pins
-from .spec import AgentOutputLimit, AgentResearchLoop, DesignError, MaterialSourceUnavailable
+from .spec import AgentError, AgentOutputLimit, AgentResearchLoop, DesignError, MaterialSourceUnavailable
 
 
 class ModuleScope(PlanRecord):
@@ -396,7 +396,9 @@ def _connector_refs(refs: Sequence[str]) -> set[str]:
 def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelection],
                              batches: Sequence[ModuleWiring], shared: dict[str, set[str]], *,
                              existing_single_ends: dict[str, tuple[str, str]] | None = None,
-                             require_connected: bool = False) -> list[str]:
+                             require_connected: bool = False, require_endpoints: bool = False,
+                             required_shared: Sequence[str] = (),
+                             two_pin_refs: Sequence[str] = ()) -> list[str]:
     endpoints = {}
     annotations = set()
     explained = set()
@@ -415,13 +417,29 @@ def _chapter_wiring_problems(scope: ModuleScope, parts: Sequence[ComponentSelect
     connected = set()
     for name, pins in endpoints.items():
         refs = {ref for ref, _ in pins}
-        if len(refs) > 1 or (scope.name in shared.get(name, ()) and len(shared[name]) > 1):
+        shared_between_chapters = scope.name in shared.get(name, ()) and len(shared[name]) > 1
+        if len(refs) > 1 or shared_between_chapters:
             connected.update(refs)
-        if len(pins) == 1 and name not in shared and name not in explained:
-            ref, pin = next(iter(pins))
-            if existing_single_ends and existing_single_ends.get(name) == (ref, pin):
-                continue
+        if len(pins) != 1:
+            continue
+        ref, pin = next(iter(pins))
+        if existing_single_ends and existing_single_ends.get(name) == (ref, pin):
+            continue
+        if shared_between_chapters:
+            continue
+        # A drafting note is not an electrical counterpart: a one-pin net is only valid when the
+        # remaining endpoints are declared in another chapter.
+        if name not in shared and name not in explained or require_endpoints:
             problems.append(f"{name} 仅连接 {ref}.{pin}，缺少实际连接或单端点依据")
+    for name in required_shared:
+        if name not in endpoints:
+            problems.append(f"缺少跨模块网络 {name}，本章必须保留其物理端点并使用批准的准确网名")
+    two_pin = set(two_pin_refs)
+    if two_pin:
+        for name, pins in endpoints.items():
+            for ref, count in Counter(ref for ref, _ in pins).items():
+                if count > 1 and ref in two_pin:
+                    problems.append(f"{ref} 的两个引脚同在 {name}，串联器件被旁路")
     if require_connected:
         problems.extend(part.ref + ISOLATED_PART for part in parts if part.ref not in connected)
     return problems
@@ -518,8 +536,20 @@ def _select_module(calls: DocumentRound, author: AgentBackend, instructions: str
             validate_refs(refs)
 
     try:
-        result = calls.call(author, DraftModuleSelection, "draft", instructions + select, context, part=key, title=title,
-                            validate=validate_selection, checkpoint_model=ModuleSelection)
+        try:
+            result = calls.call(author, DraftModuleSelection, "draft", instructions + select, context, part=key,
+                                title=title, validate=validate_selection, checkpoint_model=ModuleSelection)
+        except AgentError:
+            raise
+        except DesignError as error:
+            # One malformed designator must not discard the whole module selection; ask for a corrected copy.
+            calls.notify(f"{title} · 修正选型位号 · {error}")
+            result = calls.call(
+                author, DraftModuleSelection, "draft", instructions + select +
+                "\nCorrect the reported designator problem. Every ref must be one plain designator such as R12, C7 or "
+                "U8, and each component must list exactly one ref.\n",
+                {**context, "selection_issue": str(error)}, part=f"{key}-ref-repair",
+                title=f"{title} · 修正选型位号", validate=validate_selection, checkpoint_model=ModuleSelection)
     except AgentOutputLimit:
         calls.notify(f"{title} · 输出达到上限，改为先列位号再分批选型")
     except AgentResearchLoop:
@@ -687,7 +717,11 @@ Verify the exact orderable model, ratings, pin assignments and mechanical packag
 technical documents. Return one record of manufacturer evidence per assigned LCSC code. The verified CAD
 footprint is included to identify the package. Use a manufacturer HTTPS technical document or a direct
 manufacturer-authored PDF mirrored by LCSC. Keep the selected model and package unchanged. Use a single
-lookup for an identical model family and include the relevant sections, tables or drawings.
+lookup for an identical model family and include the relevant sections, tables or drawings. Quote the
+numbers: package_reference gives the manufacturer's body length x width x height with tolerance, lead
+pitch/span and the recommended land dimensions with their table or figure; ratings_reference gives the
+numeric limits with their table; pinout_reference lists the verified pin numbers. A package code or
+document title alone does not verify dimensions or ratings.
 """, context, part=key, title=title, checkpoint_model=PartEvidenceBatch)
         counts = Counter(row.lcsc_part for row in result.parts)
         verified = {row.lcsc_part: row.evidence for row in result.parts
@@ -702,7 +736,9 @@ lookup for an identical model family and include the relevant sections, tables o
 Verify the manufacturer's technical document for this one exact orderable part. The program assigns its
 LCSC code. Use the provided package to locate its ratings, pinout and mechanical drawing.
 Use a manufacturer HTTPS technical document or a direct manufacturer-authored PDF mirrored by LCSC.
-Catalog and distributor product pages do not satisfy the datasheet requirement.
+Catalog and distributor product pages do not satisfy the datasheet requirement. Quote numeric body
+dimensions, lead pitch/span, recommended lands, rating limits and pin numbers; a document title or
+package code alone is insufficient.
 """, single_context, part=f"part-evidence-{code.lower()}", title=f"{title} · 补写 {code}")
             save(code, source)
             verified[code] = source
@@ -732,10 +768,66 @@ def _retain_chapter(draft: ProposalDraft, module: ModuleCircuit) -> ProposalChap
     ))
 
 
+OVERVIEW_LOCATION = "synthesis"
+OVERVIEW_SECTIONS = (
+    "设计概述", "功能框图", "电源框图", "电源时序", "电源原理图", "接地设计", "PCB LAYOUT",
+    "其它设计", "环境适应性", "可靠性设计", "电磁兼容性设计", "可测试性", "可制造性", "可维护性",
+    "安全性", "成本分析", "附录", "MCU/FPGA管脚定义", "管脚定义与关键网络", "连接器定义",
+)
+
+
+def proposal_finding_locations(feedback: Sequence[dict], previous: dict, coverage_locations: set[str],
+                               source_locations: set[str]) -> dict[str, list[dict]]:
+    """Group review findings onto chapters, coverage rows and material evidence.
+
+    Reviewers often cite a table row, designator or net instead of the chapter name. Resolve those references
+    through the previous draft so a targeted revision still covers every finding, and fall back to a full
+    redraft when any finding cannot be tied to a known location.
+    """
+    modules = {module["name"]: set(module.get("component_refs") or []) for module in previous.get("modules", [])}
+    sources = {key.split(":", 1)[1] for key in source_locations}
+    ref_owner: dict[str, set[str]] = {}
+    for name, refs in modules.items():
+        for ref in refs:
+            ref_owner.setdefault(ref, set()).add(name)
+    net_owners: dict[str, set[str]] = {}
+    for net in previous.get("critical_connections", []):
+        net_name = net.get("name")
+        owners = {owner for pin in (net.get("endpoints") or []) for owner in ref_owner.get(pin.get("ref"), ())}
+        if net_name:
+            net_owners.setdefault(net_name, set()).update(owners)
+    grouped: dict[str, list[dict]] = {}
+    for finding in feedback:
+        location = finding.get("location", "")
+        if not isinstance(location, str):
+            return {}
+        targets = {name for name in modules if name and name in location}
+        if any(section in location for section in OVERVIEW_SECTIONS):
+            targets.add(OVERVIEW_LOCATION)
+        for key in coverage_locations:
+            identifier = key.split(":", 1)[1]
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(identifier)}(?![0-9])", location):
+                targets.add(key)
+        for code in sources:
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(code)}(?![0-9])", location):
+                targets.add(f"material:{code}")
+        for match in re.finditer(r"(?<![A-Za-z0-9])([A-Z]{1,3}\d{1,4})(?![0-9])", location):
+            targets.update(ref_owner.get(match.group(1), ()))
+        for name, owners in net_owners.items():
+            if name in location:
+                targets.update(owners)
+        if not targets:
+            return {}
+        for target in targets:
+            grouped.setdefault(target, []).append(finding)
+    return grouped
+
+
 def _static_proposal_feedback(feedback: Sequence[dict], modules: dict[str, dict],
                               coverage: Sequence[dict] = ()) -> dict[str, list[dict]]:
     """Match the latest static findings to records in the complete draft that caused them."""
-    if not feedback or any(item.get("location") not in {"draft", "validation"} for item in feedback):
+    feedback = [item for item in feedback if item.get("location") in {"draft", "validation"}]
+    if not feedback:
         return {}
     finding = next((item for item in reversed(feedback) if item["location"] == "validation"), None)
     if finding is None:
@@ -749,6 +841,9 @@ def _static_proposal_feedback(feedback: Sequence[dict], modules: dict[str, dict]
                      for row in coverage if row["status"] == "blocked"})
     locations = {}
     remaining = issue.removeprefix(prefix)
+    # An unimplemented functional row also reports this status problem; it disappears once the row is
+    # addressed, so it must not prevent locating the rest of the findings on their coverage rows.
+    remaining = re.sub(r"REQ-\d+ [^；]*?缺少实际实施模块(?:；|$)", "", remaining)
     while remaining:
         problem = next((text for text in problems if remaining == text or remaining.startswith(text + "；")), None)
         if problem is None:
@@ -789,6 +884,19 @@ def _save_proposal_outline(directory: Path, plan: ProposalOutline, required: dic
     (directory / "proposal-framework.json").write_text(json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _component_registry(components: Sequence[ComponentSelection]) -> dict:
+    orders: dict[tuple[str, str, str], dict] = {}
+    for part in components:
+        entry = orders.setdefault(
+            (part.value, part.lcsc_part, part.part),
+            {"value": part.value, "lcsc_part": part.lcsc_part, "mpn": part.part,
+             "package": part.evidence.package if part.evidence else "", "refs": 0})
+        entry["refs"] += 1
+    return {"part_count": len(components),
+            "all_have_lcsc_and_manufacturer_evidence": all(part.evidence is not None for part in components),
+            "distinct_orders": list(orders.values())}
+
+
 def _write_coverage_row(calls: DocumentRound, author: AgentBackend, instructions: str, context: dict,
                         identifier: str, requirement: dict, key: str, title: str) -> RequirementCoverage:
     result = calls.call(author, CoverageContent, "draft", instructions + """
@@ -797,7 +905,13 @@ Supply the implementation and verification for just the assigned requirement. Th
 Use the supplied chapter evidence and address any assigned review findings. Mark unsupported implementation
 blocked and genuine scope exclusions not_applicable. Do not propose new circuits or claim unperformed measurements.
 When current_pin_connections is supplied, use it as the current source for these pins and update any outdated
-connection claims from previous_coverage before deciding whether this requirement is addressed.
+connection claims from previous_coverage. Judge the row against the approved design and its recorded
+critical_connections, not against the current source netlist: the drawing stage implements the planned wiring
+later, so a schematic that still lacks those planned edits does not make the requirement blocked.
+registered_parts is the confirmed part registry with LCSC ordering codes, order codes, packages and
+manufacturer evidence; when it records complete registration, material-identity and procurement requirements
+are addressed, not blocked. Reserve blocked for a missing design decision or a part identity that no approved
+option resolves, and state exactly what work remains.
 """, {**context, "assigned_requirement": {identifier: requirement}}, part=key, title=title)
     return RequirementCoverage(requirement_id=identifier, **result.model_dump())
 
@@ -823,10 +937,57 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
         local_wiring = replace(local_wiring, read_workspace=False)
         targeted_research = replace(author, read_workspace=False)
     synthesis_agent = compact_drafting_agent(author, read_workspace=True)
+
+    def write_summary(outline: ProposalOutline, module_list: Sequence[ModuleCircuit],
+                      component_list: Sequence[ComponentSelection], wiring_list: Sequence[CriticalConnection],
+                      no_connect_list: Sequence[IntentionalNoConnect], controller_list: Sequence[ControllerPin],
+                      interface_list: Sequence[InterfacePin], coverage_map: dict[str, RequirementCoverage],
+                      findings: list[dict], title: str) -> ProposalSynthesis:
+        evidence = calls.synthesis_input({
+            "framework": outline.model_dump(mode="json"),
+            "approved_requirements": required,
+            "components": [row.model_dump(mode="json") for row in component_list],
+            "modules": [row.model_dump(mode="json") for row in module_list],
+            "critical_connections": [net.model_dump(mode="json") for net in wiring_list],
+            "intentional_no_connects": [pin.model_dump(mode="json") for pin in no_connect_list],
+            "controller_pins": [pin.model_dump(mode="json") for pin in controller_list],
+            "interface_pins": [pin.model_dump(mode="json") for pin in interface_list],
+            "coverage": [coverage_map[identifier].model_dump(mode="json") for identifier in required],
+        })
+        summary_context = {key: board[key] for key in ("user_task", "autonomy", "deliverables", "board_constraints",
+                                                       "engineering_acceptance") if key in board}
+        summary_context.update(framework=outline.summary,
+                               module_scopes={scope.name: scope.scope for scope in outline.modules},
+                               shared_nets=[net.model_dump() for net in outline.shared_nets])
+        if findings:
+            summary_context["revision_feedback"] = findings
+        summary_instructions = f"""
+Step 3 of 3. Write only the integrated board-level sections in Chinese, with no more than
+{PROPOSAL_SYNTHESIS_TEXT_LIMIT} characters in total. Cover the summary, functional diagram, power,
+grounding, layout, environmental and other common design topics. Base your explanation on the supplied
+module scopes and shared nets. The program retains the chapter component tables, wiring and coverage as
+written. Do not reproduce them, invent connections or imply that unperformed checks passed.
+"""
+        try:
+            return calls.call(synthesis_agent, ProposalSynthesis, "draft", summary_instructions + """
+Use module_digest and requirement_coverage as your working evidence. Use chapter_draft_file only if
+you need a specific detail, using offset and at most 30 lines. Do not read the whole file.
+""", {**summary_context, **evidence, "module_digest": {
+                module.name: synthesis_excerpt(module.circuit, 240) for module in module_list
+            }, "requirement_coverage": [{"id": identifier, "status": coverage_map[identifier].status,
+                                         "modules": coverage_map[identifier].module_names} for identifier in required]},
+                           part="synthesis", title=title)
+        except AgentOutputLimit:
+            calls.notify(f"{title} · 输出达到上限，切换为简要汇总")
+            return calls.call(inline, ProposalSynthesis, "draft", summary_instructions + """
+Use the supplied framework and module scopes. Give one short sentence or diagram line per field and no
+more than 1,200 characters overall. The module circuit text and tables will be merged unchanged.
+""", summary_context, part="synthesis-brief", title=f"{title} · 简要汇总")
+
     feedback = context.get("revision_feedback") or []
     coverage_locations = {f"coverage:{identifier}" for identifier in required}
     source_locations = {f"material:{part['lcsc_part']}" for part in prior_parts.values()} if materials is not None else set()
-    localized = findings_by_location(feedback, set(prior_modules) | coverage_locations | source_locations)
+    localized = proposal_finding_locations(feedback, previous, coverage_locations, source_locations)
     validation_feedback = _static_proposal_feedback(feedback, prior_modules, previous.get("coverage", []))
     localized = localized or validation_feedback
     isolated_feedback = {name: items for name, items in validation_feedback.items()
@@ -834,14 +995,17 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
     module_feedback = {name: items for name, items in localized.items() if name in prior_modules}
     coverage_feedback = {key: items for key, items in localized.items() if key in coverage_locations}
     source_feedback = {key.split(":", 1)[1]: items for key, items in localized.items() if key in source_locations}
+    overview_feedback = localized.get(OVERVIEW_LOCATION, [])
     old_outline = _read_proposal_outline(calls.previous_draft_directory, required) if localized else None
     if old_outline is not None:
         try:
             _validate_outline(old_outline, required, source_refs, source_nets, layout_only)
         except DesignError:
             old_outline = None
+    if overview_feedback and old_outline is None:
+        overview_feedback = []
 
-    if prior_modules and not module_feedback and (coverage_feedback or source_feedback):
+    if prior_modules and not module_feedback and (coverage_feedback or source_feedback or overview_feedback):
         old = ProposalDraft.model_validate(previous)
         if coverage_feedback and {row.requirement_id for row in old.coverage} == required.keys():
             calls.notify("按审核意见修订覆盖条款 · 沿用已完成的电路章节")
@@ -856,6 +1020,11 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
                                     "implemented_modules": [module.model_dump() for module in old.modules
                                                             if not related or module.name in related],
                                     "revision_feedback": coverage_feedback[f"coverage:{identifier}"],
+                                    "critical_connections": [net.model_dump(mode="json")
+                                                             for net in old.critical_connections],
+                                    "controller_pins": [pin.model_dump(mode="json") for pin in old.controller_pins],
+                                    "interface_pins": [pin.model_dump(mode="json") for pin in old.interface_pins],
+                                    "registered_parts": _component_registry(old.components),
                                     "current_pin_connections": _coverage_pin_evidence(row, old)}
                 return _write_coverage_row(calls, inline, instructions, revision_context, identifier,
                                            required[identifier], key, title)
@@ -871,6 +1040,12 @@ def draft_proposal(calls: DocumentRound, author: AgentBackend, instructions: str
                 import_selected_part(part, materials)
             parts = _complete_manufacturer_evidence(calls, author, old.components, materials, refresh=source_feedback)
             old = old.model_copy(update={"components": parts})
+        if overview_feedback:
+            synthesis = write_summary(old_outline, old.modules, old.components, old.critical_connections,
+                                      old.intentional_no_connects, old.controller_pins, old.interface_pins,
+                                      {row.requirement_id: row for row in old.coverage}, overview_feedback,
+                                      "按审核意见修订设计概述与框图 · 沿用已完成的电路章节")
+            old = old.model_copy(update=synthesis.model_dump())
         if {row.requirement_id for row in old.coverage} == required.keys():
             if old_outline is not None:
                 _save_proposal_outline(calls.directory, old_outline, required)
@@ -998,7 +1173,7 @@ one entry per channel or conductor. Do not include internal nets or test points 
                 prior_parts[ref] for ref in local_previous.get("component_refs", []) if ref in prior_parts
             ],
         }
-        if retained and scope.name in module_feedback:
+        if scope.name in module_feedback:
             module_context["revision_feedback"] = module_feedback[scope.name]
         scope_notes = {code: notes for code, notes in PUBLISHED_PIN_GUIDANCE.items() if code in scope.scope}
         if scope_notes:
@@ -1083,8 +1258,10 @@ Do not take a designator from another chapter. If only adjusting layout, keep ex
                           "external_ports": scope.external_ports, "layout_only": layout_only,
                           "module_part_designators": refs, "allowed_shared_nets": shared_for_module,
                           "source_nets_for_module": local_source}
-        if retained and module.name in module_feedback:
+        if module.name in module_feedback:
             wiring_context["revision_feedback"] = module_feedback[module.name]
+
+        completed: list[ModuleWiring] = []
 
         def write_pins(parts: Sequence[ComponentSelection], part: str, label: str) -> ModuleWiring:
             local_refs = {component.ref for component in parts}
@@ -1106,6 +1283,23 @@ question in missing_evidence. Put each owned external port on the exact listed n
                            "assigned_parts": [component.model_dump(exclude={"evidence"}) for component in parts],
                            "manufacturer_evidence": {code: evidence[code] for code in
                                                      dict.fromkeys(item.lcsc_part for item in parts) if code in evidence}}
+            established: dict[str, dict] = {}
+            for prior in completed:
+                for net in prior.critical_connections:
+                    row = established.setdefault(net.name, {"purpose": net.purpose, "endpoints": [],
+                                                            "endpoint_count": 0})
+                    row["endpoints"].extend(f"{pin.ref}.{pin.pin}" for pin in net.endpoints)
+                    row["endpoint_count"] += len(net.endpoints)
+            if established:
+                prompt += ("Reuse the established_chapter_nets names for every conductor that already exists in this "
+                           "chapter, including its power rails; never create a second name for the same electrical "
+                           "node.\n")
+                pin_context["established_chapter_nets"] = {
+                    name: {"purpose": row["purpose"],
+                           "endpoints": list(dict.fromkeys(row["endpoints"]))[:8],
+                           "endpoint_count": row["endpoint_count"]}
+                    for name, row in established.items()
+                }
             expected_pins = set()
             if imported_pins:
                 pinout = {component.ref: imported_pins[component.ref] for component in parts}
@@ -1161,7 +1355,8 @@ question in missing_evidence. Put each owned external port on the exact listed n
             if requests:
                 requested = [request.model_dump() for request in requests.values()]
                 calls.notify(f"{label} · 补查物理引脚 {'、'.join(f'{ref}.{pin}' for ref, pin in requests)}")
-                draft = calls.call(targeted_research, ModuleWiring, "draft", """
+                try:
+                    draft = calls.call(targeted_research, WiringDraft, "draft", """
 Resolve only the listed physical pin questions using the selected exact orderable part's supplied manufacturer
 document. Open that document first. If it does not answer the question, query only that exact model and pin
 function at the manufacturer. Keep all unrelated assignments. Return the completed wiring for this batch after
@@ -1169,17 +1364,34 @@ checking every assigned physical pin. Keep connector annotations and the approve
 """, {**pin_context, "pin_questions": requested,
        "previous_wiring": draft.model_dump(exclude={"missing_evidence"})}, part=f"{part}-pin-evidence", title=f"{label} · 定向查询",
                                    validate=validate_repair)
+                except DesignError as error:
+                    # Keep the pin-complete draft and let the coverage repair below handle the leftovers
+                    # instead of spending a whole document round on one incomplete research reply.
+                    calls.notify(f"{label} · 定向查询未通过校验，转入修正引脚覆盖 · {error}")
             result = keep_owned(draft)
-            if problems := wiring_problems(result):
-                calls.notify(f"{label} · 修正引脚覆盖 · {'；'.join(problems)}")
-                result = keep_owned(calls.call(
-                    local_wiring, ModuleWiring, "draft", prompt +
-                    "Correct the listed pin assignments using the supplied evidence and keep other verified connections.\n",
-                    {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
-                    part=f"{part}-repair", title=f"{label} · 修正引脚覆盖", validate=validate_repair,
-                ))
+            problems = wiring_problems(result)
+            for attempt in range(1, 3):
+                if not problems:
+                    break
+                calls.notify(f"{label} · 修正引脚覆盖" + (f" · 第 {attempt} 次" if attempt > 1 else "") +
+                             f" · {'；'.join(problems)}")
+                try:
+                    result = keep_owned(calls.call(
+                        local_wiring, WiringDraft, "draft", prompt +
+                        "Correct the listed pin assignments using the supplied evidence and keep other verified connections.\n",
+                        {**pin_context, "pin_issues": problems, "previous_wiring": result.model_dump(mode="json")},
+                        part=f"{part}-repair" if attempt == 1 else f"{part}-repair-{attempt}",
+                        title=f"{label} · 修正引脚覆盖", validate=validate_repair,
+                    ))
+                except DesignError as error:
+                    if attempt == 2:
+                        raise
+                    problems = [*problems, f"上一次回复未通过校验：{error}"]
+                    continue
+                problems = wiring_problems(result)
             for net in result.critical_connections:
                 known.setdefault(net.name, net.purpose)
+            completed.append(result)
             return result
 
         if selected.prepared_wiring is not None:
@@ -1188,9 +1400,15 @@ checking every assigned physical pin. Keep connector annotations and the approve
             wiring = [batch for j, parts in enumerate(pin_groups, 1) for batch in calls.subdivide(
                 parts, f"{key}-pins-{j:02d}", f"{title} · 引脚与网络 {j}/{len(pin_groups)}", write_pins
             )]
+        required_shared = list(shared_for_module) if materials is not None else []
+        strict_endpoints = materials is not None
+        two_pin_refs = [ref for ref, pins in imported_pins.items() if len(pins) == 2]
         if problems := _chapter_wiring_problems(scope, components, wiring, allowed_shared,
                                                existing_single_ends=existing_single_ends,
-                                               require_connected=materials is not None):
+                                               require_connected=materials is not None,
+                                               require_endpoints=strict_endpoints,
+                                               required_shared=required_shared,
+                                               two_pin_refs=two_pin_refs):
             calls.notify(f"{title} · 章节连线校验 · {'；'.join(problems)}")
             if selected.prepared_wiring is not None and scope.name not in wiring_revisions:
                 raise DesignError(f"{title}：{'；'.join(problems)}")
@@ -1200,7 +1418,10 @@ checking every assigned physical pin. Keep connector annotations and the approve
                 repaired = _apply_wiring_patch(wiring, patch)
                 violations = _chapter_wiring_problems(scope, components, [repaired], allowed_shared,
                                                       existing_single_ends=existing_single_ends,
-                                                      require_connected=materials is not None)
+                                                      require_connected=materials is not None,
+                                                      require_endpoints=strict_endpoints,
+                                                      required_shared=required_shared,
+                                                      two_pin_refs=two_pin_refs)
                 foreign = {pin.ref for net in repaired.critical_connections for pin in net.endpoints} - set(refs)
                 foreign.update(pin.ref for pin in [*repaired.intentional_no_connects, *repaired.controller_pins,
                                                    *repaired.interface_pins] if pin.ref not in refs)
@@ -1215,17 +1436,31 @@ checking every assigned physical pin. Keep connector annotations and the approve
                 if violations:
                     raise DesignError(f"{title}：{'；'.join(violations)}")
 
-            patch = calls.call(local_wiring, ModuleWiring, "draft", """
+            patch = None
+            for attempt in range(1, 4):
+                calls.notify(f"{title} · 修正章节网络" + (f" · 第 {attempt} 次" if attempt > 1 else "") +
+                             f" · {'；'.join(problems)}")
+                try:
+                    patch = calls.call(local_wiring, WiringDraft, "draft", """
 Correct the reported connector wiring or orphan net in this one chapter. Return a patch containing only the
 physical pins whose assignment must change and any interface/controller annotations for those pins. The program
-will replace old assignments for output pins and keep all other assignments. To correct one annotation or justify
-an intentional one-pin net, include only that annotation or one-pin net. Use the approved external port names,
-exact physical pin numbers and supplied manufacturer evidence only.
+will replace old assignments for output pins and keep all other assignments. To correct one annotation, include
+only that annotation. Every listed one-pin net must join the exact net name of the same conductor already defined
+in another batch, or a declared shared net; justifying a one-pin net does not resolve it, and two names for one
+conductor are always wrong. Use the approved external port names, exact physical pin numbers and supplied
+manufacturer evidence only. Give every listed pin or net exactly one assignment; do not list the same physical
+pin in two nets. Connect decoupling pins to the approved shared rail nets instead of per-part nets.
 """, {**wiring_context, "chapter_issues": problems, "imported_symbol_pins": imported_pins,
        "assigned_parts": [item.model_dump(exclude={"evidence"}) for item in components],
        "manufacturer_evidence": evidence, "existing_batches": [batch.model_dump() for batch in wiring]},
-                               part=f"{key}-connections-repair", title=f"{title} · 修正章节网络", validate=validate_chapter)
-            wiring = [_apply_wiring_patch(wiring, patch)]
+                                   part=f"{key}-connections-repair" if attempt == 1 else f"{key}-connections-repair-{attempt}",
+                                   title=f"{title} · 修正章节网络", validate=validate_chapter)
+                    wiring = [_apply_wiring_patch(wiring, patch)]
+                    break
+                except DesignError as error:
+                    if attempt == 3:
+                        raise
+                    problems = [*problems, f"上一次修复未通过校验：{error}"]
         return module, components, wiring
 
     chapters = calls.run_batches(module_batches, write_module)
@@ -1254,15 +1489,28 @@ exact physical pin numbers and supplied manufacturer evidence only.
 
     for net, expected in shared_nets.items():
         if wired_by.get(net) != expected:
-            raise DesignError(f"跨模块网络 {net} 缺少已声明模块的实际端点")
+            missing = sorted(expected - wired_by.get(net, set()))
+            detail = f"（缺少 {'、'.join(missing)}）" if missing else ""
+            raise DesignError(f"跨模块网络 {net} 缺少已声明模块的实际端点{detail}")
     def cover_rows(group: Sequence[str], key: str, title: str) -> CoverageBatch:
         coverage_context = {**board, "framework": plan.summary,
-                            "implemented_modules": [module.model_dump() for module in modules]}
+                            "implemented_modules": [module.model_dump() for module in modules],
+                            "critical_connections": [net.model_dump(mode="json") for net in wiring.values()],
+                            "intentional_no_connects": [pin.model_dump(mode="json") for pin in no_connects],
+                            "controller_pins": [pin.model_dump(mode="json") for pin in controllers],
+                            "interface_pins": [pin.model_dump(mode="json") for pin in interfaces],
+                            "registered_parts": _component_registry(components)}
         result = calls.call(author, CoverageBatch, "draft", instructions + """
 
 Step 2 of 3. Draft the assigned requirement-coverage rows. Output every assigned requirement exactly once
 with a concrete implementation and verification backed by the completed modules. Mark genuinely out-of-scope
 requirements not_applicable and unresolved ones blocked. Do not propose new circuits.
+Judge each row against the approved design and recorded critical_connections, not the current source netlist;
+the drawing stage implements the planned wiring later. registered_parts is the confirmed part registry with
+LCSC ordering codes, order codes, packages and manufacturer evidence; when it records complete registration,
+material-identity and procurement requirements are addressed. Cross-check module prose part claims against
+registered_parts and state the confirmed orders as recorded there. Do not mark a requirement blocked merely
+because the existing schematic still needs the planned edits.
 """, {**coverage_context, "assigned_requirements": {identifier: required[identifier] for identifier in group}},
                             part=key, title=title, reuse_previous=True)
         counts = Counter(item.requirement_id for item in result.coverage)
@@ -1296,40 +1544,8 @@ requirements not_applicable and unresolved ones blocked. Do not propose new circ
     sections = {"components": components, "modules": modules, "critical_connections": list(wiring.values()),
                 "intentional_no_connects": no_connects, "controller_pins": controllers, "interface_pins": interfaces,
                 "coverage": [coverage[identifier] for identifier in required]}
-    evidence = calls.synthesis_input({
-        "framework": plan.model_dump(mode="json"),
-        "approved_requirements": required,
-        **{name: [row.model_dump(mode="json") for row in values] for name, values in sections.items()},
-    })
-    summary_context = {key: board[key] for key in ("user_task", "autonomy", "deliverables", "board_constraints",
-                                                  "engineering_acceptance") if key in board}
-    summary_context.update(framework=plan.summary, module_scopes={scope.name: scope.scope for scope in scopes},
-                           shared_nets=[net.model_dump() for net in plan.shared_nets])
-    if feedback:
-        summary_context["revision_feedback"] = feedback
-    title = "起草步骤 3/3 · 汇总全部方案章节"
-    summary_instructions = f"""
-Step 3 of 3. Write only the integrated board-level sections in Chinese, with no more than
-{PROPOSAL_SYNTHESIS_TEXT_LIMIT} characters in total. Cover the summary, functional diagram, power,
-grounding, layout, environmental and other common design topics. Base your explanation on the supplied
-module scopes and shared nets. The program retains the chapter component tables, wiring and coverage as
-written. Do not reproduce them, invent connections or imply that unperformed checks passed.
-"""
-    try:
-        synthesis = calls.call(synthesis_agent, ProposalSynthesis, "draft", summary_instructions + """
-Use module_digest and requirement_coverage as your working evidence. Use chapter_draft_file only if
-you need a specific detail, using offset and at most 30 lines. Do not read the whole file.
-""", {**summary_context, **evidence, "module_digest": {
-            module.name: synthesis_excerpt(module.circuit, 240) for module in modules
-        }, "requirement_coverage": [{"id": identifier, "status": coverage[identifier].status,
-                                     "modules": coverage[identifier].module_names} for identifier in required]},
-                               part="synthesis", title=title)
-    except AgentOutputLimit:
-        calls.notify(f"{title} · 输出达到上限，切换为简要汇总")
-        synthesis = calls.call(inline, ProposalSynthesis, "draft", summary_instructions + """
-Use the supplied framework and module scopes. Give one short sentence or diagram line per field and no
-more than 1,200 characters overall. The module circuit text and tables will be merged unchanged.
-""", summary_context, part="synthesis-brief", title=f"{title} · 简要汇总")
+    synthesis = write_summary(plan, modules, components, list(wiring.values()), no_connects, controllers,
+                              interfaces, coverage, feedback, "起草步骤 3/3 · 汇总全部方案章节")
 
     try:
         return ProposalDraft.model_validate({**synthesis.model_dump(mode="json"), **sections})

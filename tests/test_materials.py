@@ -57,7 +57,8 @@ class MaterialTests(unittest.TestCase):
                 sexp.write(footprint, sexp.parse('(footprint "pkg" (property "LCSC Part" "C1234"))'))
                 return subprocess.CompletedProcess(args, 0, b"exported")
 
-            with patch("eda_agent.materials.subprocess.run", side_effect=export):
+            with patch("eda_agent.materials.subprocess.run", side_effect=export), \
+                    patch("eda_agent.materials.sleep"):
                 self.assertEqual(materials.import_part("C1234").mpn, "part")
             self.assertEqual(len(commands), 3)
             for command in commands:
@@ -88,24 +89,25 @@ class MaterialTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 1, message)
 
             with (patch("eda_agent.materials.subprocess.run", side_effect=[
-                result(b"[Errno 11001] getaddrinfo failed"), result(b"[Errno 11001] getaddrinfo failed"),
-                result(b"[Errno 11001] getaddrinfo failed"), result(b"HTTP Error 403: Forbidden"),
-                result(b"HTTP Error 404: Not Found"),
+                *(result(b"[Errno 11001] getaddrinfo failed") for _ in range(5)),
+                result(b"HTTP Error 403: Forbidden"), result(b"HTTP Error 404: Not Found"),
             ]) as download, patch("eda_agent.materials.sleep") as backoff):
-                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*3 次"):
+                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*5 次"):
                     materials.import_part("C22810")
-                self.assertEqual(download.call_count, 3)
-                self.assertEqual([call.args for call in backoff.call_args_list], [(1,), (2,)])
+                self.assertEqual(download.call_count, 5)
+                self.assertEqual([int(call.args[0]) for call in backoff.call_args_list], [2, 5, 10, 20])
                 self.assertNotIn("C22810", materials.errors)
                 with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*403"):
                     materials.import_part("C22810")
-                self.assertEqual(download.call_count, 4)
+                self.assertEqual(download.call_count, 6)
                 self.assertNotIn("C22810", materials.errors)
-                for _ in range(2):
-                    with self.assertRaises(DesignError) as error:
-                        materials.import_part("C22810")
-                    self.assertNotIsInstance(error.exception, MaterialSourceUnavailable)
-                self.assertEqual(download.call_count, 5)
+                with self.assertRaises(DesignError) as error:
+                    materials.import_part("C22810")
+                self.assertNotIsInstance(error.exception, MaterialSourceUnavailable)
+                self.assertEqual(download.call_count, 7)
+                with self.assertRaises(DesignError):
+                    materials.import_part("C22810")
+                self.assertEqual(download.call_count, 7)
 
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(

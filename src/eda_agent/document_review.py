@@ -6,7 +6,7 @@ import shutil
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event
 from typing import Callable, Iterable, Literal, Sequence, TypeVar
@@ -94,7 +94,7 @@ class DocumentVerdict(PlanRecord):
 
 
 class ReviewPartVerdict(DocumentVerdict):
-    findings: list[ReviewFinding] = Field(max_length=5)
+    findings: list[ReviewFinding] = Field(max_length=8)
 
 
 class RequirementKey(PlanRecord):
@@ -210,6 +210,7 @@ class DocumentRound:
     max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS
     draft_checkpoints: tuple[Path, ...] = ()
     previous_draft_directory: Path | None = None
+    generated: list[int] = field(default_factory=lambda: [0], init=False, compare=False, repr=False)
 
     def notify(self, message: str) -> None:
         if self.progress:
@@ -287,6 +288,7 @@ class DocumentRound:
             result = run_structured(backend, prompt, model, cwd=self.output,
                                     schema=stem.with_name(f"{stem.name}-schema.json"), response_file=response,
                                     log=stem.with_suffix(".log"), role=role, label=label)
+            self.generated[0] += 1
         except AgentOutputLimit:
             if part:
                 limit_stamp.write_text(fingerprint, encoding="ascii")
@@ -397,6 +399,25 @@ def _review_blocks(sections: list[WordSection]) -> list[str]:
     return blocks
 
 
+def _segment_key(instructions: str, focus: str, excerpt: str, reviewer: AgentBackend,
+                 stable: dict) -> str:
+    payload = [instructions, focus, excerpt, reviewer.name, reviewer.model, stable]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+                          .encode("utf-8")).hexdigest()
+
+
+def _load_review_cache(folder: Path) -> dict:
+    try:
+        data = json.loads((folder / "review-cache.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_review_cache(folder: Path, cache: dict) -> None:
+    (folder / "review-cache.json").write_text(json.dumps(cache, ensure_ascii=False, indent=0), encoding="utf-8")
+
+
 def _review_batches(blocks: list[str]) -> list[list[str]]:
     groups: list[list[str]] = []
     total = 0
@@ -450,22 +471,37 @@ def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str
                   rendered_draft_sha256=hashlib.sha256(rendered_text.encode("utf-8")).hexdigest())
     focus = ("\n\nReview only the assigned excerpts. Apply all criteria relevant to them. Check every record in the "
              "excerpt. Read other parts of the rendered document only as needed to check a reference. Return at most "
-             "five concise findings and group related occurrences by the same correction. If any issue blocks this "
+             "eight concise findings and group related occurrences by the same correction. If any issue blocks this "
              "part return revise. Do not repeat the document or output reasoning outside the result object.")
 
+    folder = calls.directory.parent
+    cache = _load_review_cache(folder)
+    stable = {key: value for key, value in common.items()
+              if key not in {"rendered_draft", "rendered_draft_file", "rendered_draft_sha256",
+                             "approved_requirements_file"}}
+
     def review_part(items: Sequence[str], key: str, title: str) -> ReviewPartVerdict:
+        excerpt = "\n\n".join(items)
+        if _segment_key(instructions, focus, excerpt, reviewer, stable) in cache:
+            calls.notify(f"{title} · 沿用相同内容的上轮通过结论")
+            return ReviewPartVerdict(verdict="approved", findings=[])
         return calls.call(reviewer, ReviewPartVerdict, "review", instructions + focus,
-                          {**common, "assigned_excerpt": "\n\n".join(items)}, part=key, title=title)
+                          {**common, "assigned_excerpt": excerpt}, part=key, title=title)
 
     decisions = calls.run_batches([
         (group, f"section-{index:02d}", f"文档分段 {index}/{len(groups)}")
         for index, group in enumerate(groups, 1)
     ], review_part)
+    approved_keys = {_segment_key(instructions, focus, "\n\n".join(group), reviewer, stable)
+                     for group, decision in zip(groups, decisions) if not decision.findings}
+    if fresh := approved_keys - set(cache):
+        cache.update(dict.fromkeys(fresh, {"reviewed": True}))
+        _save_review_cache(folder, cache)
     findings = [finding for decision in decisions for finding in decision.findings]
     if not findings:
         cross = ("\n\nThe individual excerpts have been reviewed. Check only cross-section consistency, overall "
                  "coverage of user constraints, and agreement of shared interfaces, engineering assumptions and "
-                 "acceptance conditions. Read the rendered document evidence before approving. Return at most five "
+                 "acceptance conditions. Read the rendered document evidence before approving. Return at most eight "
                  "concise, evidence-based blocking findings. Do not repeat the document.")
         if len(rendered_text) <= 30000:
             common["rendered_draft"] = rendered_text
@@ -511,7 +547,7 @@ def _resumable_rounds(report: Path, attempt_number: int) -> tuple[list[dict], di
         return [], None
     status = saved.get("status")
     entries = saved.get("rounds")
-    if status not in {"in_progress", "error"} or not isinstance(entries, list):
+    if status not in {"in_progress", "error", "failed", "needs_human_review"} or not isinstance(entries, list):
         return [], None
     # A terminal tool error leaves its document round unfinished.
     candidates = entries[:-1] if status == "error" else entries
@@ -659,7 +695,9 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             issue = {"location": operation, "issue": str(error), "correction": "修正当前步骤并保留前次审核意见。"}
             if issue not in history_feedback:
                 history_feedback = [*history_feedback, issue]
-            if operation != "draft" or not compose:
+            # A round that only replayed earlier checkpoints cannot change its own result; change the
+            # next round's inputs so the retry is a real attempt instead of burning the round budget.
+            if operation != "draft" or not compose or calls.generated[0] == 0:
                 feedback = history_feedback
             attempt.update(verdict="error", findings=[issue], revision_feedback=history_feedback, draft_feedback=feedback)
         save_report()

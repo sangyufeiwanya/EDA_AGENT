@@ -1,5 +1,6 @@
 import argparse
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -24,6 +25,9 @@ def cli_approval(payload: dict) -> dict:
 
 
 def main() -> int:
+    # Verified schematic-only exports are reusable across runs and rounds; without a cache every
+    # resumed stage would hit the EasyEDA API again and inherit its outages.
+    os.environ.setdefault("EDA_LCSC_CACHE", str((Path.cwd() / ".local-run" / "lcsc-cache").resolve()))
     parser = argparse.ArgumentParser(prog="eda-agent", description="Design and verify a two-layer KiCad board")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="edit or verify a native KiCad schematic and optionally build its PCB")

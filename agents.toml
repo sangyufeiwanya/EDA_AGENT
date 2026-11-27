@@ -7,7 +7,7 @@ backend = "qodercli"
 # timeout = 900
 
 # 需求和方案各自的审核轮数上限，含首轮。最小值为 1。
-max_document_rounds = 10
+max_document_rounds = 16
 
 # 同一阶段独立分段可同时运行的 Agent 数，1 表示串行执行。
 max_parallel_agents = 3
