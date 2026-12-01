@@ -14,7 +14,7 @@ from .design_docs import (PROPOSAL, REQUIREMENTS, artifact_link, common_fields, 
                           quote_block, source_components, write_document)
 from .design_document_sections import (PROPOSAL_CRITERIA, PROPOSAL_INSTRUCTIONS, PROPOSAL_OUTLINE,
                                        REQUIREMENTS_CRITERIA, REQUIREMENTS_INSTRUCTIONS, REQUIREMENTS_OUTLINE,
-                                       ProposalDraft, proposal_sections, requirement_sections,
+                                       ProposalDraft, proposal_review_dependencies, proposal_sections, requirement_sections,
                                        validate_proposal_completeness)
 from .design_plan import PLAN_INSTRUCTIONS, PLAN_REPORT, DesignProposal, validate_plan_parts, verify_design_plan
 from .document_review import RequirementsDraft, draft_and_review
@@ -599,7 +599,8 @@ def write_design_proposal(state: State) -> dict:
             validate_plan_parts(candidate, materials)
             analysis = analyze_circuit(project, source_snapshot, candidate, materials, source_netlist=source_netlist)
             validate_proposal_completeness(candidate, analysis, dict(requirements),
-                                           new_design=inputs.schematic is None, layout_only=inputs.layout_only)
+                                           new_design=inputs.schematic is None, layout_only=inputs.layout_only,
+                                           assess_coverage_in_review=inputs.approve != "proposal")
             physical_pins = {(part.ref, pin.number) for part in analysis.components for pin in part.pins}
             for pin in candidate.controller_pins:
                 if (pin.ref, pin.pin) not in physical_pins:
@@ -644,6 +645,12 @@ def write_design_proposal(state: State) -> dict:
                         initial_chapters=inputs.proposal_chapters if context["previous_draft"] is None else ()),
                     max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
                     sections=lambda candidate: proposal_sections(candidate, inputs.project, materials),
+                    review_dependencies=proposal_review_dependencies,
+                    review_unresolved_coverage=lambda candidate: {
+                        row.requirement_id: {"original_requirement": context["approved_requirement_items"][row.requirement_id],
+                                             "coverage": row.model_dump(mode="json")}
+                        for row in candidate.coverage if row.status == "blocked"
+                    },
                     resume=inputs.resume_document == "write_design_proposal",
                 )
             except (AgentError, TemplateError) as error:

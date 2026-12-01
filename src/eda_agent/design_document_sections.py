@@ -1,5 +1,6 @@
 from collections import Counter
-from typing import Literal
+import re
+from typing import Callable, Literal
 
 from pydantic import Field
 
@@ -74,6 +75,20 @@ the supporting calculation, manufacturer's evidence or selected pin mapping in t
 If revision_feedback is supplied, address it within the drafting step and assigned scope. V04 template outline:
 """ + PROPOSAL_OUTLINE
 PROPOSAL_CRITERIA = """
+This gate authorizes drawing the preliminary schematic. Judge each issue against the ORIGINAL user task,
+the approved requirements, and whether the physical schematic can be drawn correctly from the proposal.
+Put an issue in findings only when evidence shows a material risk to an original requirement, a major
+electrical error, or ambiguity that prevents correct drawing. Wrong physical pins, broken essential nets,
+unverified mandatory part identity/footprint, and a credible operating-limit or safety violation are blockers.
+Use reservations for limited-impact details such as redundant prose, incomplete supporting calculations
+where adequate operating margin is established, or measurements that require a later prototype. For each
+reservation state the specific issue, intended follow-up and why it has little impact on the original
+requirements and preliminary drawing. Use the actual structured pin and net records to resolve harmless
+abbreviation or omitted duplicate detail in prose. Do not assume acceptable margin if the available evidence
+suggests a real violation. Do not require the text to repeat a correct pin table or net list in every section.
+An author-marked unresolved coverage row needs an independent disposition based on the same criteria.
+The schematic review, material verification and ERC remain mandatory downstream.
+
 Compare the proposal against the original task, approved requirements, source netlist when present and the
 actual imported part data shown in the selection table. Use public web tools to independently check
 the claimed manufacturer source, orderable identity, exact package and pinout for every part. Verify
@@ -148,19 +163,21 @@ class ProposalDraft(DesignProposal, ProposalOverview):
 
 def validate_proposal_completeness(draft: ProposalDraft, analysis: CircuitAnalysis,
                                    requirements: dict[str, RequirementItem], *,
-                                   new_design: bool, layout_only: bool) -> None:
+                                   new_design: bool, layout_only: bool, assess_coverage_in_review: bool = False) -> None:
     coverage_ids = [item.requirement_id for item in draft.coverage]
     if len(coverage_ids) != len(requirements) or set(coverage_ids) != requirements.keys():
         raise DesignError("设计方案必须逐项且唯一对应全部需求编号")
     module_names = {module.name for module in draft.modules}
     problems = []
     for item in draft.coverage:
-        if item.status == "blocked":
+        if item.status == "blocked" and not assess_coverage_in_review:
             problems.append(f"{item.requirement_id} 未落实：{item.design}")
         if unknown := set(item.module_names) - module_names:
             problems.append(f"{item.requirement_id} 引用了未定义模块：{'、'.join(sorted(unknown))}")
         requirement = requirements[item.requirement_id]
-        if new_design and requirement.category == "功能需求" and (item.status != "addressed" or not item.module_names):
+        if (new_design and requirement.category == "功能需求" and
+                (not item.module_names or item.status == "not_applicable"
+                 or (item.status == "blocked" and not assess_coverage_in_review))):
             problems.append(f"{item.requirement_id} {requirement.name} 缺少实际实施模块")
 
     if layout_only:
@@ -327,3 +344,49 @@ def proposal_sections(draft: ProposalDraft, project: str, materials: MaterialLib
         ) if interfaces else ("本次方案无独立的外部接口定义。",)),
         WordSection("需求对应与验证", 2, tuple(coverage)),
     ]
+
+
+def proposal_review_dependencies(draft: ProposalDraft) -> Callable[[str], dict]:
+    parts = {part.ref: part.model_dump(mode="json") for part in draft.components}
+    nets = {net.name: net.model_dump(mode="json") for net in draft.critical_connections}
+    modules = {module.name: module.model_dump(mode="json") for module in draft.modules}
+    rows = {row.requirement_id: row.model_dump(mode="json") for row in draft.coverage}
+    pin_rows = {}
+    for pin in [*draft.controller_pins, *draft.interface_pins, *draft.intentional_no_connects]:
+        pin_rows.setdefault((pin.ref, pin.pin), []).append(pin.model_dump(mode="json"))
+    connected = {}
+    for net in draft.critical_connections:
+        for pin in net.endpoints:
+            connected.setdefault(pin.ref, set()).add(net.name)
+    token_pattern = re.compile(r"[A-Za-z0-9_+.-]+")
+
+    def dependencies(excerpt: str) -> dict:
+        heading = excerpt.split("\n", 1)[0]
+        tokens = set(token_pattern.findall(excerpt))
+        refs = {token.partition(".")[0] for token in tokens} & parts.keys()
+        if heading == "功能模块设计 · 表3-1 元器件选型":
+            # Part provenance and the CAD identity are local to the ordered part.
+            return {"related_parts": [parts[ref] for ref in sorted(refs)]}
+        selected_modules = {name for name in modules if name in excerpt}
+        selected_rows = tokens & rows.keys()
+        for key in selected_rows:
+            selected_modules.update(rows[key]["module_names"])
+        for name in selected_modules & modules.keys():
+            refs.update(modules[name]["component_refs"])
+        pin_refs = refs.copy()
+        selected_nets = {name for token in tokens for name in (token, token.rstrip(".")) if name in nets}
+        if heading != "管脚定义与关键网络" or not selected_nets:
+            for ref in refs:
+                selected_nets.update(connected.get(ref, ()))
+        endpoints = {(pin["ref"], pin["pin"]) for name in selected_nets for pin in nets[name]["endpoints"]}
+        refs.update(ref for ref, _ in endpoints)
+        return {
+            "related_parts": [parts[ref] for ref in sorted(refs & parts.keys())],
+            "related_nets": [nets[name] for name in sorted(selected_nets)],
+            "related_modules": [modules[name] for name in sorted(selected_modules & modules.keys())],
+            "related_coverage": [rows[key] for key in sorted(selected_rows)],
+            "related_pin_records": [row for key in sorted(pin_rows) if key[0] in pin_refs or key in endpoints
+                                    for row in pin_rows[key]],
+        }
+
+    return dependencies

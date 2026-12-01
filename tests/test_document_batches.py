@@ -16,8 +16,9 @@ from pydantic import ValidationError
 from eda_agent import sexp
 from eda_agent.agent_backends import QoderCLI, extract_json_object, run_structured
 from eda_agent.design_document_sections import ProposalDraft
-from eda_agent.design_plan import ComponentSelection, ManufacturerEvidence
-from eda_agent.document_review import FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft, draft_and_review
+from eda_agent.design_plan import ComponentSelection, IntentionalNoConnect, ManufacturerEvidence
+from eda_agent.document_review import (FRAMEWORK_TEXT_LIMIT, DocumentRound, RequirementsDraft,
+                                       _review_document, draft_and_review)
 from eda_agent.proposal_batches import (ModuleScope, ModuleSelection, ModuleWiring, ProposalChapter, ProposalOutline,
                                         _apply_wiring_patch, _chapter_wiring_problems, _complete_manufacturer_evidence,
                                         _component_registry, _power_pin_problems, _select_module, _static_proposal_feedback,
@@ -30,6 +31,75 @@ from eda_agent.word_template import WordSection
 
 class DocumentBatchTests(unittest.TestCase):
     backend = QoderCLI(("qoder",), None, max_retries=10)
+
+    def test_proposal_gate_preserves_reservations_and_requires_disposition_for_unresolved_rows(self):
+        outcome = "reservation"
+        stages = []
+
+        def fake_review(backend, prompt, model, **kwargs):
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if "assigned_excerpt" in payload:
+                stages.append("section")
+                return model(verdict="approved", findings=[], reservations=[])
+            stages.append("global")
+            self.assertIn("REQ-09", payload["unresolved_coverage"])
+            item = {"location": "coverage:REQ-09", "issue": "剩余核查", "correction": "补充验证"}
+            if outcome == "blocking":
+                return model(verdict="revise", findings=[item])
+            return model(verdict="approved", findings=[], reservations=[
+                {**item, "impact": "已有余量证据，待补充样机测量"},
+            ] if outcome == "reservation" else [])
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+                "eda_agent.document_review.run_structured", side_effect=fake_review):
+            root = Path(temporary)
+            for value, expected in (("reservation", "approved"), ("omitted", "revise"), ("blocking", "revise")):
+                outcome = value
+                directory = root / value
+                directory.mkdir()
+                verdict = _review_document(DocumentRound(root, directory, "test", None, False, 1),
+                                           self.backend, "criteria", {}, "proposal",
+                                           lambda: [WordSection("方案", 1, ("正文",))],
+                                           dependencies=lambda _: {}, unresolved_coverage={"REQ-09": {"status": "blocked"}})
+                self.assertEqual(verdict.verdict, expected)
+                self.assertEqual(len(verdict.reservations), int(value == "reservation"))
+                if value == "omitted":
+                    self.assertIn("缺少独立影响评估", verdict.findings[0].issue)
+            self.assertEqual(stages.count("global"), 3)
+
+    def test_proposal_review_retries_only_failed_or_changed_dependencies_and_checks_consistency(self):
+        sections = lambda: [WordSection("甲", 1, ("record A",)), WordSection("乙", 1, ("record B",))]
+        dependencies = {"A": 1, "B": 1}
+        invoked = []
+        fail = {"B"}
+
+        def fake_review(backend, prompt, model, **kwargs):
+            context = json.loads(prompt.rsplit("\n\n", 1)[1])
+            key = context["assigned_excerpt"][-1] if "assigned_excerpt" in context else "consistency"
+            invoked.append(key)
+            if key in fail:
+                raise DesignError("retry this segment")
+            return model(verdict="approved", findings=[])
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+                "eda_agent.document_review.run_structured", side_effect=fake_review):
+            root = Path(temporary)
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+
+            def review(directory, *, resume=False):
+                return _review_document(DocumentRound(root, directory, "test", None, resume, 1),
+                                        self.backend, "criteria", {}, "rendered", sections,
+                                        dependencies=lambda excerpt: {"version": dependencies[excerpt[-1]]})
+
+            with self.assertRaisesRegex(DesignError, "retry this segment"):
+                review(first)
+            fail.clear()
+            self.assertEqual(review(first, resume=True).verdict, "approved")
+            dependencies["B"] = 2
+            self.assertEqual(review(second).verdict, "approved")
+            self.assertEqual(invoked, ["A", "B", "B", "consistency", "B", "consistency"])
 
     def test_parallel_splits_keep_runtime_and_merge_in_input_order(self):
         both_started = Barrier(2)
@@ -625,6 +695,7 @@ class DocumentBatchTests(unittest.TestCase):
                         ), "说明"))
         labels = []
         wrong_ref = False
+        reject_prepared_patch = False
         synthesis_limit = False
         selection_started = Barrier(2)
         wiring_started = Barrier(2)
@@ -657,6 +728,15 @@ class DocumentBatchTests(unittest.TestCase):
             if model.__name__ == "DraftPartEvidenceBatch":
                 self.assertEqual([part["lcsc_part"] for part in payload["assigned_parts"]], ["C1234"])
                 return model(parts=[{"lcsc_part": "C1234", "evidence": source}])
+            if model.__name__ == "PreparedChapterRepair":
+                self.assertEqual(payload["assigned_module"]["name"], "A")
+                self.assertEqual(payload["shared_interface_contracts"],
+                                 [{"name": "SIGNAL", "purpose": "接口", "modules": ["A", "B"]}])
+                self.assertIn("缺少跨模块网络 SIGNAL", payload["chapter_issues"][0])
+                return model(circuit="R1用于接口", critical_connections=[{
+                    "name": "SIGNAL", "purpose": "接口",
+                    "endpoints": [{"ref": "R1", "pin": "99" if reject_prepared_patch else "1"}],
+                }], intentional_no_connects=[], controller_pins=[], interface_pins=[])
             if model.__name__ in {"WiringDraft", "ModuleWiring"}:
                 ref = payload["assigned_parts"][0]["ref"]
                 self.assertEqual(payload["known_nets"], {"SIGNAL": "接口"})
@@ -760,6 +840,36 @@ class DocumentBatchTests(unittest.TestCase):
                     with self.assertRaisesRegex(DesignError, "缺少连接或 NC"):
                         draft_proposal(calls, self.backend, "draft", context, materials=materials, initial_outline=outline,
                                        initial_chapters=[invalid, chapters[1]])
+                    disconnected = invalid.model_copy(update={"wiring": invalid.wiring.model_copy(update={
+                        "intentional_no_connects": [IntentionalNoConnect(ref="R1", pin="1", reason="旧稿未使用")],
+                    })})
+                    labels.clear()
+                    repaired = draft_proposal(calls, self.backend, "draft", context, materials=materials,
+                                              initial_outline=outline, initial_chapters=[disconnected, chapters[1]])
+                    self.assertEqual(repaired, proposal)
+                    self.assertEqual(sum("修正章节网络" in label for label in labels), 1)
+                    self.assertFalse(any("器件选型" in label for label in labels))
+                    reject_prepared_patch = True
+                    labels.clear()
+                    with self.assertRaisesRegex(AgentError, "局部接线修补仍未通过，可从本轮继续"):
+                        draft_proposal(calls, self.backend, "draft", context, materials=materials,
+                                       initial_outline=outline, initial_chapters=[disconnected, chapters[1]])
+                    self.assertEqual(len(labels), 3)
+                    labels.clear()
+
+                    def compose_prepared(round_calls, backend, instructions, draft_context):
+                        return draft_proposal(round_calls, backend, instructions, draft_context, materials=materials,
+                                              initial_outline=outline, initial_chapters=[disconnected, chapters[1]])
+
+                    with self.assertRaisesRegex(AgentError, "局部接线修补仍未通过"):
+                        draft_and_review(root, "design_proposal.md", ProposalDraft, author=self.backend,
+                                         reviewer=self.backend, draft_instructions="draft", review_criteria="review",
+                                         context=context, render=lambda *_: self.fail("incomplete draft was rendered"),
+                                         max_rounds=10, compose=compose_prepared)
+                    report = json.loads((root / "reports/design_proposal/review.json").read_text(encoding="utf-8"))
+                    self.assertEqual(report["status"], "error")
+                    self.assertEqual([item["round"] for item in report["rounds"]], [1])
+                    self.assertEqual(len(labels), 3)
 
     @staticmethod
     def material(code, model, symbol=None, geometry=None):

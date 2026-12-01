@@ -97,6 +97,19 @@ class ReviewPartVerdict(DocumentVerdict):
     findings: list[ReviewFinding] = Field(max_length=8)
 
 
+class ReviewReservation(ReviewFinding):
+    impact: Text
+
+
+class ProposalReviewVerdict(DocumentVerdict):
+    reservations: list[ReviewReservation] = Field(default_factory=list)
+
+
+class ProposalReviewPartVerdict(ProposalReviewVerdict):
+    findings: list[ReviewFinding] = Field(max_length=8)
+    reservations: list[ReviewReservation] = Field(default_factory=list, max_length=8)
+
+
 class RequirementKey(PlanRecord):
     category: Literal["功能需求", "性能需求", "结构需求", "环境适应性需求", "可靠性需求",
                       "电磁兼容性需求", "可测试性需求", "可制造性需求", "可维护性需求", "安全性需求", "成本需求"]
@@ -415,7 +428,10 @@ def _load_review_cache(folder: Path) -> dict:
 
 
 def _save_review_cache(folder: Path, cache: dict) -> None:
-    (folder / "review-cache.json").write_text(json.dumps(cache, ensure_ascii=False, indent=0), encoding="utf-8")
+    path = folder / "review-cache.json"
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(cache, ensure_ascii=False, indent=0), encoding="utf-8")
+    pending.replace(path)
 
 
 def _review_batches(blocks: list[str]) -> list[list[str]]:
@@ -435,12 +451,46 @@ def _review_batches(blocks: list[str]) -> list[list[str]]:
     return groups
 
 
+def _proposal_review_batches(sections: list[WordSection]) -> list[list[str]]:
+    """Keep table rows in fixed reference buckets and keep unrelated sections apart."""
+    groups = []
+    for section in sections:
+        prose: dict[int, list[str]] = {}
+        for block in section.blocks:
+            if not isinstance(block, WordTable):
+                identity = block.split("｜", 1)[0]
+                bucket = int(hashlib.sha256(identity.encode()).hexdigest()[:2], 16) % 8
+                prose.setdefault(bucket, []).append(f"{section.title}\n{block}")
+                continue
+            numbered = block.headings[0] == "序号"
+            headings = "｜".join(block.headings[int(numbered):])
+            buckets: dict[int, list[str]] = {}
+            for row in block.rows:
+                cells = row[int(numbered):]
+                bucket = int(hashlib.sha256(cells[0].encode()).hexdigest()[:2], 16) % 8
+                buckets.setdefault(bucket, []).append(f"{section.title} · {block.caption}\n{headings}\n"
+                                                       + "｜".join(cells))
+            for bucket in sorted(buckets):
+                groups.extend(_review_batches(sorted(buckets[bucket])))
+        for bucket in sorted(prose):
+            groups.extend(_review_batches(sorted(prose[bucket])))
+    return groups
+
+
 def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str, context: dict,
                      rendered_text: str, sections: Callable[[], list[WordSection]] | None, *,
-                     inline_evidence: bool = False) -> DocumentVerdict:
-    instructions = REVIEW_PROMPT + "\n\n" + criteria
+                     inline_evidence: bool = False,
+                     dependencies: Callable[[str], dict] | None = None,
+                     unresolved_coverage: dict | None = None) -> DocumentVerdict:
+    proposal_policy = unresolved_coverage is not None
+    part_model = ProposalReviewPartVerdict if proposal_policy else ReviewPartVerdict
+    prompt = REVIEW_PROMPT
+    if proposal_policy:
+        prompt = prompt.replace("Return approved only if all criteria pass.",
+                                "Return approved when there are no blocking defects.")
+    instructions = prompt + "\n\n" + criteria
     inline = inline_evidence and len(rendered_text) <= 2 * REVIEW_BATCH_CHARS
-    if inline or len(rendered_text) <= REVIEW_BATCH_CHARS:
+    if not proposal_policy and dependencies is None and (inline or len(rendered_text) <= REVIEW_BATCH_CHARS):
         try:
             primary = reviewer
             if inline and isinstance(reviewer, QoderCLI):
@@ -453,8 +503,11 @@ def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str
         except AgentOutputLimit:
             calls.notify("独立审核 · 达到输出上限，改为分段审核")
 
-    blocks = _review_blocks(sections()) if sections else rendered_text.splitlines()
-    groups = _review_batches(blocks)
+    if dependencies is not None and sections is not None:
+        groups = _proposal_review_batches(sections())
+    else:
+        blocks = _review_blocks(sections()) if sections else rendered_text.splitlines()
+        groups = _review_batches(blocks)
     evidence = calls.directory / "rendered-draft.txt"
     evidence.write_text(rendered_text, encoding="utf-8")
     common = {key: item for key, item in context.items()
@@ -480,34 +533,74 @@ def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str
               if key not in {"rendered_draft", "rendered_draft_file", "rendered_draft_sha256",
                              "approved_requirements_file"}}
 
-    def review_part(items: Sequence[str], key: str, title: str) -> ReviewPartVerdict:
+    if dependencies is not None:
+        stable["review_policy"] = {"schema": part_model.model_json_schema(),
+                                   "thinking_budget": getattr(reviewer, "thinking_budget", None),
+                                   "thinking_mode": getattr(reviewer, "thinking_mode", None),
+                                   "read_workspace": getattr(reviewer, "read_workspace", None),
+                                   "material_research": getattr(reviewer, "material_research", None)}
+        focus += (" Cite stable designators, physical pin numbers, net names or requirement IDs instead of "
+                  "rendered row numbers. Use the supplied dependency records and original inputs when checking "
+                  "references. Leave claims requiring other sections to the separate board-wide consistency check.")
+
+    def segment(items: Sequence[str]) -> tuple[str, dict, str]:
         excerpt = "\n\n".join(items)
-        if _segment_key(instructions, focus, excerpt, reviewer, stable) in cache:
+        related = dependencies(excerpt) if dependencies is not None else {}
+        fingerprint = _segment_key(instructions, focus, excerpt, reviewer, {**stable, "dependencies": related})
+        return excerpt, related, fingerprint
+
+    completed: dict[str, dict] = {}
+
+    def review_part(items: Sequence[str], key: str, title: str) -> ReviewPartVerdict:
+        excerpt, related, fingerprint = segment(items)
+        saved = cache.get(fingerprint)
+        if dependencies is not None and isinstance(saved, dict):
+            try:
+                verdict = part_model.model_validate(saved)
+            except ValidationError:
+                pass
+            else:
+                calls.notify(f"{title} · 沿用未变化分段的审核结论与意见")
+                return verdict
+        if dependencies is None and saved:
             calls.notify(f"{title} · 沿用相同内容的上轮通过结论")
             return ReviewPartVerdict(verdict="approved", findings=[])
-        return calls.call(reviewer, ReviewPartVerdict, "review", instructions + focus,
-                          {**common, "assigned_excerpt": excerpt}, part=key, title=title)
+        verdict = calls.call(reviewer, part_model, "review", instructions + focus,
+                             {**common, **related, "assigned_excerpt": excerpt},
+                             part=f"record-{fingerprint}" if dependencies is not None else key, title=title)
+        if dependencies is not None:
+            completed[fingerprint] = verdict.model_dump(mode="json")
+        elif not verdict.findings:
+            completed[fingerprint] = {"reviewed": True}
+        return verdict
 
-    decisions = calls.run_batches([
-        (group, f"section-{index:02d}", f"文档分段 {index}/{len(groups)}")
-        for index, group in enumerate(groups, 1)
-    ], review_part)
-    approved_keys = {_segment_key(instructions, focus, "\n\n".join(group), reviewer, stable)
-                     for group, decision in zip(groups, decisions) if not decision.findings}
-    if fresh := approved_keys - set(cache):
-        cache.update(dict.fromkeys(fresh, {"reviewed": True}))
-        _save_review_cache(folder, cache)
+    try:
+        decisions = calls.run_batches([
+            (group, f"section-{index:02d}", f"文档分段 {index}/{len(groups)}")
+            for index, group in enumerate(groups, 1)
+        ], review_part)
+    finally:
+        if completed:
+            _save_review_cache(folder, {**cache, **completed})
     findings = [finding for decision in decisions for finding in decision.findings]
+    reservations = [item for decision in decisions if isinstance(decision, ProposalReviewPartVerdict)
+                    for item in decision.reservations]
     if not findings:
         cross = ("\n\nThe individual excerpts have been reviewed. Check only cross-section consistency, overall "
                  "coverage of user constraints, and agreement of shared interfaces, engineering assumptions and "
                  "acceptance conditions. Read the rendered document evidence before approving. Return at most eight "
                  "concise, evidence-based blocking findings. Do not repeat the document.")
+        if proposal_policy:
+            common["unresolved_coverage"] = unresolved_coverage
+            cross += (" For each unresolved_coverage row, explicitly report a blocking finding or a reservation "
+                      "at the exact location coverage:REQ-xx, based on the original requirement and physical design. "
+                      "A reservation must explain the negligible impact on the original requirement and drawing. "
+                      "Include any other material cross-section issues.")
         if len(rendered_text) <= 30000:
             common["rendered_draft"] = rendered_text
         try:
-            return calls.call(reviewer, ReviewPartVerdict, "review", instructions + cross, common,
-                              part="consistency", title="跨段一致性与覆盖")
+            global_decisions = [calls.call(reviewer, part_model, "review", instructions + cross, common,
+                                           part="consistency", title="跨段一致性与覆盖")]
         except AgentOutputLimit:
             calls.notify("跨段一致性与覆盖 · 输出达到上限，按检查目标拆分")
             common.pop("rendered_draft", None)
@@ -516,16 +609,31 @@ def _review_document(calls: DocumentRound, reviewer: AgentBackend, criteria: str
                 ("工程一致性", "Agreement of shared interfaces, nets, numerical limits and verification claims."),
             ]
             def review_topic(items: Sequence[str], key: str, title: str) -> ReviewPartVerdict:
-                return calls.call(reviewer, ReviewPartVerdict, "review", instructions + cross,
+                return calls.call(reviewer, part_model, "review", instructions + cross,
                                   {**common, "assigned_consistency_check": items[0]}, part=key, title=title)
 
-            for verdict in calls.run_batches([
+            global_decisions = calls.run_batches([
                 ((topic,), f"consistency-{index}", f"跨段检查 {index}/{len(topics)} · {title}")
                 for index, (title, topic) in enumerate(topics, 1)
-            ], review_topic):
-                findings.extend(verdict.findings)
+            ], review_topic)
+        for verdict in global_decisions:
+            findings.extend(verdict.findings)
+            if isinstance(verdict, ProposalReviewPartVerdict):
+                reservations.extend(verdict.reservations)
+        if unresolved_coverage:
+            classified = {item.location for result in global_decisions
+                          for item in [*result.findings, *getattr(result, "reservations", [])]}
+            findings.extend(ReviewFinding(location=f"coverage:{identifier}", issue=f"{identifier} 的未落实项缺少独立影响评估",
+                                          correction="核对原始需求和实际接线，补齐实施证据或说明可保留的依据。")
+                            for identifier in unresolved_coverage if f"coverage:{identifier}" not in classified)
     unique = {(finding.location, finding.issue, finding.correction): finding for finding in findings}
-    return DocumentVerdict(verdict="revise" if unique else "approved", findings=list(unique.values()))
+    result = {"verdict": "revise" if unique else "approved", "findings": list(unique.values())}
+    if proposal_policy:
+        blocked = {(item.location, item.issue) for item in unique.values()}
+        retained = {(item.location, item.issue): item for item in reservations
+                    if (item.location, item.issue) not in blocked}
+        return ProposalReviewVerdict(**result, reservations=list(retained.values()))
+    return DocumentVerdict(**result)
 
 
 def _read_saved_draft(output: Path, directory: Path, response_type: type[Draft], entry: dict) -> Draft | None:
@@ -573,6 +681,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
                      max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS,
                      compose: Callable[[DocumentRound, AgentBackend, str, dict], Draft] | None = None,
                      sections: Callable[[Draft], list[WordSection]] | None = None,
+                     review_dependencies: Callable[[Draft], Callable[[str], dict]] | None = None,
+                     review_unresolved_coverage: Callable[[Draft], dict] | None = None,
                      initial_draft: Draft | None = None) -> tuple[Draft | None, str, str]:
     folder = output / "reports" / Path(document).stem
     if attempt_number > 1:
@@ -636,7 +746,19 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
                 calls.notify("独立起草")
                 draft_context = {**context, "previous_draft": previous, "revision_feedback": feedback}
                 if compose:
-                    draft = compose(calls, author, draft_instructions, draft_context)
+                    try:
+                        draft = compose(calls, author, draft_instructions, draft_context)
+                    except (AgentError, TemplateError):
+                        raise
+                    except DesignError:
+                        if review_dependencies is None:
+                            raise
+                        calls.notify("独立起草 · 从本轮检查点重试未完成分段")
+                        retry_calls = replace(calls, resume=True)
+                        try:
+                            draft = compose(retry_calls, author, draft_instructions, draft_context)
+                        finally:
+                            calls.generated[0] += retry_calls.generated[0]
                     (directory / "draft.json").write_text(draft.model_dump_json(indent=2), encoding="utf-8")
                 else:
                     draft = calls.call(author, response_type, "draft", draft_instructions, draft_context)
@@ -656,10 +778,14 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             operation = "review"
             calls.notify("独立审核")
             review_sections = (lambda: sections(draft)) if sections else None
+            dependencies = review_dependencies(draft) if review_dependencies else None
             for review_calls in (calls, replace(calls, resume=True)):
                 try:
                     verdict = _review_document(review_calls, reviewer, review_criteria, context, rendered_text,
-                                               review_sections, inline_evidence=initial_candidate)
+                                               review_sections, inline_evidence=initial_candidate,
+                                               dependencies=dependencies,
+                                               unresolved_coverage=review_unresolved_coverage(draft)
+                                               if review_unresolved_coverage else None)
                     break
                 except (AgentError, TemplateError):
                     raise
@@ -672,6 +798,8 @@ def draft_and_review(output: Path, document: str, response_type: type[Draft], *,
             attempt["review_response"] = (directory / "review.json").relative_to(output).as_posix()
             feedback = history_feedback = attempt["findings"]
             if verdict.verdict == "approved":
+                if isinstance(verdict, ProposalReviewVerdict) and verdict.reservations:
+                    calls.notify(f"独立审核 · 通过，保留 {len(verdict.reservations)} 项后续核查")
                 target = output / document
                 pending = target.with_name(f"{target.name}.tmp")
                 shutil.copyfile(candidate, pending)
