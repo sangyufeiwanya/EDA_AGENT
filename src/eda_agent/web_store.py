@@ -76,6 +76,10 @@ class RunStore:
                 body BLOB NOT NULL,
                 PRIMARY KEY (run_id, digest)
             );
+            CREATE TABLE IF NOT EXISTS blobs (
+                digest TEXT PRIMARY KEY,
+                body BLOB NOT NULL
+            );
         """)
 
     def close(self) -> None:
@@ -107,8 +111,19 @@ class RunStore:
             return [json.loads(record) for record, in self.db.execute("SELECT record FROM runs ORDER BY created DESC")]
 
     def delete(self, run_id: str) -> None:
+        def action() -> None:
+            self.db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            referenced = {
+                digest
+                for files_json, in self.db.execute("SELECT files FROM checkpoints")
+                for digest in json.loads(files_json).values()
+            }
+            for digest, in self.db.execute("SELECT digest FROM blobs").fetchall():
+                if digest not in referenced:
+                    self.db.execute("DELETE FROM blobs WHERE digest = ?", (digest,))
+
         with self.lock:
-            self._write(lambda: self.db.execute("DELETE FROM runs WHERE id = ?", (run_id,)))
+            self._write(action)
 
     def add_event(self, run_id: str, event: dict) -> None:
         with self.lock:
@@ -138,36 +153,34 @@ class RunStore:
 
         def write() -> None:
             if state.get("project_initialized"):
-                self._capture_files(run_id, output, output, manifest)
+                if output.is_symlink() or output.is_junction():
+                    raise DesignError("阶段检查点需要实际工程目录")
+                for path in _project_files(output):
+                    content = path.read_bytes()
+                    digest = hashlib.sha256(content).hexdigest()
+                    manifest[path.relative_to(output).as_posix()] = digest
+                    self.db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (digest, content))
             self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
                             (run_id, stage, _json(state), _json(manifest)))
 
         with self.lock:
             self._write(write)
 
-    def stages(self, run_id: str) -> list[str]:
+    def stages(self, run_id: str, *, version: int) -> list[str]:
         with self.lock:
             return [stage for stage, in self.db.execute(
-                "SELECT stage FROM checkpoints WHERE run_id = ? ORDER BY rowid", (run_id,))]
+                "SELECT stage FROM checkpoints WHERE run_id = ? AND json_extract(state, '$._version') = ? ORDER BY rowid",
+                (run_id, version))]
 
-    def _capture_files(self, run_id: str, folder: Path, output: Path, manifest: dict) -> None:
-        if not folder.resolve().is_relative_to(output.resolve()) or folder.is_symlink() or folder.is_junction():
-            raise DesignError("阶段报告目录超出原运行目录")
-        for path in _project_files(folder):
-            content = path.read_bytes()
-            digest = hashlib.sha256(content).hexdigest()
-            manifest[path.relative_to(output).as_posix()] = digest
-            self.db.execute("INSERT OR IGNORE INTO contents VALUES (?, ?, ?)", (run_id, digest, content))
-
-    def copy_checkpoint(self, source: str, target: str, stage: str, *, resume_from: Path | None = None) -> None:
+    def copy_checkpoint(self, source: str, target: str, stage: str, *, source_stage: str | None = None) -> None:
         def write() -> None:
-            state, manifest = self._checkpoint(source, stage)
+            state, manifest = self._checkpoint(source, source_stage or stage)
             for digest in set(manifest.values()):
-                self.db.execute("""INSERT INTO contents
-                    SELECT ?, digest, body FROM contents WHERE run_id = ? AND digest = ?""", (target, source, digest))
-            if resume_from is not None:
-                folder = resume_from / "reports" / stage.removeprefix("write_")
-                self._capture_files(target, folder, resume_from, manifest)
+                if self.db.execute("SELECT 1 FROM blobs WHERE digest = ?", (digest,)).fetchone() is None:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO blobs SELECT digest, body FROM contents WHERE run_id = ? AND digest = ?",
+                        (source, digest),
+                    )
             self.db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, ?)", (target, stage, _json(state), _json(manifest)))
 
         with self.lock:
@@ -183,8 +196,10 @@ class RunStore:
                 path = (output / name).resolve()
                 if not path.is_relative_to(output):
                     raise DesignError(f"阶段检查点包含无效路径：{name}")
-                row = self.db.execute("SELECT body FROM contents WHERE run_id = ? AND digest = ?",
-                                      (run_id, digest)).fetchone()
+                row = self.db.execute("SELECT body FROM blobs WHERE digest = ?", (digest,)).fetchone()
+                if row is None:
+                    row = self.db.execute("SELECT body FROM contents WHERE run_id = ? AND digest = ?",
+                                          (run_id, digest)).fetchone()
                 if row is None:
                     raise DesignError(f"阶段检查点缺少文件：{name}")
                 path.parent.mkdir(parents=True, exist_ok=True)

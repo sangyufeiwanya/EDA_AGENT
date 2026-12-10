@@ -12,6 +12,7 @@ from shapely.strtree import STRtree
 from . import sexp
 from .kicad import KiCad
 from .materials import instance_reference, properties
+from .schematic import symbol_to_sheet
 from .schematic_project import SchematicProject, SchematicSnapshot, SheetPage
 from .spec import DesignError
 
@@ -57,7 +58,7 @@ class RenderedPage:
     text: tuple[tuple[str, MultiLineString], ...]
 
 
-def rendered_page(path: Path) -> RenderedPage:
+def rendered_page(path: Path, *, extract_text: bool = True) -> RenderedPage:
     try:
         root = ET.parse(path).getroot()
         x, y, width, height = map(float, root.attrib["viewBox"].split())
@@ -80,6 +81,8 @@ def rendered_page(path: Path) -> RenderedPage:
             filename = filename or content.removeprefix("File: ")
         if content.startswith("Sheet: "):
             sheet_name = sheet_name or content.removeprefix("Sheet: ")
+        if not extract_text:
+            continue
         strokes = []
         for path_node in group.findall(SVG + "path"):
             for segment in path_node.get("d", "").split("M"):
@@ -113,6 +116,72 @@ def location(x: float, y: float) -> Point:
     return round(x, 3), round(y, 3)
 
 
+def _symbol_pin_regions(tree: list) -> tuple[list[tuple[object, set[str]]], set[str]]:
+    """Collect each placed symbol's pin-text region and schematic-level visible text strings."""
+    embedded = {item[1]: item for item in sexp.children(sexp.child(tree, "lib_symbols") or [], "symbol")}
+    schematic_texts: set[str] = set()
+    for kind in ("label", "global_label", "hierarchical_label", "text", "text_box"):
+        for item in sexp.children(tree, kind):
+            if len(item) >= 2 and isinstance(item[1], str):
+                schematic_texts.add(item[1])
+    for item in sexp.children(tree, "sheet"):
+        for field in sexp.children(item, "property"):
+            if len(field) >= 3 and isinstance(field[2], str):
+                effects = sexp.child(field, "effects") or []
+                if sexp.Symbol("hide") not in effects and sexp.child(effects, "hide") != sexp.node("hide", sexp.Symbol("yes")):
+                    schematic_texts.add(field[2])
+
+    def _hidden(node: list | None) -> bool:
+        if node is None:
+            return False
+        hide = sexp.child(node, "hide")
+        return sexp.Symbol("hide") in node or (hide is not None and len(hide) >= 2 and str(hide[1]) == "yes")
+
+    regions: list[tuple[object, set[str]]] = []
+    for symbol in sexp.children(tree, "symbol"):
+        at = sexp.child(symbol, "at")
+        if at is None:
+            continue
+        for field in sexp.children(symbol, "property"):
+            if len(field) >= 3 and isinstance(field[2], str):
+                effects = sexp.child(field, "effects") or []
+                if not _hidden(effects):
+                    schematic_texts.add(field[2])
+        lib_id = (sexp.child(symbol, "lib_id") or [None, ""])[1]
+        definition = embedded.get(lib_id)
+        if definition is None:
+            continue
+        unit = (sexp.child(symbol, "unit") or [None, 1])[1] or 1
+        convert = (sexp.child(symbol, "body_style") or sexp.child(symbol, "convert") or [None, 1])[1]
+        hide_names = _hidden(sexp.child(definition, "pin_names"))
+        hide_numbers = _hidden(sexp.child(definition, "pin_numbers"))
+        sx, sy = at[1:3]
+        rotation = int(at[3]) % 360 if len(at) >= 4 else 0
+        mirror_node = sexp.child(symbol, "mirror")
+        mirror = str(mirror_node[1]) if mirror_node else "none"
+        sections = [definition]
+        for child in sexp.children(definition, "symbol"):
+            suffix = str(child[1]).rsplit("_", 2)[-2:]
+            if len(suffix) == 2 and all(val.isdecimal() for val in suffix) and int(suffix[0]) in (0, unit) and int(suffix[1]) in (0, convert):
+                sections.append(child)
+        xs, ys = [sx], [sy]
+        pin_texts: set[str] = set()
+        for section in sections:
+            for pin in sexp.children(section, "pin"):
+                pin_at = sexp.child(pin, "at")
+                if pin_at and len(pin_at) >= 3:
+                    dx, dy = symbol_to_sheet(pin_at[1], pin_at[2], rotation, mirror)
+                    xs.append(sx + dx)
+                    ys.append(sy + dy)
+                for key, hidden in (("name", hide_names), ("number", hide_numbers)):
+                    node = sexp.child(pin, key)
+                    if not hidden and node and len(node) >= 2 and isinstance(node[1], str) and not _hidden(sexp.child(node, "effects")):
+                        pin_texts.add(node[1])
+        if pin_texts:
+            regions.append((box(min(xs) - 3.5, min(ys) - 3.5, max(xs) + 3.5, max(ys) + 3.5), pin_texts))
+    return regions, schematic_texts
+
+
 def inspect_page(page: SheetPage, rendered: RenderedPage, source: str, project_name: str) -> list[PreviewFinding]:
     tree = sexp.parse(source)
     x1, y1, x2, y2 = rendered.bounds
@@ -144,6 +213,7 @@ def inspect_page(page: SheetPage, rendered: RenderedPage, source: str, project_n
             record("sparse_layout", "Components spread along one axis while occupying little of the other.", "warning",
                    (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
 
+    pin_regions, schematic_texts = _symbol_pin_regions(tree)
     ink = [strokes.buffer(0.09) for _, strokes in rendered.text]
     ink_boxes = [box(*glyphs.bounds) for glyphs in ink]
     labels = STRtree(ink_boxes)
@@ -158,7 +228,14 @@ def inspect_page(page: SheetPage, rendered: RenderedPage, source: str, project_n
             if overlap.area >= 0.16 and overlap.area >= 0.10 * min(ink[i].area, ink[j].area):
                 point = overlap.centroid
                 other = rendered.text[j][0]
-                record("text_overlap", f"Rendered text {content!r} overlaps {other!r}.", "error", point.x, point.y)
+                internal_pin_overlap = (
+                    content not in schematic_texts and other not in schematic_texts
+                    and any(region.contains(ink_boxes[i]) and region.contains(ink_boxes[j])
+                            and content in pin_texts and other in pin_texts
+                            for region, pin_texts in pin_regions)
+                )
+                record("text_overlap", f"Rendered text {content!r} overlaps {other!r}.",
+                       "warning" if internal_pin_overlap else "error", point.x, point.y)
 
     wires = []
     junctions = {location(*at[1:3]) for item in sexp.children(tree, "junction") if (at := sexp.child(item, "at"))}

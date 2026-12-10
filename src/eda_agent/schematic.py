@@ -29,6 +29,8 @@ class Schematic:
     sheet_refs: tuple[SheetReference, ...]
     page_number: str
     hierarchical_labels: tuple[str, ...]
+    global_labels: tuple[str, ...] = ()
+    has_content: bool = False
 
 
 def sheet_properties(sheet: list) -> dict[str, list]:
@@ -64,10 +66,27 @@ def parse_schematic(source: str) -> Schematic:
         page_number = next((child(item, "page")[1] for item in children(child(tree, "sheet_instances") or [], "path")
                             if item[1] == "/" and child(item, "page") is not None), "")
         labels = tuple(item[1] for item in children(tree, "hierarchical_label"))
+        global_labels = tuple(dict.fromkeys(
+            item[1] for item in children(tree, "global_label") if len(item) >= 2 and isinstance(item[1], str)
+        ))
+        drawing_items = {"symbol", "wire", "bus", "bus_entry", "junction", "no_connect", "label", "global_label",
+                         "hierarchical_label", "text", "text_box", "polyline", "rectangle", "circle", "arc", "image"}
+        has_content = any(isinstance(item, list) and item and str(item[0]) in drawing_items for item in tree[1:])
     except (ValueError, TypeError, IndexError, AttributeError, AssertionError, RecursionError,
             ExpectClosingBracket, ExpectNothing, KeyError) as error:
         raise DesignError(f"invalid .kicad_sch: {error}") from error
-    return Schematic(source, root_id, library_ids, footprint_ids, tuple(sheet_refs), page_number, labels)
+    return Schematic(source, root_id, library_ids, footprint_ids, tuple(sheet_refs), page_number, labels,
+                     global_labels, has_content)
+
+
+def symbol_to_sheet(x: float, y: float, rotation: int, mirror: str = "") -> tuple[float, float]:
+    # Library coordinates are y-up. Schematic coordinates are y-down.
+    dx, dy = {0: (x, -y), 90: (-y, -x), 180: (-x, y), 270: (y, x)}[rotation]
+    if mirror == "x":
+        return dx, -dy
+    if mirror == "y":
+        return -dx, dy
+    return dx, dy
 
 
 def blank_schematic(project: str) -> Schematic:

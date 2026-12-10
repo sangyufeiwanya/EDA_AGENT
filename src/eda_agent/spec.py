@@ -26,11 +26,11 @@ class AgentResearchLoop(AgentError):
     pass
 
 
-class MaterialSourceUnavailable(AgentError):
+class AgentTimeout(AgentError):
     pass
 
 
-class TemplateError(DesignError):
+class MaterialSourceUnavailable(AgentError):
     pass
 
 

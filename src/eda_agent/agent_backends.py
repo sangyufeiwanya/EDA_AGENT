@@ -12,27 +12,42 @@ from importlib.resources import files
 from pathlib import Path
 from typing import ClassVar, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .agent_stream import AttemptInterrupted, run_streaming
 from .run_runtime import current_batch_stop, current_runtime
-from .spec import AgentError, AgentOutputLimit, AgentResearchLoop, AgentUnavailable, DesignError
+from .spec import AgentError, AgentOutputLimit, AgentResearchLoop, AgentTimeout, AgentUnavailable, DesignError
 
 
 Response = TypeVar("Response", bound=BaseModel)
 CONFIG_FILE = "agents.toml"
 DEFAULT_TIMEOUT = 900.0
 DEFAULT_MAX_RETRIES = 1
-DEFAULT_DOCUMENT_ROUNDS = 3
-DEFAULT_MAX_PARALLEL_AGENTS = 3
+DEFAULT_SCHEMATIC_ROUNDS = 5
+MAX_SCHEMATIC_ROUNDS = 20
+QODER_BACKEND = "qodercli"
+QODER_MAX_MODEL = "auto"
+QODER_FAST_MODEL = "Fast"
+_DISALLOWED_QODER_MODELS = frozenset({"ultimate", "performance"})
+
+
+def validate_qoder_model(model: str | None) -> None:
+    """Reject Qoder model tiers above `auto` (such as `Ultimate` or `Performance`)."""
+    normalized = (model or "").strip()
+    if normalized.casefold() in _DISALLOWED_QODER_MODELS:
+        raise DesignError(
+            f"Qoder 后端禁止使用高于 {QODER_MAX_MODEL} 的模型（{normalized}），最高仅允许使用 {QODER_MAX_MODEL} 模型"
+        )
+
+
 QODER_PARTIAL_MESSAGES = "--include-partial-messages"
+_QODER_NATIVE_CRASH_RETRIES = 2
+_LIBUV_TEARDOWN_ASSERT = re.compile(rb"UV_HANDLE_CLOSING|Assertion failed:", re.IGNORECASE)
 _UNKNOWN_QODER_PARTIAL = re.compile(rb"(?:unknown|unrecogni[sz]ed|unsupported)\s+(?:option|flag)[^\n]*"
                                     rb"--include-partial-messages", re.IGNORECASE)
-AgentStage = Literal["design_requirements", "requirements_review", "design_plan", "proposal_review",
-                     "schematic_layout", "schematic_design", "schematic_review"]
-DESIGN_STAGES: tuple[AgentStage, ...] = ("design_requirements", "requirements_review", "design_plan", "proposal_review",
-                                       "schematic_layout", "schematic_design", "schematic_review")
-MATERIAL_RESEARCH_STAGES = {"design_plan", "proposal_review"}
+AgentStage = Literal["schematic_design", "schematic_review"]
+DESIGN_STAGES: tuple[AgentStage, ...] = ("schematic_design", "schematic_review")
+MATERIAL_RESEARCH_STAGES = set(DESIGN_STAGES)
 
 
 class BackendOptions(BaseModel):
@@ -61,8 +76,19 @@ class AgentConfig(BaseModel):
     stages: dict[AgentStage, StageOptions] = Field(default_factory=dict)
     timeout: float = Field(default=DEFAULT_TIMEOUT, gt=0)
     max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0, strict=True)
-    max_document_rounds: int = Field(default=DEFAULT_DOCUMENT_ROUNDS, ge=1, strict=True)
-    max_parallel_agents: int = Field(default=DEFAULT_MAX_PARALLEL_AGENTS, ge=1, strict=True)
+    max_schematic_rounds: int = Field(default=DEFAULT_SCHEMATIC_ROUNDS, ge=1, le=MAX_SCHEMATIC_ROUNDS, strict=True)
+
+    @model_validator(mode="after")
+    def _validate_qoder_models(self) -> "AgentConfig":
+        try:
+            if (qoder := self.backends.get(QODER_BACKEND)) is not None:
+                validate_qoder_model(qoder.model)
+            for option in self.stages.values():
+                if (option.backend or self.backend) == QODER_BACKEND:
+                    validate_qoder_model(option.model)
+        except DesignError as error:
+            raise ValueError(str(error)) from error
+        return self
 
 
 @dataclass(frozen=True)
@@ -110,7 +136,14 @@ _RESEARCH_RETRY_GUIDANCE = (
     "Group identical parts by exact orderable model and share the verified source. If a source is unavailable, "
     "try a different source, then report any missing evidence honestly. Finish with the requested JSON."
 )
+_TIMEOUT_RETRY_GUIDANCE = (
+    "\n\nThe previous call timed out. Use the supplied sheet and exact findings. Focus on the smallest coherent "
+    "circuit block or assigned checks, and reuse its existing verified material evidence. Limit lookup to the exact "
+    "orderable part, manufacturer ratings, pins and package. Report unresolved evidence honestly. "
+    "Finish with the requested JSON."
+)
 _CREDITS_EXHAUSTED = re.compile(r"\bout of credits\b|\binsufficient_quota\b", re.IGNORECASE)
+_QODER_QUOTA_ERROR = re.compile(r'"pricingUrl"\s*:|/pricing\?client=qoder|\binsufficient[_ ]credits\b', re.IGNORECASE)
 
 
 class CodexCLI(AgentBackend):
@@ -151,16 +184,27 @@ class CodexCLI(AgentBackend):
         return None
 
 
+def _qoder_reasoning_effort_for_budget(budget: int) -> str:
+    if budget <= 2048:
+        return "low"
+    if budget <= 8192:
+        return "medium"
+    return "high"
+
+
 @dataclass(frozen=True)
 class QoderCLI(AgentBackend):
     thinking_budget: int | None = None
     read_workspace: bool = True
     thinking_mode: Literal["disabled"] | None = None
-    name = "qodercli"
+    name = QODER_BACKEND
     executable_env = "EDA_QODER_CLI"
     windows_executables = ("qodercli.exe", "qoder.exe", "qodercli.cmd", "qoder.cmd")
     unix_executables = ("qodercli", "qoder")
     npm_entry = Path("@qoder-ai/qodercli/bundle/qodercli.js")
+
+    def __post_init__(self) -> None:
+        validate_qoder_model(self.model)
 
     def invocation(self, prompt: str, schema: Path, response_file: Path) -> tuple[list[str], str]:
         read_tools = ["Read", "Glob", "Grep"] if self.read_workspace else []
@@ -169,18 +213,27 @@ class QoderCLI(AgentBackend):
         if self.material_research:
             read_tools.extend(("WebSearch", "WebFetch"))
         command = [*self.command, "--print", "--input-format", "text", "--output-format", output_format,
-                   "--no-session-persistence", "--permission-mode", "dont_ask", "--strict-mcp-config",
+                   "--permission-mode", "dont_ask", "--strict-mcp-config",
                    "--tools", ",".join(read_tools)]
         if live:
             command.append(QODER_PARTIAL_MESSAGES)
         if self.material_research:
             command.extend(["--allowed-tools", "WebSearch,WebFetch"])
+        model = (self.model or "").strip()
+        resolved_model = QODER_MAX_MODEL if not model or model.casefold() == QODER_MAX_MODEL else model
+        is_auto = resolved_model.casefold() == QODER_MAX_MODEL
         if self.thinking_mode is not None:
-            command.extend(["--thinking", self.thinking_mode])
+            if is_auto and self.thinking_mode == "disabled":
+                # Qoder `auto` ignores `--thinking disabled` (`reasoning_effort="none"`) and falls back to settings default (`max`).
+                command.extend(["--reasoning-effort", "low"])
+            else:
+                command.extend(["--thinking", self.thinking_mode])
         elif self.thinking_budget is not None:
-            command.extend(["--thinking-budget", str(self.thinking_budget)])
-        if self.model:
-            command.extend(["--model", self.model])
+            if is_auto:
+                command.extend(["--reasoning-effort", _qoder_reasoning_effort_for_budget(self.thinking_budget)])
+            else:
+                command.extend(["--thinking-budget", str(self.thinking_budget)])
+        command.extend(["--model", resolved_model])
         instructions = ("Return one JSON object that conforms to this JSON Schema. "
                         "Put only the JSON object in the final answer, without Markdown. "
                         "Escape line breaks and other control characters in JSON strings.\n"
@@ -243,6 +296,31 @@ class QoderCLI(AgentBackend):
                              if event.get("type") == "result"), None)
         return envelope if isinstance(envelope, dict) and envelope.get("type") == "result" else None
 
+    @classmethod
+    def session_id(cls, stdout: bytes) -> str | None:
+        output = stdout.decode("utf-8-sig", errors="replace")
+        result = cls._result(output) or {}
+        initial = next((event for event in _json_events(output.splitlines())
+                        if event.get("type") == "system" and event.get("subtype") == "init"), {})
+        for session in (result.get("session_id"), initial.get("session_id")):
+            if isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", session):
+                return session
+        return None
+
+    @staticmethod
+    def is_native_crash(returncode: int, stderr: bytes) -> bool:
+        """Detect Windows/Node/libuv teardown aborts such as STATUS_STACK_BUFFER_OVERRUN or UV_HANDLE_CLOSING."""
+        return returncode < 0 or returncode >= 0xC0000000 or bool(_LIBUV_TEARDOWN_ASSERT.search(stderr))
+
+    def has_successful_result(self, stdout: bytes) -> bool:
+        """Return True when Qoder emitted a complete success envelope before crashing at process teardown."""
+        envelope = self._result(stdout.decode("utf-8-sig", errors="replace"))
+        return (
+            envelope is not None
+            and not envelope.get("is_error")
+            and envelope.get("subtype") in (None, "success")
+        )
+
     def reached_output_limit(self, stdout: bytes, stderr: bytes) -> bool:
         result = self._result(stdout.decode("utf-8-sig", errors="replace")) or {}
         if result.get("stop_reason") in {"max_tokens", "max_output_tokens"}:
@@ -254,6 +332,27 @@ class QoderCLI(AgentBackend):
         result = self._result(stdout.decode("utf-8-sig", errors="replace")) or {}
         return (_RESEARCH_LOOP in str(result.get("errors") or "").casefold()
                 or _RESEARCH_LOOP in stderr.decode("utf-8", errors="replace").casefold())
+
+    def unavailable_reason(self, stdout: bytes, stderr: bytes) -> str | None:
+        output = stdout.decode("utf-8-sig", errors="replace")
+        result = self._result(output) or {}
+        details = "\n".join((
+            str(result.get("errors") or ""),
+            str(result.get("error_message") or ""),
+            stderr.decode("utf-8", errors="replace"),
+        ))
+        if (_CREDITS_EXHAUSTED.search(details)
+                or _QODER_QUOTA_ERROR.search(details)
+                or (result.get("is_error") and str(result.get("error_code") or "") == "112")):
+            return "工作区模型额度已耗尽"
+        return None
+
+
+def focused_backend(backend: AgentBackend, *, research: bool, read_workspace: bool = False) -> AgentBackend:
+    """Run a scoped task with a small Qoder reasoning budget and only the needed tools."""
+    if isinstance(backend, QoderCLI):
+        return replace(backend, material_research=research, read_workspace=read_workspace, thinking_mode="disabled")
+    return replace(backend, material_research=research)
 
 
 BACKENDS: dict[str, type[AgentBackend]] = {CodexCLI.name: CodexCLI, QoderCLI.name: QoderCLI}
@@ -407,22 +506,39 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
     failure: Exception | None = None
     failure_kind = ""
     number = 1
+    crash_retries = 0
     payload_bytes = payload.encode("utf-8")
+    resume: tuple[str, bytes] | None = None
+    tried_resume = False
+
+    def reconnect(stdout: bytes, guidance: str, next_attempt: int) -> bool:
+        nonlocal resume
+        if (isinstance(backend, QoderCLI) and not tried_resume and next_attempt <= max_attempts
+                and (session := backend.session_id(stdout))):
+            resume = (session, ("Continue the previous task and return the complete requested JSON. "
+                                + guidance).encode("utf-8"))
+            return True
+        return False
+
     while number <= max_attempts:
         if batch_stop is not None and batch_stop.is_set():
             raise CancelledError()
         call = "AI 首次调用" if number == 1 else f"AI 调用重试 {number - 1}/{backend.max_retries}"
         attempt = f"{backend.name} · {call}"
+        arguments, stdin = command, payload_bytes
+        if resume:
+            session, stdin = resume
+            arguments = [*command, "--resume", session]
         try:
             with runtime.ai_attempt() if runtime else nullcontext():
                 if batch_stop is not None and batch_stop.is_set():
                     raise CancelledError()
-                progress(f"{attempt}开始，时限 {timeout:g} 秒")
+                progress(f"{attempt}{'续接当前会话，' if resume else '开始，'}时限 {timeout:g} 秒")
                 response_file.unlink(missing_ok=True)
                 if runtime or batch_stop is not None:
-                    result = run_streaming(command, payload_bytes, cwd, timeout, backend.name, runtime, batch_stop)
+                    result = run_streaming(arguments, stdin, cwd, timeout, backend.name, runtime, batch_stop)
                 else:
-                    result = subprocess.run(command, cwd=cwd, input=payload_bytes, capture_output=True,
+                    result = subprocess.run(arguments, cwd=cwd, input=stdin, capture_output=True,
                                             timeout=timeout, check=False)
         except AttemptInterrupted as error:
             if batch_stop is not None and batch_stop.is_set():
@@ -433,10 +549,16 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             progress(f"{attempt}已中断，继续时重做本次调用")
             continue
         except subprocess.TimeoutExpired as error:
+            tried_resume |= resume is not None
+            resume = None
             record(number, f"timed out after {timeout:g}s", error.stderr, error.stdout)
             progress(f"{attempt}超过 {timeout:g} 秒")
             failure, failure_kind = error, "timeout"
             number += 1
+            if number <= max_attempts and _TIMEOUT_RETRY_GUIDANCE not in payload:
+                payload += _TIMEOUT_RETRY_GUIDANCE
+                payload_bytes = payload.encode("utf-8")
+            reconnect(error.stdout or b"", _TIMEOUT_RETRY_GUIDANCE, number)
             continue
         record(number, f"exit code {result.returncode}", result.stderr, result.stdout)
         if (result.returncode and QODER_PARTIAL_MESSAGES in command
@@ -444,14 +566,30 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             command = [argument for argument in command if argument != QODER_PARTIAL_MESSAGES]
             progress(f"{backend.name} 当前版本使用整段消息输出，继续本次调用")
             continue
+        resumed = resume is not None
+        tried_resume |= resumed
+        resume = None
         if result.returncode and (unavailable := backend.unavailable_reason(result.stdout, result.stderr)):
             progress(f"{attempt}中止 · {unavailable}")
             raise AgentUnavailable(f"{backend.name} {unavailable}，见 {log_name}")
         if backend.reached_output_limit(result.stdout, result.stderr):
             progress(f"{attempt}触及模型输出上限")
+            if reconnect(result.stdout, "Use only the information needed for this block and answer concisely.",
+                         number + 1):
+                number += 1
+                continue
             raise AgentOutputLimit(f"{backend.name} 达到模型输出上限。详见 {log_name}")
+        recovered_crash = False
+        if result.returncode and isinstance(backend, QoderCLI) and backend.is_native_crash(result.returncode, result.stderr):
+            if backend.has_successful_result(result.stdout):
+                recovered_crash = True
+                progress(f"{attempt}进程收尾异常（退出码 {result.returncode}），已提取完整有效结果")
+            elif not resumed and crash_retries < _QODER_NATIVE_CRASH_RETRIES:
+                crash_retries += 1
+                progress(f"{attempt}进程异常退出（退出码 {result.returncode}），第 {crash_retries}/{_QODER_NATIVE_CRASH_RETRIES} 次自动重试")
+                continue
         number += 1
-        if result.returncode:
+        if result.returncode and not recovered_crash:
             if isinstance(backend, QoderCLI) and backend.stopped_repeated_tools(result.stdout, result.stderr):
                 failure = AgentResearchLoop(f"{backend.name} 停止了重复工具调用，见 {log_name}")
                 failure_kind = "exit"
@@ -466,12 +604,14 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
                                  f"{number - 1}/{max_attempts}, see {log_name}")
             failure_kind = "exit"
             progress(f"{attempt}退出码 {result.returncode}")
+            reconnect(result.stdout, "Finish only the unfinished work in this call.", number)
             continue
         try:
             response = backend.response(result.stdout, response_file)
         except DesignError as error:
             failure, failure_kind = error, "response"
             progress(f"{attempt}响应不可用 · {error}")
+            reconnect(result.stdout, "Finish only the unfinished work in this call.", number)
             continue
         response = extract_json_object(response)
         response_file.write_text(response, encoding="utf-8")
@@ -487,13 +627,14 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
             failure = DesignError(f"invalid {backend.name} response in {result_name}: {details}")
             failure_kind = "validation"
             progress(f"{attempt}结构校验失败 · {details}")
-            payload_bytes = (payload + "\n\nThe last response failed schema validation. Correct the listed fields "
-                             "while preserving the requested engineering decisions. Return only the corrected "
-                             f"JSON object. Validation errors: {details[:1800]}").encode("utf-8")
+            guidance = ("The last response failed schema validation. Correct the listed fields while preserving "
+                        f"the requested engineering decisions. Validation errors: {details[:1800]}")
+            payload_bytes = (payload + "\n\n" + guidance).encode("utf-8")
+            reconnect(result.stdout, guidance, number)
 
     if failure_kind == "timeout":
-        raise AgentError(f"{backend.name} timed out after {max_attempts} attempts of {timeout:g}s, "
-                         f"see {log_name}") from failure
+        raise AgentTimeout(f"{backend.name} timed out after {max_attempts} attempts of {timeout:g}s, "
+                           f"see {log_name}") from failure
     if failure_kind == "response":
         raise AgentError(f"{backend.name} did not return a result, {failure}, see {log_name}") from failure
     if failure_kind in {"exit", "validation"}:

@@ -6,13 +6,18 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
 
+from eda_agent import sexp
+from eda_agent.schematic import parse_schematic
+from eda_agent.schematic_project import stage_schematic_project
 from eda_agent.spec import DesignError
 from eda_agent.web import JobManager, create_server, parse_run_request, safe_artifact
 
 
 def fake_runner(job, inputs):
-    job.set_stage("write_design_requirements")
+    job.set_stage("edit_schematic_with_ai")
     inputs.output.mkdir(parents=True, exist_ok=True)
     summary = {"status": "passed", "project": inputs.project, "artifacts": {"summary": "summary.json"}}
     (inputs.output / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
@@ -21,12 +26,12 @@ def fake_runner(job, inputs):
 
 
 def approval_runner(job, inputs):
-    decision = job.wait_for_approval({"stage": "requirements", "title": "确认设计需求",
+    decision = job.wait_for_approval({"stage": "schematic", "title": "确认设计需求",
                                       "artifacts": {"设计需求": "design_requirements.docx"}})
     if decision["approved"]:
         job.apply_state({"status": "passed"})
     else:
-        job.apply_state({"status": "failed", "failed_stage": "write_design_requirements",
+        job.apply_state({"status": "failed", "failed_stage": "edit_schematic_with_ai",
                          "reason": decision["feedback"]})
 
 
@@ -132,10 +137,6 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(DesignError):
             parse_run_request({"mode": "new", "project": "demo", "task": " "})
 
-    def test_autonomous_run_rejects_manual_draft_approval(self):
-        with self.assertRaisesRegex(DesignError, "手动接受草稿请选择 1 或 2 档"):
-            parse_run_request({"mode": "new", "project": "demo", "task": "设计指示灯",
-                               "autonomy": 3, "approve": "requirements"})
 
     def test_edit_requires_existing_source_and_task(self):
         with self.assertRaises(DesignError):
@@ -275,6 +276,52 @@ class ServerTests(unittest.TestCase):
         status, payload = self.request("GET", f"/api/runs/{job_id}/file?path=../outside.json")
         self.assertEqual(status, 400)
         self.assertIn("error", payload)
+
+    def test_saved_schematic_preview_is_available_before_summary(self):
+        initialized, draw, saved, finish = (threading.Event() for _ in range(4))
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
+
+        def active_runner(job, inputs):
+            project = stage_schematic_project(inputs.project, inputs.output, None)
+            initialized.set()
+            if draw.wait(5):
+                page = project.snapshot().files[project.primary]
+                tree = sexp.parse(page.source)
+                tree.append(sexp.parse("(wire (pts (xy 10 10) (xy 20 10)))"))
+                project.write_schematic(project.primary, parse_schematic(sexp.dumps(tree)))
+                saved.set()
+                finish.wait(5)
+            job.apply_state({"status": "failed", "failed_stage": "resolve_block_materials", "reason": "fixture"})
+
+        output = Path(self.folder.name) / "design"
+        with patch.object(self.manager, "_runner", active_runner), patch(
+                "eda_agent.web_schematic.SavedSchematic.render", return_value=svg) as render:
+            job = self.manager.start(parse_run_request({"project": "demo", "task": "circuit", "output": str(output)}))
+            path = f"/api/runs/{job.id}"
+            try:
+                self.assertTrue(initialized.wait(5))
+                status, payload = self.request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["schematic_progress"]["pages"], [])
+                draw.set()
+                self.assertTrue(saved.wait(5))
+                status, payload = self.request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["status"], "running")
+                self.assertIsNone(payload["summary"])
+                [sheet] = payload["schematic_progress"]["pages"]
+                self.assertEqual(sheet["file"], "demo.kicad_sch")
+                query = urlencode({"page": sheet["id"]})
+                self.assertEqual(self.request("GET", f"{path}/schematic-preview?{query}"), (200, svg))
+                self.assertEqual(render.call_args.args[0].file, Path("demo.kicad_sch"))
+            finally:
+                finish.set()
+                draw.set()
+                self.assertTrue(job.completed.wait(5))
+            status, payload = self.request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["status"], "failed")
+            self.assertEqual(payload["schematic_progress"]["pages"], [sheet])
 
     def test_open_existing_run(self):
         output = Path(self.folder.name) / "existing"

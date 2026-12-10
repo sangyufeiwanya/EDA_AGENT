@@ -4,41 +4,28 @@ from pathlib import Path
 
 from . import sexp
 from .board import read_netlist
-from .design_document_sections import ProposalDraft
-from .document_review import RequirementsDraft
 from .kicad import KiCad, find_tools
 from .layout import place
 from .library import Library, library_parts
 from .materials import ImportedPart, LCSC_FIELD, MaterialLibrary, footprint_signature, properties
 from .schematic import parse_schematic
-from .schematic_analysis import CircuitAnalysis, FunctionalPartition
 from .schematic_project import SchematicProject, TopSheet
 from .spec import DesignError
 from .workflow import RunInputs, State, configured_agents
 
-_MODELS = {
-    "requirements": RequirementsDraft,
-    "design_plan": ProposalDraft,
-    "circuit_analysis": CircuitAnalysis,
-    "functional_partition": FunctionalPartition,
-}
+CHECKPOINT_VERSION = 2
 _LIVE_KEYS = {"inputs", "agent_backends", "kicad", "library", "materials", "spec", "netlist", "placements",
-              "schematic_project", "snapshot", "source_snapshot"}
+              "schematic_project", "snapshot"}
 
 
 def capture_state(state: State) -> dict:
     saved = {key: value for key, value in state.items() if key not in _LIVE_KEYS}
-    for key in _MODELS.keys() & saved.keys():
-        saved[key] = saved[key].model_dump(mode="json")
-
-    saved["_version"] = 1
+    saved["_version"] = CHECKPOINT_VERSION
     saved["_output"] = str(state["inputs"].output)
     if project := state.get("schematic_project"):
         saved["schematic_project"] = {"primary": str(project.primary),
                                       "roots": [[str(root.file), root.name, root.uuid] for root in project.roots]}
-        for key in ("snapshot", "source_snapshot"):
-            if key in state:
-                saved[key] = {str(path): page.source for path, page in state[key].files.items()}
+        saved["snapshot"] = {str(path): page.source for path, page in state["snapshot"].files.items()}
     if library := state.get("library"):
         saved["library"] = {
             "symbols": {key: str(path) for key, path in library.symbol_paths.items()},
@@ -54,7 +41,7 @@ def capture_state(state: State) -> dict:
 
 
 def restore_state(saved: dict, inputs: RunInputs) -> State:
-    if saved["_version"] != 1:
+    if saved.get("_version") != CHECKPOINT_VERSION:
         raise DesignError("此版本无法读取该阶段检查点")
     if not saved.get("project_initialized"):
         return {"inputs": inputs}
@@ -65,9 +52,6 @@ def restore_state(saved: dict, inputs: RunInputs) -> State:
     executable, library_root = find_tools(inputs.executable, inputs.library_root)
     kicad = KiCad(executable, output, library_root)
     state.update(inputs=inputs, kicad=kicad)
-    for key, model in _MODELS.items():
-        if key in state:
-            state[key] = model.model_validate(state[key])
     if "schematic_project" not in saved:
         return state
 
@@ -75,9 +59,8 @@ def restore_state(saved: dict, inputs: RunInputs) -> State:
     project = SchematicProject(inputs.project, output, Path(project_data["primary"]),
                                tuple(TopSheet(Path(path), name, uuid) for path, name, uuid in project_data["roots"]))
     state["schematic_project"] = project
-    for key in ("snapshot", "source_snapshot"):
-        if key in saved:
-            state[key] = project.snapshot({Path(path): parse_schematic(source) for path, source in saved[key].items()})
+    state["snapshot"] = project.snapshot({Path(path): parse_schematic(source)
+                                          for path, source in saved["snapshot"].items()})
 
     def rebase(path_text: str) -> Path:
         path = Path(path_text)

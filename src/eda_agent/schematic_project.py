@@ -3,6 +3,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import Callable
 from uuid import UUID
 
 from . import sexp
@@ -43,7 +44,8 @@ class SchematicProject:
     primary: Path
     roots: tuple[TopSheet, ...]
 
-    def snapshot(self, overrides: dict[Path, Schematic] | None = None) -> SchematicSnapshot:
+    def snapshot(self, overrides: dict[Path, Schematic] | None = None, *,
+                 read: Callable[[Path], Schematic] | None = None) -> SchematicSnapshot:
         overrides = overrides or {}
         files: dict[Path, Schematic] = {}
         pages = []
@@ -56,7 +58,8 @@ class SchematicProject:
                 raise DesignError(f"duplicate schematic sheet instance: {path}")
             if file not in files:
                 schematic = overrides.get(file)
-                files[file] = schematic or parse_schematic((self.output / file).read_text(encoding="utf-8-sig"))
+                source = self.output / file
+                files[file] = schematic or (read(source) if read else parse_schematic(source.read_text(encoding="utf-8-sig")))
             schematic = files[file]
             page_number = number or (schematic.page_number if not parents else "") or str(len(pages) + 1)
             pages.append(SheetPage(file, name, page_number, path, pins))

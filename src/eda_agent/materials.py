@@ -1,11 +1,12 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
@@ -25,8 +26,18 @@ from .spec import DesignError, MaterialSourceUnavailable
 
 LCSC_FIELD = "LCSC Part"
 LCSC_PATTERN = r"^C[0-9]+$"
+HGSEMI_OPA2322_CODE = "C54430055"
+HGSEMI_OPA2322_PDF = "https://atta.szlcsc.com/upload/public/pdf/source/20260420/404428EDB7EF49129BBD4E6DB2AF3A82.pdf"
+BOOMELE_HEADER_CODE = "C97095"
+BOOMELE_HEADER_PDF = "https://datasheet.lcsc.com/datasheet/pdf/f826a566287462f2bdeda8e9fc6f273a.pdf?productCode=C97095"
+# The regional LCSC catalogues use different names for the same orderable part.
+CATALOG_MPN_PAIRS = {
+    "C49257": {"2.54-1*3p", "2.54-1*3p针"},
+    BOOMELE_HEADER_CODE: {"2.54-2*16p", "2.54-2*16p弯针"},
+}
 _RETRYABLE_EXPORT = re.compile(
-    rb"TimeoutError|timed out|ConnectionResetError|RemoteDisconnected|UNEXPECTED_EOF_WHILE_READING|"
+    rb"TimeoutError|timed out|ConnectTimeout|ReadTimeout|SSLEOFError|SSLError|"
+    rb"ConnectionResetError|RemoteDisconnected|UNEXPECTED_EOF_WHILE_READING|"
     rb"getaddrinfo failed|temporary failure in name resolution|name or service not known|"
     rb"ConnectionRefusedError|ConnectionAbortedError|network is unreachable|"
     rb"HTTP Error (?:408|429|5\d\d)\b",
@@ -35,8 +46,8 @@ _RETRYABLE_EXPORT = re.compile(
 _EXPORT_ACCESS_DENIED = re.compile(rb"HTTP Error (?:401|403)\b", re.IGNORECASE)
 # EasyEDA occasionally answers with a dead TLS edge or throttles bursts; imports are cheap
 # compared with draft/review turns, so wait out transient failures instead of ending a round.
-_EXPORT_ATTEMPTS = 5
-_EXPORT_RETRY_DELAYS = (2, 5, 10, 20)
+_EXPORT_ATTEMPTS = 10
+_EXPORT_RETRY_DELAYS = (1, 2, 3, 4, 6, 8, 10, 12, 15)
 _EXPORT_GATE = Lock()
 
 # ST DS5319 Rev 20, Figure 8 and Tables 5 and 62. PD0/PD1 can be remapped to GPIO.
@@ -108,6 +119,10 @@ class ImportedPart:
     footprint_geometry: Counter
     revision_report: str | None = None
 
+    def matches_mpn(self, mpn: str) -> bool:
+        names = {self.mpn.casefold(), mpn.casefold()}
+        return len(names) == 1 or names == CATALOG_MPN_PAIRS.get(self.code)
+
 
 class MaterialLibrary:
     def __init__(self, output: Path, library: Library, *, include_3d: bool = True, cache_dir: Path | None = None):
@@ -115,7 +130,7 @@ class MaterialLibrary:
         self.library = library
         self.include_3d = include_3d
         cache = cache_dir or os.environ.get("EDA_LCSC_CACHE")
-        self.cache_dir = Path(cache).resolve() if not include_3d and cache else None
+        self.cache_dir = Path(cache).resolve() if cache else None
         self.parts: dict[str, ImportedPart] = {}
         self.errors: dict[str, str] = {}
         self._import_locks = {}
@@ -138,7 +153,55 @@ class MaterialLibrary:
                     message = f"{code} 导入验证失败（见 reports/easyeda2kicad-{code}.log）：{error}"
                     self.errors[code] = message
                     raise DesignError(message) from error
+            if code == BOOMELE_HEADER_CODE:
+                self.parts[code] = self.review_boomele_header(self.parts[code])
             return self.parts[code]
+
+    def review_boomele_header(self, part: ImportedPart) -> ImportedPart:
+        path = part.footprint_path
+        footprint = sexp.read(path)
+        pads = sexp.children(footprint, "pad")
+        pins = pin_signature(part.symbol)
+        numbers = {str(i) for i in range(1, 33)}
+        drills = [sexp.child(pad, "drill") for pad in pads]
+        if (not part.matches_mpn("2.54-2*16P") or properties(footprint).get(LCSC_FIELD) != part.code
+                or len(pads) != 32 or {str(pad[1]) for pad in pads} != numbers
+                or sum(pins.values()) != 32 or {str(pin[-1]) for pin in pins} != numbers
+                or any(str(pad[2]) != "thru_hole" for pad in pads)
+                or any(not drill or len(drill) != 2 or drill[1] not in (1.0, 1.199998, 1.2) for drill in drills)):
+            raise DesignError(f"{part.code} 的引脚、焊盘或钻孔与已核验的 2×16 弯针封装不一致")
+        locations = {int(pad[1]): sexp.child(pad, "at")[1:3] for pad in pads}
+        x0, y0 = locations[1]
+        row = locations[2][1] - y0
+        step = locations[3][0] - x0
+        if (round(abs(row), 3) != 2.54 or round(abs(step), 3) != 2.54
+                or any(round(x - (x0 + (number - 1) // 2 * step), 3)
+                       or round(y - (y0 + (number - 1) % 2 * row), 3)
+                       for number, (x, y) in locations.items())):
+            raise DesignError(f"{part.code} 的焊盘间距或奇偶行与已核验的封装不一致")
+        if all(drill[1] == 1.0 for drill in drills):
+            return part
+        raw_path = self.output / "libraries" / "raw" / path.parent.name / path.name
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_path.write_bytes(path.read_bytes())
+        for drill in drills:
+            drill[1] = 1.0
+        report = part.revision_report or f"reports/lcsc-{part.code}-revision.json"
+        report_path = self.output / report
+        record = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {
+            "lcsc_part": part.code, "mpn": part.mpn,
+        }
+        record.update(manufacturer_datasheet=BOOMELE_HEADER_PDF,
+                      datasheet_reference="BOOMELE 4PZ2542XXAW1491010, P.C.B Layout",
+                      raw_footprint=raw_path.relative_to(self.output).as_posix(),
+                      raw_footprint_sha256=sha256(raw_path.read_bytes()).hexdigest(),
+                      footprint=path.relative_to(self.output).as_posix())
+        record["changes"] = [*record.get("changes", []), "保留 2×16 焊盘的编号和 2.54 mm 间距，按 BOOMELE 图纸将钻孔修订为 Ø1.00 mm。"]
+        sexp.write(path, footprint)
+        record["footprint_sha256"] = sha256(path.read_bytes()).hexdigest()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return replace(part, footprint_geometry=footprint_signature(footprint), revision_report=report)
 
     @staticmethod
     def _cached_library_evidence(code: str, record: dict) -> tuple[str, str, str]:
@@ -149,9 +212,11 @@ class MaterialLibrary:
                 or sha256(symbol.encode("utf-8")).hexdigest() != record["symbol_sha256"]
                 or sha256(footprint.encode("utf-8")).hexdigest() != record["footprint_sha256"]):
             raise ValueError("cache entry does not match the requested LCSC export")
-        symbols = [properties(item) for item in sexp.children(sexp.parse(symbol), "symbol")]
-        if (sum(fields.get(LCSC_FIELD) == code and fields.get("Footprint") == f"lcsc_{code}:{Path(name).stem}"
-                for fields in symbols) != 1 or properties(sexp.parse(footprint)).get(LCSC_FIELD) != code):
+        symbols = [item for item in sexp.children(sexp.parse(symbol), "symbol")
+                   if (fields := properties(item)).get(LCSC_FIELD) == code
+                   and fields.get("Footprint") == f"lcsc_{code}:{Path(name).stem}"]
+        if (len(symbols) != 1 or properties(sexp.parse(footprint)).get(LCSC_FIELD) != code
+                or (code != HGSEMI_OPA2322_CODE and not pin_signature(symbols[0]))):
             raise ValueError("cache entry contains a different symbol or footprint")
         return symbol, footprint, name
 
@@ -165,6 +230,12 @@ class MaterialLibrary:
             folder = base.with_suffix(".pretty")
             folder.mkdir(exist_ok=True)
             (folder / name).write_text(footprint, encoding="utf-8")
+            if self.include_3d and (cached_3d := self.cache_dir / f"{code}.3dshapes").is_dir():
+                dest_3d = base.with_suffix(".3dshapes")
+                dest_3d.mkdir(exist_ok=True)
+                for item in cached_3d.iterdir():
+                    if item.is_file():
+                        shutil.copy2(item, dest_3d / item.name)
         except (OSError, ValueError, KeyError, TypeError, IndexError, ExpectClosingBracket, ExpectNothing):
             return False
         transcript.write(f"\n[Reuse verified easyeda2kicad export: {code}]\n".encode("utf-8"))
@@ -183,6 +254,16 @@ class MaterialLibrary:
                       "footprint_sha256": sha256(footprint.encode("utf-8")).hexdigest()}
             self._cached_library_evidence(code, record)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+            source_3d = symbol_path.with_suffix(".3dshapes")
+            if source_3d.is_dir():
+                files_3d = [item for item in source_3d.iterdir() if item.is_file()]
+                if files_3d:
+                    cache_3d = self.cache_dir / f"{code}.3dshapes"
+                    cache_3d.mkdir(parents=True, exist_ok=True)
+                    for item in files_3d:
+                        tmp_3d = cache_3d / f".{item.name}.{uuid4().hex}.tmp"
+                        shutil.copy2(item, tmp_3d)
+                        tmp_3d.replace(cache_3d / item.name)
             pending.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
             pending.replace(destination)
         except (OSError, ValueError, TypeError, IndexError, ExpectClosingBracket, ExpectNothing):
@@ -201,8 +282,6 @@ class MaterialLibrary:
         folder.mkdir(parents=True, exist_ok=True)
         log = self.output / "reports" / f"easyeda2kicad-{code}.log"
         targets = ["--full"] if self.include_3d else ["--symbol", "--footprint"]
-        command = [sys.executable, "-m", "easyeda2kicad", *targets, "--lcsc_id", code,
-                   "--output", str(base), "--project-relative"]
         runtime = current_runtime.get()
         symbol_path = base.with_suffix(".kicad_sym")
         with log.open("wb") as transcript:
@@ -215,6 +294,9 @@ class MaterialLibrary:
                     runtime.wait_if_paused()
                     runtime.event("tool", f"导入立创器件 {code} · 第 {attempt} 次", f"reports/{log.name}")
                 # An aborted export may have already written this code's symbol. Refresh it together with its footprint.
+                module = "eda_agent.easyeda_cn" if attempt % 2 == 0 else "easyeda2kicad"
+                command = [sys.executable, "-m", module, *targets, "--lcsc_id", code,
+                           "--output", str(base), "--project-relative"]
                 args = [*command, "--overwrite"] if symbol_path.is_file() else command
                 try:
                     with _EXPORT_GATE:
@@ -269,24 +351,51 @@ class MaterialLibrary:
             symbol_path, footprint_path, revision = self.write_revision(
                 code, symbol_path, footprint_path, revised_library, revised_footprint,
             )
-            symbol, footprint = revised_symbol, revised_footprint
+            symbol = self._read_exported_symbol(symbol_path, code)
+            footprint = revised_footprint
         else:
             corrections = {"lcsc_catalog": fields.get("Datasheet")}
-            if verified := VERIFIED_PINOUTS.get(code):
+            if code == HGSEMI_OPA2322_CODE and not pin_signature(symbol):
+                if (mpn, name) != ("OPA2322MM/TR-HG", "MSOP-8_L3.0-W3.0-P0.65-LS4.9-BL"):
+                    raise DesignError("HGSEMI 运放的订货型号或封装与厂家资料不一致")
+                revised_symbol = restore_hgsemi_opa2322(symbol, footprint)
+                corrections.update(manufacturer_datasheet=HGSEMI_OPA2322_PDF,
+                                   datasheet_reference="HGSEMI OPA322/2322/4322 V1.1，第 1、3、18 页",
+                                   changes=["按 HGSEMI MSOP-8 顶视图补齐空符号的 1–8 脚，保留同料号导入封装。"])
+            elif verified := VERIFIED_PINOUTS.get(code):
                 if (mpn, name) != (verified.mpn, verified.footprint):
                     raise DesignError(f"{code} 的订货型号或封装与已核对的 {verified.reference} 不一致")
                 revised_symbol = revise_verified_pinout(symbol, footprint, verified)
                 corrections.update(manufacturer_datasheet=verified.source, datasheet_reference=verified.reference,
                                    changes=["按厂家资料补齐电气类型，保留原始引脚几何及封装。"])
             else:
-                revised_symbol = revise_two_terminal_resistor(symbol, footprint)
-                corrections["changes"] = ["将立创双端电阻的输入型引脚更正为无源引脚，保留原始引脚几何及封装。"]
+                revised_symbol, changes = revise_passive_symbol(symbol, footprint)
+                corrections["changes"] = changes
             if revised_symbol is not None:
                 revised_library = [revised_symbol if item is symbol else item for item in symbol_library]
                 revision = self.write_symbol_revision(code, mpn, symbol_path, footprint_path, revised_library, corrections)
-                symbol = revised_symbol
+                symbol = self._read_exported_symbol(symbol_path, code)
+            elif self._upgrade_symbol_library(code, symbol_library, symbol_path):
+                symbol = self._read_exported_symbol(symbol_path, code)
+        if not pin_signature(symbol):
+            raise DesignError("同料号导出的实体器件符号没有引脚")
         return ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path,
                             footprint_signature(footprint), revision)
+
+    def _upgrade_symbol_library(self, code: str, library: list, symbol_path: Path) -> bool:
+        if self.library.kicad is None:
+            return False
+        version = sexp.child(library, "version")
+        if version and isinstance(version[1], int) and version[1] >= 20251024:
+            return False
+        self.library.kicad.run(f"symbol-upgrade-{code}", ["sym", "upgrade", "--force", str(symbol_path)])
+        return True
+
+    @staticmethod
+    def _read_exported_symbol(symbol_path: Path, code: str) -> list:
+        symbol_library = sexp.read(symbol_path)
+        return next(item for item in sexp.children(symbol_library, "symbol")
+                    if properties(item).get(LCSC_FIELD) == code)
 
     def write_symbol_revision(self, code: str, mpn: str, symbol_path: Path, footprint_path: Path,
                               library: list, corrections: dict) -> str:
@@ -295,6 +404,7 @@ class MaterialLibrary:
         raw_symbol = raw_directory / symbol_path.name
         raw_symbol.write_bytes(symbol_path.read_bytes())
         sexp.write(symbol_path, library)
+        self._upgrade_symbol_library(code, library, symbol_path)
         report = f"reports/lcsc-{code}-revision.json"
         record = {
             "lcsc_part": code, "mpn": mpn, **corrections,
@@ -315,6 +425,7 @@ class MaterialLibrary:
         footprint_path = folder / raw_footprint.parent.name / raw_footprint.name
         footprint_path.parent.mkdir(parents=True, exist_ok=True)
         sexp.write(symbol_path, symbol)
+        self._upgrade_symbol_library(code, symbol, symbol_path)
         sexp.write(footprint_path, footprint)
         report = f"reports/lcsc-{code}-revision.json"
 
@@ -446,6 +557,34 @@ class MaterialLibrary:
             raise DesignError(f"封装的图形或焊盘与 {part.code} 的导入结果不一致")
 
 
+PASSIVE_REF_PREFIXES = {"R", "C", "L", "FB", "D", "LED", "TVS", "X", "Y", "F", "J", "P", "CN", "H", "TP", "T"}
+PASSIVE_KEYWORD_TERMS = (
+    "resistor", "capacitor", "mlcc", "inductor", "ferrite", "bead", "diode", "led", "tvs", "esd",
+    "schottky", "zener", "crystal", "resonator", "fuse", "connector", "header", "terminal",
+    "test ring", "thimble", "pin header",
+)
+
+
+def _hide_redundant_two_pin_names(symbol: list) -> bool:
+    pins = [pin for unit in sexp.children(symbol, "symbol") for pin in sexp.children(unit, "pin")]
+    if len(pins) != 2:
+        return False
+    if not all((sexp.child(pin, "name") or [None, None])[1] == (sexp.child(pin, "number") or [None, None])[1]
+               for pin in pins):
+        return False
+    pin_names = sexp.child(symbol, "pin_names")
+    if pin_names is None:
+        symbol.insert(2, sexp.node("pin_names", sexp.node("hide", sexp.Symbol("yes"))))
+        return True
+    hide = sexp.child(pin_names, "hide")
+    if hide is not None and len(hide) >= 2 and str(hide[1]) == "yes":
+        return False
+    if sexp.Symbol("hide") in pin_names:
+        return False
+    pin_names.append(sexp.node("hide", sexp.Symbol("yes")))
+    return True
+
+
 def revise_two_terminal_resistor(symbol: list, footprint: list) -> list | None:
     fields = properties(symbol)
     if fields.get("Reference") != "R" or fields.get("ki_keywords") != "Resistors":
@@ -465,6 +604,74 @@ def revise_two_terminal_resistor(symbol: list, footprint: list) -> list | None:
     for pin in pins(corrected):
         pin[1] = sexp.Symbol("passive")
     return corrected
+
+
+def revise_passive_symbol(symbol: list, footprint: list) -> tuple[list | None, list[str]]:
+    """Normalize EasyEDA passive/connector pins to passive and hide redundant 2-pin name labels."""
+    changes: list[str] = []
+    if resistor := revise_two_terminal_resistor(symbol, footprint):
+        corrected = resistor
+        changes.append("将立创双端电阻的输入型引脚更正为无源引脚，保留原始引脚几何及封装。")
+        if _hide_redundant_two_pin_names(corrected):
+            changes.append("隐藏与引脚编号重复的双端引脚名称，避免符号内部文字重叠。")
+        return corrected, changes
+
+    fields = properties(symbol)
+    ref_prefix = fields.get("Reference", "").strip().upper()
+    text = f"{fields.get('ki_keywords', '')} {fields.get('ki_description', '')}".casefold()
+    if ref_prefix not in PASSIVE_REF_PREFIXES and not any(term in text for term in PASSIVE_KEYWORD_TERMS):
+        return None, changes
+
+    def pins(definition: list) -> list[list]:
+        return [pin for unit in sexp.children(definition, "symbol") for pin in sexp.children(unit, "pin")]
+
+    imported = pins(symbol)
+    if not imported:
+        return None, changes
+    pin_numbers = [str((sexp.child(pin, "number") or [None, ""])[1]) for pin in imported]
+    pad_numbers = [str(pad[1]) for pad in sexp.children(footprint, "pad") if pad[1]]
+    if len(pin_numbers) != len(set(pin_numbers)) or len(pin_numbers) != len(pad_numbers) or set(pin_numbers) != set(pad_numbers):
+        return None, changes
+
+    types = {str(pin[1]) for pin in imported}
+    corrected = deepcopy(symbol)
+    if types <= {"input", "unspecified", "passive"} and types & {"input", "unspecified"}:
+        for pin in pins(corrected):
+            pin[1] = sexp.Symbol("passive")
+        changes.append("将立创无源/分立/接插件符号的未指定或输入型引脚更正为无源引脚，保留原始引脚几何及封装。")
+    if _hide_redundant_two_pin_names(corrected):
+        changes.append("隐藏与引脚编号重复的双端引脚名称，避免符号内部文字重叠。")
+    return (corrected, changes) if changes else (None, changes)
+
+
+def restore_hgsemi_opa2322(symbol: list, footprint: list) -> list:
+    pads = sexp.children(footprint, "pad")
+    if len(pads) != 8 or {str(pad[1]) for pad in pads} != set("12345678"):
+        raise DesignError("HGSEMI MSOP-8 导入封装缺少对应的 1–8 号焊盘")
+    positions = {str(pad[1]): sexp.child(pad, "at")[1:3] for pad in pads}
+    for bank in ("1234", "8765"):
+        row = [positions[number] for number in bank]
+        if any(abs(right[0] - left[0] - 0.65) > 0.02 or right[1] != left[1]
+               for left, right in zip(row, row[1:])):
+            raise DesignError("HGSEMI MSOP-8 导入封装的焊盘排布与 0.65 mm 间距不一致")
+    node, token = sexp.node, sexp.Symbol
+    restored = deepcopy(symbol)
+    unit = node("symbol", f"{symbol[1]}_0_1",
+                node("rectangle", node("start", -5.08, 6.35), node("end", 5.08, -6.35),
+                     node("stroke", node("width", 0.254), node("type", token("default"))),
+                     node("fill", node("type", token("background")))))
+    names = ("OUTA", "-INA", "+INA", "-VS", "+INB", "-INB", "OUTB", "+VS")
+    types = ("output", "input", "input", "power_in", "input", "input", "output", "power_in")
+    for number, (name, kind) in enumerate(zip(names, types, strict=True), 1):
+        left = number <= 4
+        row = number - 1 if left else 8 - number
+        text_effects = node("effects", node("font", node("size", 1.0, 1.0)))
+        unit.append(node("pin", token(kind), token("line"),
+                         node("at", -7.62 if left else 7.62, sexp.mm(3.81 - 2.54 * row), 0 if left else 180),
+                         node("length", 2.54), node("name", name, text_effects),
+                         node("number", str(number), deepcopy(text_effects))))
+    restored.append(unit)
+    return restored
 
 
 def revise_verified_pinout(symbol: list, footprint: list, verified: VerifiedPinout) -> list:

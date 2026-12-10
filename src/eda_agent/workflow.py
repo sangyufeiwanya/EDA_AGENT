@@ -6,76 +6,33 @@ from typing import Callable, Literal, TypedDict
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
-from .agent_backends import (DEFAULT_DOCUMENT_ROUNDS, DEFAULT_MAX_PARALLEL_AGENTS, DESIGN_STAGES, AgentBackend, AgentStage,
-                             read_config, resolve_stage_backends)
-from .board import SchematicNetlist, read_netlist, verify_board_netlist, write_board
-from .design_docs import (PROPOSAL, REQUIREMENTS, artifact_link, common_fields, load_templates, markdown_text,
-                          quote_block, source_components, write_document)
-from .design_document_sections import (PROPOSAL_CRITERIA, PROPOSAL_INSTRUCTIONS, PROPOSAL_OUTLINE,
-                                       REQUIREMENTS_CRITERIA, REQUIREMENTS_INSTRUCTIONS, REQUIREMENTS_OUTLINE,
-                                       ProposalDraft, proposal_review_dependencies, proposal_sections, requirement_sections,
-                                       validate_proposal_completeness)
-from .design_plan import PLAN_INSTRUCTIONS, PLAN_REPORT, DesignProposal, validate_plan_parts, verify_design_plan
-from .document_review import RequirementsDraft, draft_and_review
+from . import sexp
+from .ads8588s import ADC_CODE, repair_serial_draft, repair_serial_plan, serial_evidence
+from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
+from .board import SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
-from .materials import MaterialLibrary
-from .proposal_batches import PUBLISHED_PIN_GUIDANCE, ProposalChapter, ProposalOutline, draft_proposal
-from .requirement_batches import draft_requirements
+from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
-from .schematic_ai import edit_schematic
-from .schematic_analysis import (CIRCUIT_ANALYSIS_REPORT, FUNCTIONAL_PARTITION_REPORT, CircuitAnalysis,
-                                 FunctionalPartition, analyze_circuit, partition_circuit, verify_planned_connectivity,
-                                 verify_source_connectivity)
-from .schematic_layout import LAYOUT_REPORT, LayoutPlan, plan_schematic_layout
-from .schematic_layout_check import check_layout
-from .schematic_native import plan_supply_markers, render_native_schematic
+from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
+from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue,
+                               acquisition_findings, block_library, commit_block, draw_block, plan_blocks,
+                               review_block_drawings, revise_interface, source_block, write_block_report)
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_review import REVIEW_REPORT, review_project
-from .spec import AgentError, BoardDesign, BoardRules, DesignError, Point, TemplateError
-from .word_template import PROPOSAL_DOCX, REQUIREMENTS_DOCX, TEMPLATE_NAMES, render_markdown, word_template
+from .spec import AgentError, AgentUnavailable, BoardDesign, BoardRules, DesignError, Point
 
 
 ROUTING_VIOLATIONS = {
     "clearance", "copper_edge_clearance", "hole_clearance", "hole_to_hole", "shorting_items",
     "track_dangling", "tracks_crossing", "unconnected_items", "via_dangling",
 }
-MAX_SCHEMATIC_DRAFTS = 3
-MAX_AUTONOMY_DRAFTS = 5
-MAX_AUTONOMOUS_PROPOSAL_REPLANS = 1
-MAX_DOCUMENT_ATTEMPTS = 3
 MAX_HUMAN_SCHEMATIC_RETRIES = 3
-AUTONOMY_REQUIREMENTS = ("\n\nResolve unspecified design choices autonomously. For each consequential choice, "
-                         "choose a feasible engineering assumption, identify it as an assumption, and record its "
-                         "basis, measurable limits and verification in the corresponding requirement. Preserve "
-                         "explicit user requirements. If an essential input cannot be resolved on a defensible "
-                         "basis, record that blocker in open_questions. Reserve that list for blockers. Never "
-                         "invent source evidence. Populate each field in required_engineering_bounds. The "
-                         "program renders those bounds as separately numbered performance requirements. "
-                         "For low_current_input choose the maximum burden voltage across operating conditions, "
-                         "minimum DC source shunt resistance and an allocated current error; show how they fit "
-                         "the minimum-current total error budget. Use megaohms for the source shunt resistance. "
-                         "The error in nA is burden in mV divided by resistance in MΩ. For example, 5 mV and "
-                         "10 kΩ (0.01 MΩ) yield 500 nA. A 1 nA allocation at 5 mV requires at least 5 MΩ. "
-                         "Use the same bounds and units in the overview, rationale and rows. "
-                         "For dc_power choose the maximum steady input "
-                         "current and the peak and duration of startup inrush. Provide a design basis at the "
-                         "specified input voltage range and worst-case load. Use consistent bounds in related "
-                         "requirements, including protection and error budget.")
-AUTONOMY_REQUIREMENTS_REVIEW = ("\n\nAccept a clearly identified engineering assumption for an unspecified "
-                                "choice if its limits, rationale and acceptance test are defensible. Return a "
-                                "concrete engineering correction for missing limits or unsupported assumptions, "
-                                "including a defensible value or bounded alternative when possible. Examine all "
-                                "applicable input and power limits on every round. A selected assumption with "
-                                "a measurable acceptance test does not require user confirmation.")
-AUTONOMY_PROPOSAL = ("\n\nResolve design choices autonomously within the approved requirements. Propose a "
-                     "concrete alternative when a previous choice cannot be verified. Record the evidence and "
-                     "trade-offs. Report any remaining blocker explicitly; never invent part numbers, pinouts or "
-                     "verification evidence.")
 
 
 def default_run_output(project: str) -> Path:
@@ -97,19 +54,13 @@ class RunInputs:
     codex: Path | None = None
     model: str | None = None
     agent_config: Path | None = None
-    templates_dir: Path | None = None
     review: bool = False
     review_progress: Callable[[str], None] | None = None
     stage_progress: Callable[[str], None] | None = None
     layout_only: bool = False
-    approve: str | None = None
     autonomy: int = 2
     approval: Callable[[dict], dict] | None = None
     runtime: RunRuntime | None = None
-    resume_document: str | None = None
-    requirements_candidate: RequirementsDraft | None = None
-    proposal_framework: ProposalOutline | None = None
-    proposal_chapters: tuple[ProposalChapter, ...] = ()
 
 
 class State(TypedDict, total=False):
@@ -118,54 +69,47 @@ class State(TypedDict, total=False):
     spec: BoardDesign
     schematic_project: SchematicProject
     snapshot: SchematicSnapshot
-    source_snapshot: SchematicSnapshot
+    source_labels: list[str]
+    source_sheets: dict[str, str]
     kicad: KiCad
     kicad_version: str
     agent_backends: dict[AgentStage, AgentBackend]
-    max_document_rounds: int
-    max_parallel_agents: int
+    max_schematic_rounds: int
     library: Library
     materials: MaterialLibrary
     netlist: SchematicNetlist
     placements: list[Placement]
-    templates: dict[str, str]
-    document_fields: dict[str, str]
-    requirements: RequirementsDraft
-    reviewed_requirements_text: str
-    reviewed_proposal_text: str
     artifacts: dict[str, str]
     erc: dict | None
-    design_plan: DesignProposal
-    design_plan_verified: bool | None
-    circuit_analysis: CircuitAnalysis
-    functional_partition: FunctionalPartition
-    schematic_layout: dict
     schematic_draft: int
-    layout_feedback: list[str]
-    layout_retry: Literal["redraw", "replan", "revise_proposal"] | None
-    layout_audits: list[dict]
+    edit_attempt: int
+    review_attempt: int
+    review_retries: int
+    review_retry: bool
+    schematic_design: dict
+    block_plan: dict
+    block_queue: list[str]
+    block_records: dict
+    block_action: str
+    planning_attempt: int
+    planning_findings: list[str]
+    schematic_feedback: list[str]
+    revise_schematic: bool
     preview_attempts: list[dict]
-    schematic_review: dict
+    schematic_review: dict | None
     ai_summary: str
     attempts: list[dict]
     handoff: dict
     human_approvals: list[dict]
     human_stage: str | None
     human_feedback: str | None
-    document_attempts: dict[str, int]
-    proposal_replans: int
-    proposal_rounds_used: int
-    proposal_feedback: list[dict]
     human_schematic_retries: int
-    autonomy_notes: list[str]
-    auto_approved: list[str]
     status: Literal["passed", "failed", "error", "needs_human_review"] | None
     failed_stage: str
     reason: str
 
 
 REUSABLE_OUTPUT_ENTRIES = {"reports", "summary.json", ".kicad-config"}
-APPROVE_STAGES = {"requirements": "write_design_requirements", "proposal": "write_design_proposal"}
 
 
 def reserve_output_directory(output: Path) -> Path:
@@ -177,60 +121,6 @@ def reserve_output_directory(output: Path) -> Path:
     return output
 
 
-def resume_output_directory(output: Path, approve: str) -> Path:
-    """Reopen the directory of a documented handoff so an approved draft can continue."""
-    if approve not in APPROVE_STAGES:
-        raise DesignError(f"不支持接受草稿的阶段：{approve}")
-    output = output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    try:
-        summary = json.loads((output / "summary.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError) as error:
-        raise DesignError(f"无法继续：目录中没有可读取的 summary.json（{output}）") from error
-    expected = APPROVE_STAGES[approve]
-    if summary.get("failed_stage") != expected:
-        found = summary.get("failed_stage") or "无失败阶段"
-        raise DesignError(f"无法继续：上次运行停在 {found}，不是 {expected} 的人工审核交接")
-    (output / "reports").mkdir(exist_ok=True)
-    return output
-
-
-def load_reviewed_draft(output: Path, document: str, model, *, approved: bool, attempt_number: int = 1):
-    folder = output / "reports" / Path(document).stem
-    if attempt_number > 1:
-        folder = folder / f"attempt-{attempt_number:02d}"
-    review = folder / "review.json"
-    try:
-        record = json.loads(review.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError) as error:
-        raise DesignError(f"找不到可继续的审核记录：{review.relative_to(output).as_posix()}") from error
-    rounds = [item for item in record.get("rounds") or [] if isinstance(item, dict)]
-    if approved:
-        number = record.get("approved_round")
-        attempt = next((item for item in rounds if item.get("round") == number), None)
-        role = "已通过的"
-    else:
-        attempt = next((item for item in reversed(rounds) if item.get("structured_draft")), None)
-        role = "最后一轮"
-    if attempt is None or not attempt.get("structured_draft"):
-        raise DesignError(f"没有找到{role}结构化草稿：{review.relative_to(output).as_posix()}")
-    path = output / attempt["structured_draft"]
-    try:
-        return model.model_validate_json(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError) as error:
-        raise DesignError(f"草稿无法解析：{path.relative_to(output).as_posix()}（{error}）") from error
-
-
-def latest_review_attempt(output: Path, document: str) -> int:
-    folder = output / "reports" / Path(document).stem
-    numbers = [1]
-    for child in folder.glob("attempt-*"):
-        suffix = child.name.removeprefix("attempt-")
-        if suffix.isdigit():
-            numbers.append(int(suffix))
-    return max(numbers)
-
-
 def configured_agents(inputs: RunInputs) -> dict:
     if not (inputs.task or inputs.review):
         return {}
@@ -239,8 +129,7 @@ def configured_agents(inputs: RunInputs) -> dict:
     result = {"agent_backends": resolve_stage_backends(config, config_path, stages, codex_override=inputs.codex,
                                                         model_override=inputs.model)}
     if inputs.task:
-        result["max_document_rounds"] = config.max_document_rounds
-        result["max_parallel_agents"] = config.max_parallel_agents
+        result["max_schematic_rounds"] = config.max_schematic_rounds
     return result
 
 
@@ -252,26 +141,16 @@ def prepare_project(state: State) -> dict:
         raise DesignError("a new schematic requires an AI task")
     if inputs.layout_only and (inputs.schematic is None or not inputs.task):
         raise DesignError("layout-only mode requires an existing schematic and an AI task")
-    if inputs.approve and not inputs.task:
-        raise DesignError("接受文档草稿继续运行需要设计任务")
     if inputs.autonomy not in {1, 2, 3}:
         raise DesignError("AI 辅助程度必须是 1、2 或 3")
-    if inputs.autonomy == 3 and inputs.approve:
-        raise DesignError("3 档自动起草、修订和审核文档，手动接受草稿请选择 1 或 2 档")
     if inputs.autonomy == 1 and inputs.approval is None:
         raise DesignError("1 档需要人工审核，但本次运行没有提供审批接口")
     if inputs.schematic is not None and not inputs.schematic.is_file():
         raise DesignError(f"找不到输入工程或原理图 {inputs.schematic}")
     inputs = replace(inputs, schematic=inputs.schematic.resolve() if inputs.schematic else None)
-    # Preflight templates, backends and KiCad before reserving the directory or calling any AI stage.
-    # Tool and configuration errors then neither consume document rounds nor lock the output directory.
     result = configured_agents(inputs)
-    directory = inputs.templates_dir
-    has_word = inputs.task and directory is not None and any((directory / name).is_file()
-                                                             for name in TEMPLATE_NAMES.values())
-    result["templates"] = load_templates(directory, allow_word=bool(has_word))
     executable, library_root = find_tools(inputs.executable, inputs.library_root)
-    output = resume_output_directory(inputs.output, inputs.approve) if inputs.approve else reserve_output_directory(inputs.output)
+    output = reserve_output_directory(inputs.output)
     inputs = replace(inputs, output=output)
     kicad = KiCad(executable, inputs.output, library_root)
     return {**result, "inputs": inputs, "kicad": kicad, "kicad_version": kicad.version(),
@@ -287,32 +166,28 @@ def load_schematic(state: State) -> dict:
     artifacts = {**state["artifacts"], "project": project_file.name, "schematic": project.primary.as_posix(),
                  "rules": project_file.with_suffix(".kicad_dru").name}
     snapshot = project.snapshot()
-    return {"schematic_project": project, "snapshot": snapshot, "source_snapshot": snapshot, "library": library,
+    source_labels = []
+    if inputs.layout_only:
+        source_netlist = kicad.export_netlist(inputs.output / project.primary, name="source-netlist")
+        artifacts["source_netlist"] = source_netlist.relative_to(inputs.output).as_posix()
+        source_labels = sorted({label[1] for sheet in snapshot.files.values()
+                                for kind in ("label", "global_label", "hierarchical_label")
+                                for label in sexp.children(sexp.parse(sheet.source), kind)})
+    source_sheets = ({path.as_posix(): sheet.source for path, sheet in snapshot.files.items()}
+                     if inputs.task and inputs.schematic else {})
+    return {"schematic_project": project, "snapshot": snapshot, "library": library,
             "kicad": kicad, "materials": MaterialLibrary(inputs.output, library, include_3d=not inputs.schematic_only),
-            "artifacts": artifacts}
-
-
-def document_context(inputs: RunInputs, fields: dict[str, str]) -> dict:
-    return {
-        "project": inputs.project, "user_task": inputs.task,
-        "input": inputs.schematic.name if inputs.schematic else "从空白原理图新建。",
-        "deliverables": fields["scope"], "board_constraints": fields["board_constraints"],
-        "engineering_acceptance": fields["acceptance"], "layout_only": inputs.layout_only,
-    }
-
-
-def document_handoff(stage: str, report: str, *, max_rounds: int, autonomous: bool = False) -> dict:
-    detail = "自动修订已结束" if autonomous else "请人工接入并处理审核问题"
-    return {"status": "failed" if autonomous else "needs_human_review", "failed_stage": stage,
-            "reason": f"设计文档经过 {max_rounds} 轮仍未通过，{detail}。详见 {report}"}
+            "artifacts": artifacts, "source_labels": source_labels, "source_sheets": source_sheets}
 
 
 HANDOFF_TITLES = {
-    "write_design_requirements": "设计需求需要人工介入",
-    "write_design_proposal": "设计方案需要人工介入",
+    "resolve_block_materials": "功能块物料核验未通过",
+    "draw_function_block": "功能块原理图需要处理",
+    "edit_schematic_with_ai": "原理图草图需要处理",
     "review_schematic": "原理图 AI 审核未通过",
     "verify_schematic": "原理图验证未通过",
     "preview_schematic": "原理图视觉检查未通过",
+    "place_board": "PCB 自动布局前置检查未通过",
     "verify_board": "PCB 验证未通过",
 }
 
@@ -329,567 +204,609 @@ def next_output_path(output: Path, suffix: str) -> str:
     return candidate.as_posix()
 
 
-def last_review_draft(output: Path, report: str | None, *, include_structured: bool = False) -> str | None:
-    if not report:
-        return None
-    try:
-        record = json.loads((output / report).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError):
-        return None
-    for attempt in reversed(record.get("rounds") or []):
-        if isinstance(attempt, dict):
-            draft = attempt.get("draft") or (attempt.get("structured_draft") if include_structured else None)
-            if draft and (output / draft).is_file():
-                return draft
-    return None
-
-
 def build_handoff(state: State) -> dict:
-    """Describe how a human continues a run that stopped short of passing."""
     inputs, artifacts = state["inputs"], state.get("artifacts") or {}
-    status, stage = state.get("status"), state.get("failed_stage") or ""
+    stage = state.get("failed_stage") or ""
     output = inputs.output
-    actions: list[dict] = []
+    actions = []
 
-    def add_open(label: str, path: str | None) -> None:
+    for key, label in (("schematic_blocks", "查看功能块进度与物料核验"),
+                       ("schematic_design", "查看设计取值与剩余问题"), ("ai_edits", "查看最近一轮绘图结果"),
+                       ("schematic_ai_log", "查看绘图日志"),
+                       ("schematic_review", "查看逐页审核"), ("erc_report", "查看 ERC 报告"),
+                       ("visual_review", "查看视觉检查"), ("drc_report", "查看 DRC 报告")):
+        path = artifacts.get(key)
         if path and (output / path).is_file():
             actions.append({"kind": "open", "label": label, "path": path})
+    if not artifacts.get("drc_report") and (attempts := state.get("attempts")):
+        if drc := attempts[-1].get("drc"):
+            actions.append({"kind": "open", "label": "查看 DRC 报告", "path": drc["report"]})
 
-    def add_retry() -> None:
-        actions.append({"kind": "rerun", "label": "修改输入后重新运行",
-                        "output": next_output_path(output, "rerun")})
-
-    if stage == "write_design_requirements":
-        steps = [
-            "打开审核记录，逐条核对最后一轮的阻断意见，并查看该轮草稿确认实际提交内容。",
-            "判断问题来自任务描述或约束缺失、器件与封装选择不当，还是审核意见需要人工裁决。",
-            "若判断最后一轮草稿可以接受，可直接“接受最后一轮草稿并继续”；否则修改输入后重新运行，"
-            "重新运行会重新起草并由独立会话审核。",
-        ]
-        report = artifacts.get("requirements_review")
-        draft = last_review_draft(output, report)
-        add_open("查看审核记录", report)
-        add_open("查看最后一轮草稿", draft)
-        if status == "needs_human_review" and draft:
-            actions.append({"kind": "approve", "label": "接受最后一轮草稿并继续",
-                            "approve": "requirements", "output": output.as_posix()})
-        add_retry()
-    elif stage == "write_design_proposal":
-        steps = [
-            "打开方案审核记录，逐条核对最后一轮的阻断意见，并查看该轮草稿确认实际提交内容。",
-            "判断问题来自需求覆盖、器件与封装选择、关键连接，还是审核意见需要人工裁决。",
-            "若判断最后一轮草稿可以接受，可直接“接受最后一轮草稿并继续”，已通过审核的需求会沿用；"
-            "否则修改输入后重新运行，需求和方案都会重新起草和审核。",
-        ]
-        report = artifacts.get("proposal_review")
-        draft = last_review_draft(output, report)
-        add_open("查看审核记录", report)
-        add_open("查看最后一轮草稿", draft)
-        if status == "needs_human_review" and draft:
-            actions.append({"kind": "approve", "label": "接受最后一轮草稿并继续",
-                            "approve": "proposal", "output": output.as_posix()})
-        add_retry()
-    else:
-        if stage == "review_schematic":
-            steps = [
-                "打开原理图审核报告，按页码与位号核对未通过的检查项和模型建议。",
-                "在 KiCad 中修正对应页的符号、LCSC 料号、封装或连接，保存工程。",
-                "使用“用修复后的工程继续验证”，工作流会在新目录中重新执行 AI 审核、ERC 和后续 PCB 流程；"
-                "如不需要再次 AI 审核，可在表单中取消“启用 AI 逐页审核”。",
-            ]
-            add_open("查看审核报告", artifacts.get("schematic_review") or REVIEW_REPORT)
-        elif stage == "verify_schematic":
-            steps = [
-                "查看 ERC、布局一致性或网表报告，确认失败来自电气规则、版面对齐还是设计计划不一致。",
-                "在 KiCad 中修正原理图；如果是板框或固定位置冲突，同时调整板规或封装位置。",
-                "使用“用修复后的工程继续验证”；修复要落在原理图上，只改报告或输出文档不会生效。",
-            ]
-            add_open("查看布局一致性报告", artifacts.get("layout_conformance"))
-            add_open("查看 ERC 报告", (state.get("erc") or {}).get("report"))
-        elif stage == "preview_schematic":
-            steps = [
-                "打开视觉检查报告，按页核对重叠、越界、不可读标注等错误。",
-                "在 KiCad 中调整符号和标注位置，保存工程。",
-                "使用“用修复后的工程继续验证”，重新渲染并检查后进入 PCB 流程。",
-            ]
-            add_open("查看视觉检查报告", artifacts.get("visual_review"))
-        elif stage == "verify_board":
-            steps = [
-                "查看最近一次 DRC 报告，确认剩余违规、未布线连接或与原理图不一致的项。",
-                "优先修正原理图、板规或固定封装位置；工作流会重新生成 PCB，直接在 PCB 上改线不会被沿用。",
-                "使用“用修复后的工程继续验证”，或调整板规后重新运行。",
-            ]
-            attempts = state.get("attempts") or []
-            drc = attempts[-1].get("drc") if attempts else None
-            add_open("查看 DRC 报告", drc.get("report") if isinstance(drc, dict) else None)
-        else:
-            steps = [
-                "查看日志、错误信息和 reports/ 下的报告，确认中止原因。",
-                "修正输入路径、后端配置、模板或 KiCad 环境后重新运行。",
-                "如已生成可修复的 KiCad 工程，可打开工程修正后使用“用修复后的工程继续验证”。",
-            ]
-        project = artifacts.get("project")
-        if inputs.task:
-            steps = [steps[0], "按报告补齐需求、方案或物料证据，再使用原设计任务重新运行。"]
-        elif project and (output / project).is_file():
-            actions.append({
-                "kind": "continue", "label": "用修复后的工程继续验证", "source": project,
-                "output": next_output_path(output, "continue"),
-                "review": stage == "review_schematic", "schematic_only": inputs.schematic_only,
-            })
-        add_retry()
-        title = HANDOFF_TITLES.get(stage, "运行未完成，需要人工处理")
-        if status == "error":
-            steps.insert(0, "本次运行因工具或后端错误中止，请先根据失败原因和日志修复环境，再继续。")
-        return {"stage": stage or None, "title": title, "steps": steps, "actions": actions}
-
-    title = HANDOFF_TITLES.get(stage, "设计文档需要人工介入")
-    if status == "error":
-        steps.insert(0, "本次运行因工具或后端错误中止，请先根据失败原因和日志修复环境，再重新运行。")
-    return {"stage": stage, "title": title, "steps": steps, "actions": actions}
+    steps = ["查看失败原因和相关报告，按页码、位号或网络定位问题。"]
+    project = artifacts.get("project")
+    if project and (output / project).is_file():
+        actions.append({"kind": "open", "label": "查看 KiCad 工程文件", "path": project})
+        if stage == "place_board":
+            actions.append({"kind": "continue", "label": "仅验证并交付当前原理图", "source": project,
+                            "output": next_output_path(output, "schematic-only"),
+                            "review": False, "schematic_only": True})
+        elif inputs.task and not inputs.layout_only:
+            steps.append("可在 KiCad 中修复草图，或以此工程为源继续修改并保留原任务约束。")
+            actions.append({"kind": "edit", "label": "从当前原理图继续修改", "source": project,
+                            "output": next_output_path(output, "continue")})
+        elif not inputs.task:
+            actions.append({"kind": "continue", "label": "用修复后的工程继续验证", "source": project,
+                            "output": next_output_path(output, "continue"),
+                            "review": stage == "review_schematic" or inputs.review,
+                            "schematic_only": inputs.schematic_only})
+    if state.get("status") == "error":
+        steps.insert(0, "本次运行因工具或后端错误中止，请先根据失败原因和日志修复环境，再继续。")
+    actions.append({"kind": "rerun", "label": "修改输入后重新运行", "output": next_output_path(output, "rerun")})
+    return {"stage": stage or None, "title": HANDOFF_TITLES.get(stage, "运行未完成，需要人工处理"),
+            "steps": steps, "actions": actions}
 
 
-def write_design_requirements(state: State) -> dict:
+def schematic_feedback(state: State, reason: str, findings: list[str], *, stage: str,
+                       retry: bool = True) -> dict:
     inputs = state["inputs"]
-    default_task = "复核所提供的 KiCad 原理图。"
-    if not inputs.schematic_only:
-        default_task += "根据网表完成 PCB 布局布线和验证。"
-    values = common_fields(inputs.project, inputs.schematic_only, inputs.rules, inputs.placement_overrides)
-    requested_work = quote_block(inputs.task) if inputs.task else default_task
-    if inputs.layout_only:
-        requested_work += "\n\n仅调整原理图版面，保留现有器件、参数、引脚映射、网名和连通关系。"
-    values.update({
-        "requested_work": requested_work,
-        "source_schematic": markdown_text(inputs.schematic.name) if inputs.schematic else "从空白原理图新建。",
-    })
-    artifacts = {**state["artifacts"]}
-    updates: State = {"document_fields": values, "artifacts": artifacts}
-    if inputs.task:
-        template = word_template(REQUIREMENTS_DOCX, inputs.templates_dir)
-        backends = state["agent_backends"]
-        context = document_context(inputs, values)
-        fields = {**values, "source_schematic": context["input"]}
-        autonomous = inputs.autonomy == 3
-        max_rounds = state.get("max_document_rounds", DEFAULT_DOCUMENT_ROUNDS)
-        required_bounds = []
-        if autonomous and not inputs.layout_only:
-            if re.search(r"[0-9]\s*(?:nA(?![a-z])|纳安)", inputs.task, re.IGNORECASE):
-                required_bounds.append("low_current_input")
-            if re.search(r"(?<![0-9.])24\s*(?:V(?![a-z])|伏)", inputs.task, re.IGNORECASE) and re.search(
-                r"供电|电源|(?:supply|power)", inputs.task, re.IGNORECASE
-            ):
-                required_bounds.append("dc_power")
-
-        def render_requirements(candidate: RequirementsDraft, path: Path) -> str:
-            categories = {item.category for item in candidate.items}
-            if missing := {"功能需求", "性能需求"} - categories:
-                raise DesignError(f"需求缺少条目：{'、'.join(sorted(missing))}")
-            if autonomous and candidate.open_questions:
-                raise DesignError("需求仍有关键待确认事项：" + "；".join(candidate.open_questions))
-            missing_bounds = []
-            if "low_current_input" in required_bounds and candidate.low_current_input is None:
-                missing_bounds.append("选择负担电压上限、最小源直流并联电阻和分配的误差")
-            if "dc_power" in required_bounds and candidate.dc_power is None:
-                missing_bounds.append("选择 24 V 输入稳态电流上限、启动浪涌峰值和持续时间")
-            if missing_bounds:
-                raise DesignError("请将带依据的自主设计边界写入结构化字段：" + "；".join(missing_bounds))
-            if candidate.low_current_input and (issue := candidate.low_current_input.validation_issue(candidate.overview)):
-                raise DesignError(issue)
-            return render_markdown(template, path, inputs.project, requirement_sections(candidate, fields))
-
-        review_path = (Path("reports") / Path(REQUIREMENTS).stem / "review.json").as_posix()
-        attempt_number = (state.get("document_attempts", {}).get("requirements")
-                          or latest_review_attempt(inputs.output, REQUIREMENTS))
-        if attempt_number > 1:
-            review_path = (Path("reports") / Path(REQUIREMENTS).stem /
-                           f"attempt-{attempt_number:02d}" / "review.json").as_posix()
-        revision = None
-        prior = None
-        if inputs.autonomy == 1 and state.get("human_stage") == "requirements":
-            prior = state["requirements"].model_dump(mode="json") if "requirements" in state else None
-            revision = [{"location": "人工审核", "issue": state.get("human_feedback") or "",
-                         "correction": "按人工审核意见修改，并保持文档结构完整。"}]
-        if inputs.approve in {"requirements", "proposal"}:
-            if not (inputs.output / review_path).is_file():
-                raise DesignError(f"找不到需求审核记录：{review_path}")
-            draft = load_reviewed_draft(inputs.output, REQUIREMENTS, RequirementsDraft,
-                                        approved=inputs.approve == "proposal", attempt_number=attempt_number)
-            report = review_path
-            artifacts["requirements_review"] = report
-            text = render_requirements(draft, inputs.output / REQUIREMENTS)
-        else:
-            try:
-                draft, report, text = draft_and_review(
-                    inputs.output, REQUIREMENTS, RequirementsDraft, author=backends["design_requirements"],
-                    reviewer=backends["requirements_review"],
-                    draft_instructions=REQUIREMENTS_INSTRUCTIONS + (AUTONOMY_REQUIREMENTS if autonomous else ""),
-                    review_criteria=REQUIREMENTS_CRITERIA + (AUTONOMY_REQUIREMENTS_REVIEW if autonomous else ""),
-                    context={**context, "template": template.name, "outline": REQUIREMENTS_OUTLINE,
-                              "autonomy": inputs.autonomy, "required_engineering_bounds": required_bounds},
-                    render=render_requirements, progress=inputs.review_progress,
-                    previous=prior, feedback=revision, attempt_number=attempt_number, autonomous=autonomous,
-                    max_rounds=max_rounds, compose=draft_requirements,
-                    max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
-                    sections=lambda candidate: requirement_sections(candidate, fields),
-                    resume=inputs.resume_document == "write_design_requirements",
-                    initial_draft=inputs.requirements_candidate,
-                )
-            except (AgentError, TemplateError) as error:
-                artifacts["requirements_review"] = review_path
-                return {**updates, "status": "error", "failed_stage": "write_design_requirements",
-                        "reason": f"{type(error).__name__}: {error}"}
-            artifacts["requirements_review"] = report
-            if draft is None:
-                if last := last_review_draft(inputs.output, report, include_structured=True):
-                    artifacts["requirements_draft"] = last
-                return {**updates, **document_handoff("write_design_requirements", report, max_rounds=max_rounds,
-                                                      autonomous=autonomous)}
-        updates["requirements"] = draft
-        updates["reviewed_requirements_text"] = text
-        updates["human_stage"] = None
-        updates["human_feedback"] = None
-    else:
-        write_document(inputs.output / REQUIREMENTS, state["templates"][REQUIREMENTS], values)
-    artifacts["design_requirements"] = REQUIREMENTS
-    return updates
+    attempt = state.get("edit_attempt", state.get("schematic_draft", 0))
+    if inputs.task and retry and attempt < state["max_schematic_rounds"]:
+        return {"revise_schematic": True, "schematic_feedback": findings}
+    status = "needs_human_review" if inputs.task and inputs.autonomy in {1, 2} else "failed"
+    return {"status": status, "failed_stage": stage, "reason": reason,
+            "revise_schematic": False, "schematic_feedback": findings}
 
 
-def write_design_proposal(state: State) -> dict:
-    inputs, artifacts = state["inputs"], state["artifacts"]
-    proposal_artifacts = {**artifacts}
-    updates: State = {"artifacts": proposal_artifacts}
-    snapshot, project = state["snapshot"], state["schematic_project"]
-    if inputs.task:
-        requirements = state["requirements"].numbered_items()
-        requirement_ids = {identifier for identifier, _ in requirements}
-        autonomous = inputs.autonomy == 3
-        max_rounds = state.get("max_document_rounds", DEFAULT_DOCUMENT_ROUNDS)
-        source_snapshot = state.get("source_snapshot", snapshot)
-        source_netlist = None
-        if inputs.schematic is not None:
-            if prior_netlist := artifacts.get("source_netlist"):
-                source_netlist = inputs.output / prior_netlist
-            else:
-                source_netlist = state["kicad"].export_netlist(inputs.output / project.primary, name="source-netlist")
-            proposal_artifacts["source_netlist"] = source_netlist.relative_to(inputs.output).as_posix()
-        word = word_template(PROPOSAL_DOCX, inputs.templates_dir)
-        backends, materials = state["agent_backends"], state["materials"]
-        analysis = None
-        context = {
-            **document_context(inputs, state["document_fields"]), "template": word.name, "outline": PROPOSAL_OUTLINE,
-            "approved_requirements": state["reviewed_requirements_text"],
-            "approved_requirement_items": {identifier: item.model_dump(mode="json") for identifier, item in requirements},
-            "approved_requirement_overview": state["requirements"].model_dump(mode="json", exclude={"items"}),
-            "required_ids": sorted(requirement_ids), "autonomy": inputs.autonomy,
-            "source_netlist_xml": source_netlist.read_text(encoding="utf-8-sig") if source_netlist else None,
-            "source_netlist_file": proposal_artifacts.get("source_netlist"),
-            "source_schematics": {file.as_posix(): page.source for file, page in source_snapshot.files.items()},
-            "verified_pin_notes": PUBLISHED_PIN_GUIDANCE,
-        }
-
-        def render_proposal(candidate: ProposalDraft, path: Path) -> str:
-            nonlocal analysis
-            coverage = [item.requirement_id for item in candidate.coverage]
-            if len(coverage) != len(requirement_ids) or set(coverage) != requirement_ids:
-                raise DesignError(f"方案必须逐项且唯一对应已审核需求 {', '.join(sorted(requirement_ids))}")
-            endpoints = {(pin.ref, pin.pin) for net in candidate.critical_connections for pin in net.endpoints}
-            for pin in candidate.interface_pins:
-                if (pin.ref, pin.pin) not in endpoints:
-                    raise DesignError(f"接口管脚 {pin.ref}.{pin.pin} 未定义于方案网络")
-            validate_plan_parts(candidate, materials)
-            analysis = analyze_circuit(project, source_snapshot, candidate, materials, source_netlist=source_netlist)
-            validate_proposal_completeness(candidate, analysis, dict(requirements),
-                                           new_design=inputs.schematic is None, layout_only=inputs.layout_only,
-                                           assess_coverage_in_review=inputs.approve != "proposal")
-            physical_pins = {(part.ref, pin.number) for part in analysis.components for pin in part.pins}
-            for pin in candidate.controller_pins:
-                if (pin.ref, pin.pin) not in physical_pins:
-                    raise DesignError(f"MCU/FPGA 管脚 {pin.ref}.{pin.pin} 不存在于导入符号")
-            return render_markdown(word, path, inputs.project, proposal_sections(candidate, inputs.project, materials))
-
-        review_path = (Path("reports") / Path(PROPOSAL).stem / "review.json").as_posix()
-        attempt_number = (state.get("document_attempts", {}).get("proposal")
-                          or latest_review_attempt(inputs.output, PROPOSAL))
-        if attempt_number > 1:
-            review_path = (Path("reports") / Path(PROPOSAL).stem /
-                           f"attempt-{attempt_number:02d}" / "review.json").as_posix()
-        revision = state.get("proposal_feedback")
-        prior = state["design_plan"].model_dump(mode="json") if revision else None
-        if inputs.autonomy == 1 and state.get("human_stage") == "proposal":
-            prior = state["design_plan"].model_dump(mode="json") if "design_plan" in state else None
-            revision = [{"location": "人工审核", "issue": state.get("human_feedback") or "",
-                         "correction": "按人工审核意见修改方案，并保持需求覆盖和接口定义完整。"}]
-        if inputs.approve == "proposal":
-            if not (inputs.output / review_path).is_file():
-                raise DesignError(f"找不到方案审核记录：{review_path}")
-            plan = load_reviewed_draft(inputs.output, PROPOSAL, ProposalDraft, approved=False,
-                                       attempt_number=attempt_number)
-            report = review_path
-            proposal_artifacts["proposal_review"] = report
-            text = render_proposal(plan, inputs.output / PROPOSAL)
-        else:
-            try:
-                plan, report, text = draft_and_review(
-                    inputs.output, PROPOSAL, ProposalDraft, author=backends["design_plan"],
-                    reviewer=backends["proposal_review"],
-                    draft_instructions=PLAN_INSTRUCTIONS + PROPOSAL_INSTRUCTIONS +
-                    (AUTONOMY_PROPOSAL if autonomous else ""),
-                    review_criteria=PROPOSAL_CRITERIA, context=context, render=render_proposal,
-                    progress=inputs.review_progress, previous=prior, feedback=revision,
-                    attempt_number=attempt_number, autonomous=autonomous,
-                    max_rounds=max_rounds - state.get("proposal_rounds_used", 0),
-                    rounds_used=state.get("proposal_rounds_used", 0),
-                    compose=lambda calls, author, instructions, context: draft_proposal(
-                        calls, author, instructions, context, materials=materials if inputs.schematic is None else None,
-                        initial_outline=inputs.proposal_framework,
-                        initial_chapters=inputs.proposal_chapters if context["previous_draft"] is None else ()),
-                    max_parallel_agents=state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS),
-                    sections=lambda candidate: proposal_sections(candidate, inputs.project, materials),
-                    review_dependencies=proposal_review_dependencies,
-                    review_unresolved_coverage=lambda candidate: {
-                        row.requirement_id: {"original_requirement": context["approved_requirement_items"][row.requirement_id],
-                                             "coverage": row.model_dump(mode="json")}
-                        for row in candidate.coverage if row.status == "blocked"
-                    },
-                    resume=inputs.resume_document == "write_design_proposal",
-                )
-            except (AgentError, TemplateError) as error:
-                proposal_artifacts["proposal_review"] = review_path
-                return {**updates, "status": "error", "failed_stage": "write_design_proposal",
-                        "reason": f"{type(error).__name__}: {error}"}
-            proposal_artifacts["proposal_review"] = report
-            if plan is None:
-                if last := last_review_draft(inputs.output, report, include_structured=True):
-                    proposal_artifacts["proposal_draft"] = last
-                return {**updates, **document_handoff("write_design_proposal", report, max_rounds=max_rounds,
-                                                      autonomous=autonomous)}
-            if autonomous:
-                review_record = json.loads((inputs.output / report).read_text(encoding="utf-8"))
-                updates["proposal_rounds_used"] = state.get("proposal_rounds_used", 0) + review_record["approved_round"]
-        for component in plan.components:
-            imported = materials.parts[component.lcsc_part]
-            materials.register(imported)
-            if imported.revision_report:
-                proposal_artifacts[f"library_revision_{imported.code}"] = imported.revision_report
-        (state["kicad"].reports / PLAN_REPORT).write_text(plan.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        updates["design_plan"] = plan
-        updates["circuit_analysis"] = analysis
-        updates["reviewed_proposal_text"] = text
-        updates["human_stage"] = None
-        updates["human_feedback"] = None
-        updates["proposal_feedback"] = []
-        proposal_artifacts["design_proposal"] = PROPOSAL
-        proposal_artifacts["design_plan"] = f"reports/{PLAN_REPORT}"
+def edit_repair_fallback(state: State, updates: dict, reason: str, findings: list[str], *, stage: str) -> dict:
+    """Give the schematic editing agent findings that per-block repair could not take."""
+    if not updates.get("status"):
         return updates
-
-    sections = {
-        "schematic_plan": "复核输入的 KiCad 原理图，并核查现有器件和封装的立创商城来源。",
-        "component_table": source_components([page.source for page in snapshot.files.values()]),
-        "module_circuits": "复核输入原理图的现有电路。",
-        "critical_connections": "沿用输入原理图的连接，实际引脚网络由 KiCad 导出。",
-    }
-    erc_plan = "原理图完成后运行 KiCad ERC，通过后导出网表。"
-    values = {
-        **state["document_fields"],
-        **sections,
-        "requirements_link": artifact_link("设计需求", artifacts["design_requirements"]),
-        "pcb_plan": "本次交付原理图和网表。" if inputs.schematic_only else
-                    "按照 ERC 通过后导出的网表放置封装并进行双层布线。布线后执行 DRC 和原理图一致性检查。",
-        "erc_plan": erc_plan,
-        # Older custom templates use these names for fields that used to be rendered after ERC.
-        "schematic_link": artifact_link("KiCad 原理图", artifacts["schematic"]),
-        "netlist_link": artifact_link("计划导出的 KiCad 网表", "reports/netlist.xml"),
-        "design_changes": sections["schematic_plan"],
-        "net_table": sections["critical_connections"],
-        "erc_result": erc_plan,
-    }
-    write_document(inputs.output / PROPOSAL, state["templates"][PROPOSAL], values)
-    proposal_artifacts["design_proposal"] = PROPOSAL
-    return updates
+    fallback = schematic_feedback(state, reason, findings, stage=stage)
+    if not fallback.get("revise_schematic"):
+        return updates
+    merged = {**updates, **fallback}
+    for key in ("status", "failed_stage", "reason"):
+        merged.pop(key, None)
+    return merged
 
 
-def analyze_schematic_circuit(state: State) -> dict:
-    output, artifacts = state["inputs"].output, state["artifacts"]
-    analysis = state["circuit_analysis"]
-    (output / CIRCUIT_ANALYSIS_REPORT).write_text(analysis.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    return {"artifacts": {**artifacts, "circuit_analysis": CIRCUIT_ANALYSIS_REPORT}}
+def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
+    library, output = state["library"], state["inputs"].output
+    pages = snapshot.files.values()
+    library.write_symbol_table(output, tuple(dict.fromkeys(item for page in pages for item in page.library_ids)))
+    library.write_footprint_references(output, tuple(dict.fromkeys(item for page in pages for item in page.footprint_ids)))
 
 
-def partition_schematic_functions(state: State) -> dict:
-    partition = partition_circuit(state["circuit_analysis"], state["design_plan"])
-    (state["inputs"].output / FUNCTIONAL_PARTITION_REPORT).write_text(partition.model_dump_json(indent=2) + "\n",
-                                                                    encoding="utf-8")
-    return {"functional_partition": partition,
-            "artifacts": {**state["artifacts"], "functional_partition": FUNCTIONAL_PARTITION_REPORT}}
+def is_blank_project(state: State) -> bool:
+    snapshot = state.get("snapshot")
+    project = state.get("schematic_project")
+    if not snapshot or not project or len(snapshot.pages) != 1:
+        return False
+    page = snapshot.files[project.primary]
+    metadata = {"version", "generator", "generator_version", "uuid", "paper", "title_block", "lib_symbols",
+                "sheet_instances", "embedded_fonts", "embedded_files"}
+    return all(isinstance(item, list) and item and str(item[0]) in metadata for item in sexp.parse(page.source)[1:])
 
 
-def design_document_texts(state: State) -> tuple[str, str]:
-    if "reviewed_proposal_text" in state:
-        return state["reviewed_requirements_text"], state["reviewed_proposal_text"]
-    output = state["inputs"].output
-    return ((output / REQUIREMENTS).read_text(encoding="utf-8"), (output / PROPOSAL).read_text(encoding="utf-8"))
+def plan_schematic_blocks(state: State) -> dict:
+    inputs = state["inputs"]
+    evidence = state.get("schematic_design", {}).get("materials", {})
+    saved_records = {key: record for key, record in state.get("block_records", {}).items() if record.get("sheets")}
+    saved_blocks = ()
+    if saved_records:
+        prior = BlockPlan.model_validate(state["block_plan"])
+        saved_blocks = tuple(prior.blocks[:len(saved_records)])
+        if {item.id for item in saved_blocks} != saved_records.keys():
+            raise DesignError("重新规划要求保留的图页位于功能块规划的开头")
+    attempt = state.get("planning_attempt", 0) + 1
+    try:
+        plan = plan_blocks(state["agent_backends"]["schematic_design"], inputs.task, inputs.output, evidence,
+                           saved_blocks=saved_blocks, retry_findings=state.get("planning_findings"))
+    except AgentUnavailable:
+        raise
+    except (DesignError, ValidationError) as error:
+        updates = {"planning_attempt": attempt, "planning_findings": [str(error)], "block_action": "plan"}
+        if attempt >= state["max_schematic_rounds"]:
+            updates.update(status="error", failed_stage="plan_schematic_blocks", reason=str(error))
+        elif inputs.review_progress:
+            inputs.review_progress(f"规划校验未通过，正在把问题发回 Agent · {error}")
+        return updates
+    data = plan.model_dump(mode="json")
+    queue = [block.id for block in plan.blocks if block.id not in saved_records]
+    write_block_report(inputs.output, data, saved_records, queue[0] if queue else None, evidence)
+    return {"block_plan": data, "block_queue": queue, "block_records": saved_records,
+            "planning_attempt": attempt, "planning_findings": [],
+            "block_action": next_block_action(saved_records, queue),
+            "schematic_design": {"materials": evidence, "decisions": data["decisions"]},
+            "artifacts": {**state["artifacts"], "schematic_blocks": BLOCK_REPORT}}
 
 
-def plan_schematic_geometry(state: State) -> dict:
-    inputs, artifacts = state["inputs"], state["artifacts"]
-    requirements, proposal = design_document_texts(state)
-    layout = plan_schematic_layout(state["schematic_project"], state["circuit_analysis"], state["functional_partition"],
-                                   backend=state["agent_backends"]["schematic_layout"], reports=state["kicad"].reports,
-                                   task=inputs.task, layout_only=inputs.layout_only,
-                                   requirements=requirements, proposal=proposal,
-                                   round_number=state.get("schematic_draft", 0) + 1,
-                                   feedback=state.get("layout_feedback", []),
-                                   previous=state.get("schematic_layout") if state.get("layout_retry") != "revise_proposal" else None,
-                                   new_design=inputs.schematic is None)
-    return {"schematic_layout": layout, "layout_retry": None,
-            "artifacts": {**artifacts, "schematic_layout": LAYOUT_REPORT}}
+def block_state(state: State, phase: str):
+    inputs = state["inputs"]
+    plan = BlockPlan.model_validate(state["block_plan"])
+    block = next(block for block in plan.blocks if block.id == state["block_queue"][0])
+    record = dict(state["block_records"].get(block.id, {}))
+    attempt = record.get(f"{phase}_attempt", 0) + 1
+    if inputs.review_progress:
+        label = {"materials": "核验物料", "drawing": "绘制原理图", "interface": "修正跨块接口"}[phase]
+        inputs.review_progress(f"{block.title} · {label} · 第 {attempt} 次")
+    return inputs, plan, block, record, attempt, inputs.output / "reports" / "blocks" / block.id
+
+
+def save_block(state: State, block_id: str, record: dict, *, action: str, **updates) -> dict:
+    records = {**state["block_records"], block_id: record}
+    queue = updates.get("block_queue", state["block_queue"])
+    evidence = updates.get("schematic_design", state["schematic_design"])["materials"]
+    plan = updates.get("block_plan", state["block_plan"])
+    write_block_report(state["inputs"].output, plan, records, queue[0] if queue else None, evidence)
+    return {"block_records": records, "block_action": action, **updates}
+
+
+def next_block_action(records: dict, queue: list[str]) -> str:
+    if not queue:
+        return "review"
+    record = records.get(queue[0], {})
+    return "drawing" if record.get("codes") and not record.get("requested") else "materials"
+
+
+def block_rounds(record: dict, phase: str) -> int:
+    return record.get(f"{phase}_attempt", 0) - record.get(f"{phase}_revision_start", 0)
+
+
+def retry_block(state: State, block_id: str, record: dict, phase: str, error: str, **updates) -> dict:
+    record[f"{phase}_findings"] = [error]
+    if block_rounds(record, phase) >= state["max_schematic_rounds"]:
+        status = "failed" if state["inputs"].autonomy == 3 else "needs_human_review"
+        stage = {"materials": "resolve_block_materials", "drawing": "draw_function_block",
+                 "interface": "repair_block_interface"}[phase]
+        updates.update(status=status, failed_stage=stage, reason=f"{block_id}：{error}")
+    elif progress := state["inputs"].review_progress:
+        progress(f"{block_id} · 已把校验问题发回 Agent · {error}")
+    return save_block(state, block_id, record, action=phase, **updates)
+
+
+def request_interface_repair(state: State, block_id: str, record: dict, issue: InterfaceIssue, **updates) -> dict:
+    record["interface_issue"] = issue.model_dump(mode="json")
+    if progress := state["inputs"].review_progress:
+        progress(f"{block_id} · 已将接口冲突交给 Agent 修正 · {issue.reason}")
+    if block_rounds(record, "interface") >= state["max_schematic_rounds"]:
+        return retry_block(state, block_id, record, "interface", issue.reason, **updates)
+    return save_block(state, block_id, record, action="interface", **updates)
+
+
+def resolve_block_materials(state: State) -> dict:
+    inputs, plan, block, record, attempt, folder = block_state(state, "materials")
+    record["materials_attempt"] = attempt
+    materials = state["materials"]
+    design = {**state["schematic_design"], "materials": dict(state["schematic_design"]["materials"])}
+    evidence = design["materials"]
+    context = {"task": inputs.task, "interface": plan.interface, "block": block.model_dump(mode="json"),
+               "verified_parts": evidence, "accepted_for_block": record.get("codes", []),
+               "findings": record.get("materials_findings", []), "requested": record.get("requested", [])}
+    stage_backend = state["agent_backends"]["schematic_design"]
+    codes = list(record.get("codes", []))
+    accepted = set(codes)
+    before = {code: evidence[code] for code in codes if code in evidence}
+    recheck = set(re.findall(r"\bC[0-9]+\b", " ".join(record.get("requested", [])), flags=re.ASCII))
+    try:
+        reply = source_block(stage_backend, context, folder, inputs.output, attempt)
+        problems = list(reply.missing)
+        for candidate in reply.materials:
+            if candidate.lcsc_part in accepted and candidate.lcsc_part not in recheck:
+                continue
+            try:
+                part = PartEvidence.model_validate({**candidate.model_dump(),
+                                                    "datasheet_url": resolve_lcsc_datasheet(candidate)})
+            except ValidationError as error:
+                reason = error.errors(include_url=False, include_input=False, include_context=False)[0]["msg"]
+                problems.append(f"{', '.join(candidate.refs)} · {candidate.lcsc_part} · {reason}")
+                continue
+            try:
+                imported = materials.import_part(part.lcsc_part)
+                if not imported.matches_mpn(part.mpn):
+                    raise DesignError(f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}")
+                if part.lcsc_part == BOOMELE_HEADER_CODE:
+                    part = part.model_copy(update={
+                        "datasheet_url": BOOMELE_HEADER_PDF,
+                        "pin_mapping": "同料号导入的符号和封装均为 1–32 脚。奇数焊盘 1、3、…、31 同排，偶数焊盘 2、4、…、32 同排。",
+                        "package_and_pads": "BOOMELE 4PZ2542XXAW1491010。2×16 直角通孔，脚距和排距均为 2.54 mm，方针 0.64 mm，成品孔 Ø1.00 mm。",
+                    })
+                materials.register(imported)
+                evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
+                codes.append(part.lcsc_part)
+            except DesignError as error:
+                problems.append(f"{', '.join(part.refs)} · {error}")
+        for entry in reply.reuse:
+            exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
+            code = exact[1] if exact else entry
+            if code in evidence and code in materials.parts:
+                codes.append(code)
+            elif all(code != candidate.lcsc_part for candidate in reply.materials):
+                problems.append(f"{code} 尚未通过来源核验")
+        record["codes"] = list(dict.fromkeys(codes))
+        if record.get("awaiting_drawing_materials") and before != {code: evidence[code] for code in record["codes"]}:
+            record["drawing_materials_updated"] = True
+        if problems:
+            raise DesignError("；".join(problems))
+        if reply.interface_issue:
+            return request_interface_repair(state, block.id, record, reply.interface_issue, schematic_design=design)
+        if record.get("awaiting_drawing_materials"):
+            if not record.pop("drawing_materials_updated", False):
+                raise DesignError(f"补查回执未提供新增或修正的物料证据：{', '.join(record['requested'])}")
+            used = record.get("drawing_attempt", 0)
+            record["drawing_revision_start"] = max(record.get("drawing_revision_start", 0),
+                                                    used - state["max_schematic_rounds"] + 1)
+            record.pop("awaiting_drawing_materials")
+    except AgentUnavailable:
+        raise
+    except DesignError as error:
+        return retry_block(state, block.id, record, "materials", str(error), schematic_design=design)
+    record.update(status="ready", requested=[], materials_findings=[])
+    return save_block(state, block.id, record, action="drawing", schematic_design=design)
+
+
+def draw_function_block(state: State) -> dict:
+    inputs, plan, block, record, attempt, folder = block_state(state, "drawing")
+    record["drawing_attempt"] = attempt
+    project, materials = state["schematic_project"], state["materials"]
+    previous_reply = None
+    if previous := record.get("drawing_response"):
+        try:
+            reply_path = folder / f"drawing-{previous:02d}.json"
+            previous_reply = BlockReply.model_validate_json(reply_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    updates = {}
+    try:
+        fixed_reply = None
+        saved = {key for key, entry in state["block_records"].items() if entry.get("sheets")}
+        if revised_plan := repair_serial_plan(plan, block, record["codes"], saved):
+            old_block = block
+            plan = revised_plan
+            block = next(candidate for candidate in plan.blocks if candidate.id == old_block.id)
+            evidence = dict(state["schematic_design"]["materials"])
+            evidence[ADC_CODE] = {**evidence[ADC_CODE], "pin_mapping": serial_evidence()}
+            updates = {"block_plan": plan.model_dump(mode="json"), "schematic_design": {
+                **state["schematic_design"], "materials": evidence,
+                "decisions": [decision.model_dump(mode="json") for decision in plan.decisions],
+            }}
+            state = {**state, **updates}
+            record["drawing_findings"] = ["已按 TI 数据手册修改 ADC 与控制器的共享接口，使用更新后的图页定义。"]
+            if inputs.review_progress:
+                inputs.review_progress("已修正 ADS8588S 与 STM32 的串行接口，保留已保存的图页")
+            if previous_reply and (fixed := repair_serial_draft(previous_reply, old_block)):
+                fixed_reply, new_parts = fixed
+                codes = list(record["codes"])
+                for part in new_parts:
+                    imported = materials.import_part(part.lcsc_part)
+                    if not imported.matches_mpn(part.mpn):
+                        raise DesignError(f"{part.lcsc_part} 对应 {imported.mpn}，与厂家校核型号 {part.mpn} 不符")
+                    materials.register(imported)
+                    evidence[part.lcsc_part] = part.model_dump(mode="json")
+                    codes.append(part.lcsc_part)
+                    record["codes"] = list(dict.fromkeys(codes))
+                revised_response = folder / f"drawing-{attempt:02d}.json"
+                pending = revised_response.with_suffix(".json.tmp")
+                pending.write_text(fixed_reply.model_dump_json(indent=2) + "\n", encoding="utf-8")
+                pending.replace(revised_response)
+        context = {"task": inputs.task, "interface": plan.interface, "block": block.model_dump(mode="json"),
+                   "parts": block_library(materials, record["codes"]),
+                   "part_evidence": {code: state["schematic_design"]["materials"][code] for code in record["codes"]},
+                   "findings": record.get("drawing_findings", [])}
+        if previous_reply and previous_reply.drawing:
+            context["previous_drawing"] = previous_reply.drawing.model_dump(mode="json")
+        reply = fixed_reply or draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        if reply.drawing is not None:
+            record["drawing_response"] = attempt
+        if reply.interface_issue:
+            return {**updates, **request_interface_repair(state, block.id, record, reply.interface_issue)}
+        if reply.missing_materials:
+            record["requested"] = reply.missing_materials
+            record["awaiting_drawing_materials"] = True
+            if block_rounds(record, "materials") >= state["max_schematic_rounds"]:
+                error = "物料核验轮数已用尽，需要补查 " + "、".join(reply.missing_materials)
+                return {**updates, **retry_block(state, block.id, record, "materials", error)}
+            return {**updates, **save_block(state, block.id, record, action="materials")}
+        if reply.drawing is None:
+            raise DesignError("功能块缺少绘图回执")
+        if extra := {p.part for p in reply.drawing.placements} - set(record["codes"]):
+            raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
+        snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
+                                            previous_refs=record.get("references"))
+        write_library_tables(state, snapshot)
+    except AgentUnavailable:
+        raise
+    except BlockInterfaceMismatch as error:
+        if str(error) in record.get("drawing_findings", []) or block_rounds(record, "drawing") >= state["max_schematic_rounds"]:
+            issue = InterfaceIssue(reason=str(error), networks=error.networks)
+            return {**updates, **request_interface_repair(state, block.id, record, issue)}
+        return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
+    except DesignError as error:
+        return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
+    queue = state["block_queue"][1:]
+    record.update(status="saved", sheets=list(references), references=references,
+                  summary=reply.summary, drawing_findings=[])
+    if inputs.review_progress:
+        inputs.review_progress(f"{block.title} · 已保存 {len(references)} 张图页")
+    return {**updates, **save_block(state, block.id, record, action=next_block_action(state["block_records"], queue),
+                                 block_queue=queue, snapshot=snapshot, ai_summary=reply.summary, revise_schematic=False,
+                                 erc=None, schematic_review=None)}
+
+
+def repair_block_interface(state: State) -> dict:
+    inputs, plan, block, record, attempt, folder = block_state(state, "interface")
+    record["interface_attempt"] = attempt
+    issue = InterfaceIssue.model_validate(record["interface_issue"])
+    evidence = state["schematic_design"]["materials"]
+    context = {"task": inputs.task, "current_block": block.id, "issue": issue.model_dump(mode="json"),
+               "plan": plan.model_dump(mode="json"), "findings": record.get("interface_findings", []),
+               "saved_blocks": [key for key, item in state["block_records"].items() if item.get("sheets")],
+               "verified_parts": {code: evidence[code] for code in record.get("codes", [])},
+               "physical_pins": block_library(state["materials"], record.get("codes", []))}
+    if attempt > 1:
+        try:
+            previous = (folder / f"interface-{attempt - 1:02d}.json").read_text(encoding="utf-8")
+            context["previous_repair"] = json.loads(previous)
+        except (OSError, ValueError):
+            pass
+    try:
+        reply = revise_interface(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        original = {item.id: item for item in plan.blocks}
+        edits = {item.id: item for item in reply.blocks}
+        if len(edits) != len(reply.blocks) or edits.keys() - original.keys():
+            raise DesignError("接口修订只能引用已有功能块，每个功能块只返回一项修改")
+        proposed = plan.model_dump(mode="json")
+        for item in proposed["blocks"]:
+            if edit := edits.get(item["id"]):
+                item.update(scope=edit.scope, shared=edit.shared)
+        proposed.update(interface=reply.interface, decisions=[item.model_dump(mode="json") for item in reply.decisions])
+        revised = BlockPlan.model_validate(proposed)
+        changed = {item.id for item in revised.blocks if item != original[item.id]}
+        if not changed:
+            raise DesignError("接口修订未变更任何功能块的范围或共享网络")
+        if findings := acquisition_findings(inputs.task, revised):
+            raise DesignError(findings[0])
+    except AgentUnavailable:
+        raise
+    except (DesignError, ValidationError) as error:
+        return retry_block(state, block.id, record, "interface", str(error))
+
+    records = {**state["block_records"], block.id: record}
+    record["interface_findings"] = []
+    affected = changed | {block.id}
+    for key in affected:
+        item = dict(records.get(key, {}))
+        used = item.get("drawing_attempt", 0)
+        item["drawing_revision_start"] = max(item.get("drawing_revision_start", 0), used - state["max_schematic_rounds"] + 1)
+        item["drawing_findings"] = [f"共享接口已修订 · {issue.reason}"]
+        if key in edits and edits[key].missing_materials:
+            item["requested"] = list(dict.fromkeys([*item.get("requested", []), *edits[key].missing_materials]))
+            item["materials_revision_start"] = item.get("materials_attempt", 0)
+        records[key] = item
+    pending = affected | set(state["block_queue"])
+    queue = [item.id for item in revised.blocks if item.id in pending]
+    design = {**state["schematic_design"], "decisions": proposed["decisions"]}
+    write_block_report(inputs.output, proposed, records, queue[0], evidence)
+    if inputs.review_progress:
+        changed_blocks = ", ".join(key for key in queue if key in affected)
+        inputs.review_progress(f"Agent 已修正共享接口，接下来更新 {len(affected)} 个相关功能块 · {changed_blocks}")
+    return {"block_plan": proposed, "block_records": records, "block_queue": queue,
+            "block_action": next_block_action(records, queue), "schematic_design": design}
+
+
+def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tuple[str, str, bool]]) -> dict:
+    records = {key: dict(value) for key, value in state["block_records"].items()}
+    owners = {file: key for key, record in records.items() for file in record.get("sheets", [])}
+    affected = set()
+    for file, message, material in findings:
+        file = file.replace("\\", "/")
+        key = owners.get(file)
+        if key is None:
+            continue
+        record = records[key]
+        phase = "materials" if material else "drawing"
+        if block_rounds(record, phase) >= state["max_schematic_rounds"]:
+            continue
+        selected = set(re.findall(r"\b[A-Za-z]+[1-9][0-9]*\b", message, flags=re.ASCII))
+        labels = [f"{placed} → {ref}" for ref, placed in record.get("references", {}).get(file, {}).items()
+                  if placed != ref and placed in selected]
+        if labels:
+            message += f"（草稿位号 {', '.join(labels)}）"
+        record["drawing_findings"] = list(dict.fromkeys([*record.get("drawing_findings", []), message]))
+        if material:
+            record["requested"] = list(dict.fromkeys([*record.get("requested", []), message]))
+        affected.add(key)
+    if not affected:
+        status = "failed" if state["inputs"].autonomy == 3 else "needs_human_review"
+        return {"status": status, "failed_stage": stage, "reason": reason}
+    queue = [block.id for block in BlockPlan.model_validate(state["block_plan"]).blocks if block.id in affected]
+    write_block_report(state["inputs"].output, state["block_plan"], records, queue[0],
+                       state["schematic_design"]["materials"])
+    return {"block_queue": queue, "block_records": records, "block_action": next_block_action(records, queue)}
 
 
 def edit_schematic_with_ai(state: State) -> dict:
-    inputs, artifacts = state["inputs"], state["artifacts"]
-    requirements, proposal = design_document_texts(state)
-    attempt = state.get("schematic_draft", 0) + 1
-    suffix = f"-{attempt:02d}" if state.get("schematic_layout") is not None else ""
-    edit_report = f"reports/schematic-edits{suffix}.json"
-    layout = state.get("schematic_layout")
+    inputs, project, materials = state["inputs"], state["schematic_project"], state["materials"]
+    attempt = state.get("edit_attempt", state.get("schematic_draft", 0)) + 1
+    max_rounds = state["max_schematic_rounds"]
+    if attempt > max_rounds:
+        return schematic_feedback(state, "原理图已达到修订上限", state.get("schematic_feedback", []),
+                                  stage="edit_schematic_with_ai", retry=False)
+    artifacts = state["artifacts"].copy()
+    edits = f"reports/schematic-edits-{attempt:02d}.json"
+    log = f"reports/schematic-ai-{attempt:02d}.log"
+    result: State = {"artifacts": artifacts, "schematic_draft": attempt, "edit_attempt": attempt,
+                     "revise_schematic": False}
+    previous = state.get("schematic_design", {})
+    evidence = previous.get("materials", {}).copy()
+    available = set(materials.parts)
+    design = None
+    constraints = {"schematic_only": inputs.schematic_only}
+    if not inputs.schematic_only:
+        constraints.update(rules=inputs.rules.model_dump(), placements=inputs.placement_overrides)
+    if inputs.review_progress:
+        inputs.review_progress(f"原理图绘图 · 第 {attempt}/{max_rounds} 轮")
     try:
-        if layout and layout.get("native"):
-            markers = plan_supply_markers(state["circuit_analysis"], state["design_plan"],
-                                          state["agent_backends"]["schematic_design"], state["schematic_project"],
-                                          state["kicad"].reports / f"supply-markers-{attempt:02d}.json")
-            snapshot, summary = render_native_schematic(state["schematic_project"], state["snapshot"], layout,
-                                                        state["circuit_analysis"], state["materials"],
-                                                        inputs.output / edit_report, supply_markers=markers)
-        else:
-            snapshot, summary = edit_schematic(state["schematic_project"], state["snapshot"], inputs.task, state["library"].root,
-                                               state["kicad"].reports, state["agent_backends"]["schematic_design"],
-                                               materials=state["materials"], design_requirements=requirements, design_proposal=proposal,
-                                               layout=layout, feedback=state.get("layout_feedback"),
-                                               layout_only=inputs.layout_only, attempt=attempt)
-    except AgentError:
-        raise
+        response = draft_schematic(
+            project, state["snapshot"], inputs.task, state["kicad"].reports, state["agent_backends"]["schematic_design"],
+            materials=materials, board_constraints=constraints, previous_design=previous,
+            feedback=state.get("schematic_feedback", []), layout_only=inputs.layout_only,
+            autonomy=inputs.autonomy, attempt=attempt, max_rounds=max_rounds,
+        )
+        problems = []
+        for item in response.materials:
+            refs = ", ".join(item.refs)
+            try:
+                imported = materials.import_part(item.lcsc_part)
+                if item.mpn.casefold() != imported.mpn.casefold():
+                    raise DesignError(f"{item.lcsc_part} 对应 {imported.mpn}，绘图回执给出 {item.mpn}")
+            except AgentUnavailable:
+                raise
+            except DesignError as error:
+                problems.append(f"{refs} · {error}")
+                continue
+            materials.register(imported)
+            evidence[item.lcsc_part] = item.model_dump(mode="json")
+        summary = response.summary
+        design = {"round": attempt, "summary": summary, "materials": evidence, "applied": False,
+                  "decisions": [item.model_dump(mode="json") for item in response.decisions],
+                  "remaining_work": response.remaining_work, "blocked_inputs": response.blocked_inputs,
+                  "research_requests": response.research_requests}
+        if problems:
+            raise DesignError("；".join(problems))
+        if response.drawing and any(item.part not in available for item in response.drawing.placements):
+            # The next call will see the imported pin mapping, rather than committing guessed pin numbers.
+            if missing := {item.part for item in response.drawing.placements} - materials.parts.keys():
+                raise DesignError(f"绘图引用了未提供来源记录的料号：{', '.join(sorted(missing))}")
+            todo = ["按已导入符号的真实引脚数据放置器件和连线。"]
+            response = response.model_copy(update={"drawing": None, "remaining_work": todo})
+            design.update(remaining_work=todo, summary="已导入器件，等待按工程库引脚绘制。")
+            summary = design["summary"]
+        snapshot = apply_draft(project, state["snapshot"], response, materials=materials, layout_only=inputs.layout_only)
+        write_library_tables(state, snapshot)
+        design["applied"] = True
+        result.update(snapshot=snapshot, ai_summary=summary, erc=None, schematic_review=None, schematic_feedback=[])
+        for key in ("erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews", "visual_review"):
+            artifacts.pop(key, None)
+        if response.blocked_inputs:
+            result.update(schematic_feedback({**state, **result}, "原理图仍有待解决的设计输入，见绘图记录",
+                                             response.blocked_inputs, stage="edit_schematic_with_ai",
+                                             retry=inputs.autonomy == 3))
+        elif response.remaining_work:
+            result.update(schematic_feedback({**state, **result}, "原理图达到修订上限，见绘图记录",
+                                             [*response.remaining_work, *response.research_requests],
+                                             stage="edit_schematic_with_ai"))
+        elif response.research_requests:
+            result.update(schematic_feedback({**state, **result}, "原理图仍需核验新器件，见绘图记录",
+                                             response.research_requests, stage="edit_schematic_with_ai"))
+    except AgentUnavailable as error:
+        result.update(status="error", failed_stage="edit_schematic_with_ai", reason=str(error))
+    except AgentError as error:
+        guidance = (f"上一次模型调用未完成（{type(error).__name__}）：{error}。"
+                    "请在下一轮缩小单次改动范围，先完成一个可验证的部分，并返回完整 JSON 回执。")
+        result.update(schematic_feedback({**state, **result}, f"模型调用失败：{error}", [guidance],
+                                         stage="edit_schematic_with_ai"))
     except DesignError as error:
-        if inputs.autonomy != 3:
-            raise
-        result = {"schematic_draft": attempt, "artifacts": artifacts.copy()}
-        if (inputs.output / edit_report).is_file():
-            result["artifacts"]["ai_edits"] = edit_report
-        if attempt < MAX_AUTONOMY_DRAFTS:
-            return {**result, "layout_retry": "redraw", "layout_feedback": [str(error)]}
-        return {**result, "status": "failed", "failed_stage": "edit_schematic_with_ai", "reason": str(error),
-                "layout_retry": None}
-    artifacts = {key: value for key, value in artifacts.items() if key not in
-                 {"erc_report", "layout_conformance", "netlist", "schematic_pdf", "schematic_previews", "visual_review"}}
-    return {"snapshot": snapshot, "ai_summary": summary, "schematic_draft": attempt, "layout_retry": None,
-            "layout_feedback": [], "erc": None, "design_plan_verified": None,
-            "artifacts": {**artifacts, "ai_edits": edit_report}}
+        result.update(schematic_feedback({**state, **result}, str(error), [str(error)], stage="edit_schematic_with_ai"))
+    finally:
+        if design:
+            report = inputs.output / DESIGN_REPORT
+            pending = report.with_suffix(".json.tmp")
+            record = {"task": inputs.task, **design, "feedback": result.get("schematic_feedback", [])}
+            pending.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            pending.replace(report)
+            artifacts["schematic_design"] = DESIGN_REPORT
+            result["schematic_design"] = design
+        for key, path in (("ai_edits", edits), ("schematic_ai_log", log)):
+            if (inputs.output / path).is_file():
+                artifacts[key] = path
+    return result
 
 
 def review_schematic(state: State) -> dict:
-    inputs, artifacts = state["inputs"], state["artifacts"]
-    requirements, proposal = design_document_texts(state)
-    try:
-        snapshot, report = review_project(state["schematic_project"], state["snapshot"], requirements, proposal,
-                                          materials=state["materials"],
-                                          backend=state.get("agent_backends", {}).get("schematic_review"),
-                                          progress=inputs.review_progress, layout_planned="schematic_layout" in state,
-                                          attempt=state.get("schematic_draft", 1),
-                                          parallel_planned_review=(state.get("max_parallel_agents", DEFAULT_MAX_PARALLEL_AGENTS)
-                                                                   if inputs.autonomy == 3 and inputs.schematic is None
-                                                                   else None))
-    except (AgentError, DesignError) as error:
-        return {"artifacts": {**artifacts, "schematic_review": REVIEW_REPORT}, "status": "error",
-                "failed_stage": "review_schematic", "reason": f"{type(error).__name__}: {error}"}
+    inputs, artifacts = state["inputs"], {**state["artifacts"], "schematic_review": REVIEW_REPORT}
+    templates = {file: key for key, block in state.get("block_records", {}).items()
+                 for file in block.get("sheets", [])}
+    drawings = (review_block_drawings(inputs.output, BlockPlan.model_validate(state["block_plan"]),
+                                      state["block_records"]) if templates else {})
+    attempt = state.get("review_attempt", 0) + 1
+    report = review_project(
+        state["schematic_project"], state["snapshot"], inputs.task,
+        design=state.get("schematic_design", {}), source_sheets=state.get("source_sheets", {}),
+        materials=state["materials"],
+        backend=state.get("agent_backends", {}).get("schematic_review"),
+        progress=inputs.review_progress, attempt=attempt, templates=templates,
+        drawings=drawings, max_rounds=state.get("max_schematic_rounds", 1),
+    )
     summary = {key: value for key, value in report.items() if key != "results"}
-    result = {"snapshot": snapshot, "schematic_review": summary,
-              "artifacts": {**artifacts, "schematic_review": REVIEW_REPORT}}
-    counts = report["counts"]
-    if counts["unresolved"] or counts["error"]:
-        if (inputs.autonomy == 3 and inputs.task and
-                state.get("schematic_draft", 1) < MAX_AUTONOMY_DRAFTS):
-            blockers = [item for item in report["results"] if item["verdict"] in {"unresolved", "error"}]
-            findings = [f"第 {item['number']} 页 · {item['check_title']} · {item['finding']}" for item in blockers]
-            replan = state.get("proposal_replans", 0)
-            needs_proposal = any(item["verdict"] == "unresolved" and item.get("repair_scope") == "proposal"
-                                 for item in blockers)
-            if (needs_proposal and not inputs.layout_only and replan < MAX_AUTONOMOUS_PROPOSAL_REPLANS
-                    and state.get("proposal_rounds_used", 0) < state.get("max_document_rounds", DEFAULT_DOCUMENT_ROUNDS)):
-                for key in ("design_proposal", "design_proposal_context", "design_plan", "circuit_analysis",
-                            "functional_partition", "schematic_layout"):
-                    result["artifacts"].pop(key, None)
-                return {**result, "layout_retry": "revise_proposal", "proposal_replans": replan + 1,
-                        "proposal_feedback": [{"location": "原理图审核", "issue": finding,
-                                               "correction": "从方案解决缺失的器件、电路或网络，并提交可核对的证据。"}
-                                              for finding in findings],
-                        "document_attempts": {**state.get("document_attempts", {}),
-                                              "proposal": latest_review_attempt(inputs.output, PROPOSAL) + 1},
-                        "autonomy_notes": [*state.get("autonomy_notes", []),
-                                           "原理图审核确认方案有缺口，已自动回到方案修订和独立审核。"]}
-            if not needs_proposal:
-                return {**result, "layout_retry": "redraw", "layout_feedback": findings,
-                        "autonomy_notes": [*state.get("autonomy_notes", []),
-                                           f"根据原理图审核反馈启动第 {state.get('schematic_draft', 1) + 1} 稿。"]}
-        reason = f"schematic review has {counts['unresolved']} unresolved findings and {counts['error']} errors"
-        return {**result, "status": "error" if counts["error"] else "failed", "failed_stage": "review_schematic",
-                "reason": f"{reason}, see {REVIEW_REPORT}"}
+    result = {"schematic_review": summary, "artifacts": artifacts, "review_attempt": attempt,
+              "review_retry": False, "review_retries": 0}
+    if reason := report.get("error"):
+        if report.get("error_type") == "AgentUnavailable":
+            return {**result, "status": "error", "failed_stage": "review_schematic", "reason": reason}
+        if state.get("review_retries", 0) >= 1:
+            status = "failed" if inputs.autonomy == 3 else "needs_human_review"
+            return {**result, "status": status, "failed_stage": "review_schematic", "reason": reason}
+        if inputs.review_progress:
+            inputs.review_progress(f"逐页审核未完成，正在重试审核 Agent · {reason}")
+        return {**result, "review_retry": True, "review_retries": state.get("review_retries", 0) + 1}
+    blockers = [item for item in report["results"] if item["verdict"] in {"unresolved", "error"}]
+    if blockers:
+        findings = [f"第 {item['number']} 页 · {item['check_title']} · {item['finding']}" for item in blockers]
+        if "block_plan" in state:
+            repairs = [(item.get("file", ""), finding, item["check_id"] in {"component_sources", "component_values"})
+                       for item, finding in zip(blockers, findings, strict=True) if not item.get("template_page")]
+            reason = f"逐页审核发现 {len(blockers)} 项问题，见 {REVIEW_REPORT}"
+            updated = repair_saved_blocks(state, "review_schematic", reason, repairs)
+            return {**result, **edit_repair_fallback(state, updated, reason, findings,
+                                                     stage="review_schematic")}
+        result.update(schematic_feedback(state, f"逐页审核发现 {len(blockers)} 项问题，见 {REVIEW_REPORT}",
+                                         findings, stage="review_schematic"))
+        if result.get("revise_schematic"):
+            material_findings = [item["finding"] for item in blockers
+                                 if item.get("check_id") in {"component_sources", "component_values"}]
+            if material_findings:
+                result["schematic_design"] = {**state.get("schematic_design", {}),
+                                              "research_requests": material_findings}
     return result
 
 
 def verify_schematic(state: State) -> dict:
-    inputs = state["inputs"]
+    inputs, kicad = state["inputs"], state["kicad"]
     artifacts = state["artifacts"].copy()
     path = inputs.output / artifacts["schematic"]
-    result: State = {"artifacts": artifacts}
-    limit = MAX_AUTONOMY_DRAFTS if inputs.autonomy == 3 else MAX_SCHEMATIC_DRAFTS
-
-    def retry_or_fail(findings: list[str], reason: str, *, layout: bool = False) -> dict:
-        retry = layout or inputs.autonomy == 3
-        if retry and inputs.task and state.get("schematic_draft", 1) < limit:
-            return {**result, "layout_retry": "redraw", "layout_feedback": findings}
-        return {**result, "status": "failed", "failed_stage": "verify_schematic", "reason": reason}
-
-    if layout := state.get("schematic_layout"):
-        plan = LayoutPlan.model_validate({key: value for key, value in layout.items() if key not in {"pin_anchors", "native"}})
-        findings = check_layout(plan, state["schematic_project"], state["snapshot"])
-        number = state["schematic_draft"]
-        report_path = f"reports/layout-conformance-{number:02d}.json"
-        audit = {"attempt": number, "passed": not findings, "findings": findings, "report": report_path}
-        (inputs.output / report_path).write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        artifacts["layout_conformance"] = report_path
-        result["layout_audits"] = [*state.get("layout_audits", []), audit]
-        if findings:
-            return retry_or_fail(findings, f"原理图与布局规划存在 {len(findings)} 项不一致，见 {report_path}",
-                                 layout=True)
-    library = state["library"]
-    pages = state["snapshot"].files.values()
-    library.write_symbol_table(inputs.output, tuple(dict.fromkeys(item for page in pages for item in page.library_ids)))
-    library.write_footprint_references(inputs.output, tuple(dict.fromkeys(item for page in pages for item in page.footprint_ids)))
-    kicad = state["kicad"]
+    write_library_tables(state, state["snapshot"])
     erc = kicad.check("erc", path)
     artifacts["erc_report"] = erc.report
+    result = {"artifacts": artifacts, "erc": erc.summary()}
     if not erc.passed:
-        result["erc"] = erc.summary()
-        return retry_or_fail([f"ERC 错误 {erc.errors} 项、警告 {erc.warnings} 项，见 {erc.report}"],
-                             f"ERC reported {erc.errors} errors and {erc.warnings} warnings")
+        warnings = erc.blocking_warnings if erc.blocking_warnings is not None else erc.warnings
+        reason = f"ERC 发现 {erc.errors} 项错误和 {warnings} 项阻断警告，见 {erc.report}"
+        if "block_plan" in state:
+            details = json.loads((inputs.output / erc.report).read_text(encoding="utf-8-sig"))
+            pages = state["snapshot"].pages
+            repairs = [(page.file.as_posix(), f"{hit['type']} · {hit.get('description', '')}", False)
+                       for sheet in details["sheets"] for page in pages
+                       if sheet.get("uuid_path", sheet.get("path", "")).rstrip("/") == page.instance_path
+                       for hit in sheet["violations"] if hit["severity"] in {"error", "warning"}]
+            updated = repair_saved_blocks(state, "verify_schematic", reason, repairs)
+            return {**result, **edit_repair_fallback(state, updated, reason,
+                                                     [reason, *erc.blocking_details[:15]], stage="verify_schematic")}
+        return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
+                                                stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
     artifacts["netlist"] = netlist.relative_to(inputs.output).as_posix()
-    result["erc"] = erc.summary()
-    if plan := state.get("design_plan"):
+    if inputs.layout_only:
         try:
-            verify_design_plan(plan, netlist, state["materials"])
-            if inputs.layout_only:
-                verify_source_connectivity(state["circuit_analysis"], netlist)
-            else:
-                verify_planned_connectivity(state["circuit_analysis"], netlist)
+            verify_source_connectivity(inputs.output / artifacts["source_netlist"], netlist, state["source_labels"])
         except DesignError as error:
-            return retry_or_fail([str(error)], str(error))
-        result["design_plan_verified"] = True
+            return {**result, **schematic_feedback(state, str(error), [str(error)], stage="verify_schematic")}
     return result
 
 
 def preview_schematic(state: State) -> dict:
     inputs = state["inputs"]
-    number = state.get("schematic_draft", 1)
+    number = max(1, state.get("schematic_draft", 0))
     preview = render_and_inspect(state["kicad"], state["schematic_project"], state["snapshot"], attempt=number)
     report_path = preview.report.relative_to(inputs.output).as_posix()
     artifacts = {**state["artifacts"], "schematic_pdf": preview.pdf.relative_to(inputs.output).as_posix(),
@@ -900,12 +817,13 @@ def preview_schematic(state: State) -> dict:
               "errors": len(blockers), "warnings": len(preview.findings) - len(blockers)}
     result = {"artifacts": artifacts, "preview_attempts": [*state.get("preview_attempts", []), report]}
     if blockers:
-        limit = MAX_AUTONOMY_DRAFTS if inputs.autonomy == 3 else MAX_SCHEMATIC_DRAFTS
-        if "schematic_layout" in state and number < limit:
-            return {**result, "layout_retry": "replan", "layout_feedback": blockers}
-        return {**result, "status": "failed", "failed_stage": "preview_schematic",
-                "reason": f"视觉复核发现 {len(blockers)} 项错误，见 {report_path}"}
-    if inputs.schematic_only:
+        reason = f"视觉复核发现 {len(blockers)} 项错误，见 {report_path}"
+        if "block_plan" in state:
+            repairs = [(item.sheet, item.message, False) for item in preview.findings if item.severity == "error"]
+            updated = repair_saved_blocks(state, "preview_schematic", reason, repairs)
+            return {**result, **edit_repair_fallback(state, updated, reason, blockers, stage="preview_schematic")}
+        return {**result, **schematic_feedback(state, reason, blockers, stage="preview_schematic")}
+    if inputs.schematic_only and inputs.autonomy != 1:
         result["status"] = "passed"
     return result
 
@@ -918,8 +836,6 @@ def _gate_artifacts(state: State, mapping: dict[str, str]) -> dict[str, str]:
 def _human_gate(state: State, stage: str, title: str, artifacts: dict[str, str]) -> dict:
     inputs = state["inputs"]
     if inputs.autonomy != 1 or state.get("status") in {"failed", "error", "needs_human_review"}:
-        return {}
-    if stage in {"requirements", "proposal"} and not inputs.task:
         return {}
     if inputs.approval is None:
         raise DesignError("1 档需要人工审核，但本次运行没有提供审批接口")
@@ -937,45 +853,49 @@ def _human_gate(state: State, stage: str, title: str, artifacts: dict[str, str])
     audit["feedback"] = feedback
     updates: dict = {"human_approvals": approvals, "human_stage": stage, "human_feedback": feedback,
                      "status": None}
-    if stage in {"requirements", "proposal"}:
-        attempts = dict(state.get("document_attempts", {}))
-        attempts[stage] = attempts.get(stage, 1) + 1
-        if attempts[stage] > MAX_DOCUMENT_ATTEMPTS:
-            return {**updates, "status": "needs_human_review",
-                    "failed_stage": f"write_design_{stage}",
-                    "reason": f"人工已连续打回 {MAX_DOCUMENT_ATTEMPTS - 1} 次，请直接处理文档后重新运行"}
-        updates["document_attempts"] = attempts
-    elif stage == "schematic":
+    if stage == "schematic":
         retries = state.get("human_schematic_retries", 0) + 1
-        if retries > MAX_HUMAN_SCHEMATIC_RETRIES:
+        if (not inputs.task or retries > MAX_HUMAN_SCHEMATIC_RETRIES
+                or ("block_plan" not in state and state["schematic_draft"] >= state["max_schematic_rounds"])):
             return {**updates, "status": "needs_human_review", "failed_stage": "edit_schematic_with_ai",
-                    "reason": f"人工已连续打回原理图 {MAX_HUMAN_SCHEMATIC_RETRIES} 次，请人工处理后重新运行"}
+                    "reason": f"原理图需要人工处理：{feedback}"}
         updates["human_schematic_retries"] = retries
-        updates["layout_feedback"] = [feedback]
+        updates["schematic_feedback"] = [feedback]
     elif len(state.get("attempts", [])) >= len(STRATEGIES):
         return {**updates, "status": "needs_human_review", "failed_stage": "route_board",
                 "reason": "全部布线策略均已尝试，请人工检查 PCB 与板规后重新运行"}
     return updates
 
 
-def gate_requirements(state: State) -> dict:
-    return _human_gate(state, "requirements", "设计需求已通过 AI 审核，请确认是否进入方案设计",
-                       _gate_artifacts(state, {"设计需求": "design_requirements", "审核记录": "requirements_review"}))
-
-
-def gate_proposal(state: State) -> dict:
-    return _human_gate(state, "proposal", "设计方案已通过 AI 审核，请确认是否开始原理图设计",
-                       _gate_artifacts(state, {"设计方案": "design_proposal", "审核记录": "proposal_review",
-                                               "设计计划": "design_plan"}))
-
-
 def gate_schematic(state: State) -> dict:
     artifacts = _gate_artifacts(state, {"原理图 PDF": "schematic_pdf", "预览目录": "schematic_previews",
                                         "视觉检查": "visual_review", "逐页审核": "schematic_review",
-                                        "网表": "netlist"})
+                                        "绘图记录": "schematic_design", "网表": "netlist"})
     if erc := (state.get("erc") or {}).get("report"):
         artifacts["ERC 报告"] = erc
-    return _human_gate(state, "schematic", "原理图已完成 ERC、渲染和视觉复核，请确认是否进入 PCB 设计", artifacts)
+    title = ("原理图已完成 ERC、渲染和视觉复核，请确认是否交付原理图" if state["inputs"].schematic_only
+             else "原理图已完成 ERC、渲染和视觉复核，请确认是否进入 PCB 设计")
+    result = _human_gate(state, "schematic", title, artifacts)
+    if result.get("human_stage") == "schematic" and not result.get("status") and "block_plan" in state:
+        feedback = result["human_feedback"]
+        refs = set(re.findall(r"[A-Za-z]+[1-9][0-9]*", feedback, flags=re.ASCII))
+        pages = {page.file.as_posix(): page for page in state["snapshot"].pages}
+        matched = []
+        for key, record in state["block_records"].items():
+            for file, references in record.get("references", {}).items():
+                if (file in feedback or key in feedback or pages[file].name in feedback
+                        or re.search(rf"第\s*{re.escape(pages[file].number)}\s*页", feedback)
+                        or refs.intersection(references.values())):
+                    matched.append(file)
+        if not matched and len(state["block_records"]) == 1:
+            matched = next(iter(state["block_records"].values()))["sheets"]
+        reason = f"请按页码、功能块或位号定位人工审核意见：{feedback}"
+        updated = repair_saved_blocks(state, "draw_function_block", reason,
+                                      [(file, feedback, False) for file in matched])
+        return {**result, **edit_repair_fallback(state, updated, reason, [feedback], stage="gate_schematic")}
+    if state["inputs"].schematic_only and not result.get("status") and result.get("human_stage") != "schematic":
+        result = {**result, "status": "passed"}
+    return result
 
 
 def gate_board(state: State) -> dict:
@@ -1042,11 +962,11 @@ def summarize(state: State) -> dict:
     common_backend = next(iter(stage_backends.values()), None)
     if any(backend != common_backend for backend in stage_backends.values()):
         common_backend = None
-    handoff = build_handoff(state) if state.get("status") != "passed" and inputs.autonomy != 3 else None
     artifacts = (state.get("artifacts") or {}).copy()
     if attempts := state.get("attempts"):
         if drc := attempts[-1].get("drc"):
             artifacts["drc_report"] = drc["report"]
+    handoff = build_handoff(state) if state.get("status") != "passed" and inputs.autonomy != 3 else None
     mode = "new" if inputs.schematic is None else ("edit" if inputs.task else "verify")
     request = {
         "mode": mode, "task": inputs.task, "source": str(inputs.schematic) if inputs.schematic else None,
@@ -1056,22 +976,17 @@ def summarize(state: State) -> dict:
         "kicad_cli": str(inputs.executable) if inputs.executable else None,
         "library_root": str(inputs.library_root) if inputs.library_root else None,
         "agent_config": str(inputs.agent_config) if inputs.agent_config else None,
-        "templates_dir": str(inputs.templates_dir) if inputs.templates_dir else None,
-        "model": inputs.model, "approve": inputs.approve, "autonomy": inputs.autonomy,
+        "model": inputs.model, "autonomy": inputs.autonomy,
     }
     payload = {
         "status": state["status"], "failed_stage": state.get("failed_stage"), "reason": state.get("reason"),
         "design": inputs.project, "schematic_only": inputs.schematic_only, "ai_summary": state.get("ai_summary"),
         "mode": mode, "request": request, "handoff": handoff, "autonomy": inputs.autonomy,
-        "human_approvals": state.get("human_approvals", []), "auto_approved": state.get("auto_approved", []),
-        "autonomy_notes": state.get("autonomy_notes", []),
-        "max_document_rounds": state.get("max_document_rounds"),
-        "max_parallel_agents": state.get("max_parallel_agents"),
-        "proposal_replans": state.get("proposal_replans", 0),
+        "human_approvals": state.get("human_approvals", []),
+        "max_schematic_rounds": state.get("max_schematic_rounds"),
         "agent_backend": common_backend, "agent_backends": stage_backends,
-        "design_plan_verified": state.get("design_plan_verified"),
         "layout_only": inputs.layout_only, "schematic_drafts": state.get("schematic_draft", 0),
-        "layout_audits": state.get("layout_audits", []), "preview_attempts": state.get("preview_attempts", []),
+        "schematic_feedback": state.get("schematic_feedback", []), "preview_attempts": state.get("preview_attempts", []),
         "schematic_pages": len(state["snapshot"].pages) if "snapshot" in state else None,
         "schematic_review": state.get("schematic_review"),
         "kicad_version": state.get("kicad_version"), "erc": state.get("erc"),
@@ -1114,52 +1029,42 @@ def guard(stage):
 
 def build_workflow(start_stage: str = "prepare_project"):
     graph = StateGraph(State)
-    stages = (prepare_project, write_design_requirements, gate_requirements, load_schematic,
-              write_design_proposal, gate_proposal, analyze_schematic_circuit, partition_schematic_functions,
-              plan_schematic_geometry, edit_schematic_with_ai, review_schematic, verify_schematic,
-              preview_schematic, gate_schematic, place_board, route_board, verify_board, gate_board)
-
+    stages = (prepare_project, load_schematic, plan_schematic_blocks, resolve_block_materials, draw_function_block,
+              repair_block_interface,
+              edit_schematic_with_ai, review_schematic, verify_schematic,
+              preview_schematic, gate_schematic, place_board, route_board, verify_board, gate_board, summarize)
     for stage in stages:
         graph.add_node(stage.__name__, guard(stage))
-    graph.add_node("summarize", guard(summarize))
     graph.add_edge(START, start_stage)
-
-    stopped = {"failed", "error", "needs_human_review"}
 
     def forward(state: State) -> str:
         return "finish" if state.get("status") else "continue"
 
-    def after_schematic_attempt(state: State) -> str:
+    def after_load(state: State) -> str:
         if state.get("status"):
             return "finish"
-        return "redraw" if state.get("layout_retry") == "redraw" else "continue"
+        inputs = state["inputs"]
+        if inputs.task and not inputs.layout_only and "snapshot" in state and (
+            not inputs.schematic or is_blank_project(state)
+        ):
+            return "plan"
+        return "edit" if state["inputs"].task else "review"
 
-    def after_review_schematic(state: State) -> str:
-        return "finish" if state.get("status") else state.get("layout_retry") or "continue"
-
-    def after_preview(state: State) -> str:
-        if not state.get("status") and state.get("layout_retry") == "replan":
-            return "replan"
-        return "finish" if state.get("status") else "gate"
-
-    def after_gate_requirements(state: State) -> str:
-        if state.get("status") in stopped:
+    def after_schematic_step(state: State) -> str:
+        if state.get("status"):
             return "finish"
-        return "redo" if state.get("human_stage") == "requirements" else "continue"
-
-    def after_gate_proposal(state: State) -> str:
-        if state.get("status") in stopped:
-            return "finish"
-        if state.get("human_stage") == "proposal":
-            return "redo"
-        return "continue" if state["inputs"].task else "review"
+        if state.get("review_retry"):
+            return "review_retry"
+        if state.get("block_queue"):
+            return state["block_action"]
+        return "edit" if state.get("revise_schematic") else "continue"
 
     def after_gate_schematic(state: State) -> str:
-        if state.get("status") in stopped:
+        if state.get("status"):
             return "finish"
-        if state.get("human_stage") == "schematic":
-            return "redo"
-        return "finish" if state["inputs"].schematic_only else "continue"
+        if state.get("block_queue"):
+            return state["block_action"]
+        return "edit" if state.get("human_stage") == "schematic" else "continue"
 
     def after_verify_board(state: State) -> str:
         if state.get("status") == "passed":
@@ -1167,47 +1072,35 @@ def build_workflow(start_stage: str = "prepare_project"):
         return "finish" if state.get("status") else "retry"
 
     def after_gate_board(state: State) -> str:
-        if state.get("status") in stopped:
-            return "finish"
-        return "redo" if state.get("human_stage") == "board" else "finish"
+        return "retry" if not state.get("status") and state.get("human_stage") == "board" else "finish"
 
     finish = {"finish": "summarize"}
-    graph.add_conditional_edges("prepare_project", forward,
-                                {**finish, "continue": "write_design_requirements"})
-    graph.add_conditional_edges("write_design_requirements", forward,
-                                {**finish, "continue": "gate_requirements"})
-    graph.add_conditional_edges("gate_requirements", after_gate_requirements,
-                                {**finish, "continue": "load_schematic", "redo": "write_design_requirements"})
-    graph.add_conditional_edges("load_schematic", forward,
-                                {**finish, "continue": "write_design_proposal"})
-    graph.add_conditional_edges("write_design_proposal", forward,
-                                {**finish, "continue": "gate_proposal"})
-    graph.add_conditional_edges("gate_proposal", after_gate_proposal,
-                                {**finish, "continue": "analyze_schematic_circuit",
-                                 "review": "review_schematic", "redo": "write_design_proposal"})
-    for previous, following in ((analyze_schematic_circuit, partition_schematic_functions),
-                                (partition_schematic_functions, plan_schematic_geometry),
-                                (plan_schematic_geometry, edit_schematic_with_ai),
-                                (place_board, route_board),
-                                (route_board, verify_board)):
-        graph.add_conditional_edges(previous.__name__, forward, {**finish, "continue": following.__name__})
-    graph.add_conditional_edges("edit_schematic_with_ai", after_schematic_attempt,
-                                 {**finish, "continue": "review_schematic", "redraw": "edit_schematic_with_ai"})
-    graph.add_conditional_edges("review_schematic", after_review_schematic,
-                                 {**finish, "continue": "verify_schematic", "redraw": "edit_schematic_with_ai",
-                                  "revise_proposal": "write_design_proposal"})
-    graph.add_conditional_edges("verify_schematic", after_schematic_attempt,
-                                {**finish, "continue": "preview_schematic", "redraw": "edit_schematic_with_ai"})
-    graph.add_conditional_edges("preview_schematic", after_preview,
-                                {**finish, "gate": "gate_schematic", "replan": "plan_schematic_geometry"})
+    edit = {**finish, "edit": "edit_schematic_with_ai"}
+    graph.add_conditional_edges("prepare_project", forward, {**finish, "continue": "load_schematic"})
+    graph.add_conditional_edges("load_schematic", after_load,
+                                {**edit, "review": "review_schematic", "plan": "plan_schematic_blocks"})
+    def after_block(state: State) -> str:
+        return "finish" if state.get("status") else state["block_action"]
+
+    block_edges = {**finish, "plan": "plan_schematic_blocks", "materials": "resolve_block_materials",
+                   "drawing": "draw_function_block", "interface": "repair_block_interface", "review": "review_schematic"}
+    graph.add_conditional_edges("plan_schematic_blocks", after_block, block_edges)
+    graph.add_conditional_edges("resolve_block_materials", after_block, block_edges)
+    graph.add_conditional_edges("draw_function_block", after_block, block_edges)
+    graph.add_conditional_edges("repair_block_interface", after_block, block_edges)
+    for previous, following in ((edit_schematic_with_ai, review_schematic), (review_schematic, verify_schematic),
+                                (verify_schematic, preview_schematic), (preview_schematic, gate_schematic)):
+        graph.add_conditional_edges(previous.__name__, after_schematic_step, {
+            **edit, "continue": following.__name__, "materials": "resolve_block_materials",
+            "drawing": "draw_function_block", "review_retry": "review_schematic",
+        })
     graph.add_conditional_edges("gate_schematic", after_gate_schematic,
-                                {**finish, "continue": "place_board", "redo": "edit_schematic_with_ai"})
+                                {**block_edges, **edit, "continue": "place_board"})
+    graph.add_conditional_edges("place_board", forward, {**finish, "continue": "route_board"})
+    graph.add_conditional_edges("route_board", forward, {**finish, "continue": "verify_board"})
     graph.add_conditional_edges("verify_board", after_verify_board,
                                 {**finish, "retry": "route_board", "gate": "gate_board"})
-    graph.add_conditional_edges("gate_board", after_gate_board,
-                                {**finish, "redo": "route_board"})
+    graph.add_conditional_edges("gate_board", after_gate_board, {**finish, "retry": "route_board"})
     graph.add_edge("summarize", END)
-    recursion_limit = (len(stages) + 6 * (MAX_AUTONOMY_DRAFTS + MAX_AUTONOMOUS_PROPOSAL_REPLANS +
-                                          MAX_HUMAN_SCHEMATIC_RETRIES + MAX_DOCUMENT_ATTEMPTS)
-                       + 3 * len(STRATEGIES) + 10)
+    recursion_limit = len(stages) + (6 + BLOCK_LIMIT * (3 + BLOCK_LIMIT)) * MAX_SCHEMATIC_ROUNDS + 3 * len(STRATEGIES)
     return graph.compile().with_config(recursion_limit=recursion_limit)

@@ -1,135 +1,476 @@
 import json
 import tempfile
 import unittest
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from eda_agent import workflow
-from eda_agent.agent_backends import AgentBackend
-from eda_agent.design_plan import DesignProposal
-from eda_agent.document_review import RequirementsDraft, draft_and_review
+from pydantic import ValidationError
+
+from eda_agent import sexp, workflow
+from eda_agent.ads8588s import ADC_CODE, DIN, DOUTB, RESET, repair_serial_plan
+from eda_agent.agent_backends import QoderCLI
+from eda_agent.board import verify_source_connectivity
+from eda_agent.materials import ImportedPart, MaterialLibrary
 from eda_agent.schematic import blank_schematic
-from eda_agent.schematic_analysis import CircuitAnalysis, CircuitComponent, CircuitNet, CircuitPin, FunctionalBlock, FunctionalPartition
-from eda_agent.schematic_layout import make_paged_layout, validate_layout
-from eda_agent.schematic_layout_check import check_layout
-from eda_agent.schematic_native import SupplyMarkers, plan_supply_markers, render_native_schematic
+from eda_agent.schematic_ai import EditResponse, PartCandidate, PartEvidence, SheetTextEdit, draft_schematic, resolve_lcsc_datasheet
+from eda_agent.schematic_blocks import BlockPlan, BlockReply, InterfaceRepair, MaterialReply, commit_block, concrete_net, plan_blocks
+from eda_agent.schematic_drawing import CompactDrawing, render_drawing
 from eda_agent.schematic_preview import PreviewFinding, PreviewPage, PreviewResult
-from eda_agent.schematic_project import SchematicProject, TopSheet, stage_schematic_project
-from eda_agent.schematic_review import ChecklistItem, review_project
-from eda_agent.spec import AgentError, DesignError, TemplateError
+from eda_agent.schematic_project import stage_schematic_project
+from eda_agent.schematic_review import PageReview, review_project
+from eda_agent.spec import AgentTimeout, AgentUnavailable, DesignError
 
 
-class FakeBackend(AgentBackend):
-    name = "fake"
-    executable_env = "EDA_FAKE_CLI"
-    windows_executables = ()
-    unix_executables = ()
-    npm_entry = Path("fake.js")
+class SchematicFirstTests(unittest.TestCase):
+    def test_review_retries_incomplete_checklist_on_the_same_sheet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            project = stage_schematic_project("demo", output, None)
+            materials = MaterialLibrary(output, workflow.Library(output, None))
+            calls = []
 
-    def invocation(self, prompt: str, schema: Path, response_file: Path) -> tuple[list[str], str]:
-        return [], ""
+            def review(_backend, prompt, _response_type, **_options):
+                context = json.loads(prompt.rsplit("\n", 1)[1])
+                calls.append(context)
+                if len(calls) == 1:
+                    return PageReview(checks=[])
+                return PageReview.model_validate({"checks": [
+                    dict(check_id=item["id"], verdict="not_applicable", finding="empty sheet")
+                    for item in context["checklist"]
+                ]})
 
-    def response(self, stdout: bytes, response_file: Path) -> str:
-        return ""
+            with patch("eda_agent.schematic_review.run_structured", side_effect=review):
+                report = review_project(project, project.snapshot(), "demo", design={}, source_sheets={},
+                                        materials=materials, backend=QoderCLI(("qoder",), None), max_rounds=2)
+            self.assertNotIn("error", report)
+            self.assertEqual(calls[0]["page"], calls[1]["page"])
+            self.assertIn("逐项且唯一", calls[1]["validation_findings"][0])
 
+    def test_planning_failure_is_returned_to_agent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "reports").mkdir()
+            plan = BlockPlan.model_validate({"interface": "single sheet", "decisions": [], "blocks": [
+                dict(id="led", title="LED", scope="LED", shared=[], copies=1, channels_per_copy=1, first_channel=1)
+            ]})
+            state = {"inputs": workflow.RunInputs("demo", output, task="LED"), "artifacts": {},
+                     "agent_backends": {"schematic_design": QoderCLI(("qoder",), None)}, "max_schematic_rounds": 2}
+            with patch.object(workflow, "plan_blocks", side_effect=[DesignError("unmatched shared net"), plan]) as agent:
+                retry = workflow.plan_schematic_blocks(state)
+                self.assertEqual(retry["block_action"], "plan")
+                self.assertNotIn("status", retry)
+                result = workflow.plan_schematic_blocks({**state, **retry})
+            self.assertEqual(agent.call_args.kwargs["retry_findings"], ["unmatched shared net"])
+            self.assertEqual(result["block_queue"], ["led"])
 
-class SchematicReviewTests(unittest.TestCase):
-    def test_autonomous_planned_review_checks_independent_pages_in_parallel(self):
+    def test_repeated_interface_failure_repairs_both_blocks_and_keeps_unrelated_page(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder).resolve()
             (output / "reports").mkdir()
-            schematics = {Path(f"{name}.kicad_sch"): blank_schematic(name) for name in ("main", "adc")}
-            project = SchematicProject("test", output, Path("main.kicad_sch"), tuple(
-                TopSheet(path, path.stem, sheet.root_id) for path, sheet in schematics.items()))
-            for path, sheet in schematics.items():
-                project.write_schematic(path, sheet)
+            project = stage_schematic_project("demo", output, None)
+            library = workflow.Library(output, None)
+            materials = MaterialLibrary(output, library)
+            part = ImportedPart("C1", "fixture", "lcsc_C1:pin", "lcsc_C1:item", sexp.parse(
+                '(symbol "pin" (symbol "pin_0_1" (pin passive line (at 0 0 0) (length 2.54) '
+                '(name "A") (number "1"))))'), output / "fixture.kicad_sym", output / "fixture.kicad_mod", Counter())
+            materials.parts["C1"] = part
+            materials.register(part)
+            plan = BlockPlan.model_validate({"interface": "BUS", "decisions": [], "blocks": [
+                dict(id=name, title=name, scope=name, shared=["BUS"] if name != "local" else [],
+                     copies=1, channels_per_copy=1, first_channel=1) for name in ("source", "local", "load")
+            ]})
+
+            def drawing(net, shared=True):
+                first = dict(ref="R1", part="C1", value="1k", x=70, y=70, rotation=0)
+                placements = [first] if shared else [first, {**first, "ref": "R2", "x": 90}]
+                return CompactDrawing.model_validate({"placements": placements, "no_connects": [], "nets": [
+                    {"name": net, "shared": shared, "pins": [[item["ref"], "1"] for item in placements]}
+                ]})
+
+            records = {}
             snapshot = project.snapshot()
-            checks = [ChecklistItem(id=key, title=key, instruction="核对")
-                      for key in ("requirements", "connectivity", "component_sources")]
-            materials = MagicMock()
-            materials.audit.return_value = []
-            concurrently = Barrier(2)
+            for key, draft in (("source", drawing("BUS")), ("local", drawing("LOCAL", False))):
+                block = next(item for item in plan.blocks if item.id == key)
+                snapshot, refs = commit_block(project, snapshot, plan, block, draft, materials)
+                records[key] = {"sheets": list(refs), "references": refs, "codes": ["C1"], "drawing_attempt": 1}
+            existing = (output / "blocks/local-01.kicad_sch").read_bytes()
+            records["load"] = {"codes": ["C1"], "drawing_attempt": 1,
+                               "drawing_findings": ["load 跨块网络缺少 BUS，多出 DATA"]}
+            state = {"inputs": workflow.RunInputs("demo", output, task="circuit", autonomy=3),
+                     "artifacts": {}, "schematic_project": project, "snapshot": snapshot, "library": library,
+                     "materials": materials, "agent_backends": {"schematic_design": QoderCLI(("qoder",), None)},
+                     "max_schematic_rounds": 2, "block_plan": plan.model_dump(mode="json"), "block_records": records,
+                     "block_queue": ["load"], "schematic_design": {"materials": {"C1": {"mpn": "fixture"}}}}
 
-            def respond(_backend, prompt, model, **kwargs):
-                payload = json.loads(prompt.rsplit("\n\n", 1)[1])
-                self.assertTrue((output / payload["page_file"]).is_file())
-                self.assertEqual(len(payload["design_documents"]), 2)
-                concurrently.wait(timeout=5)
-                outcomes = [{"check_id": item["id"], "verdict": "pass", "finding": "已核对"}
-                            for item in payload["checks"]]
-                if payload["page_file"] == "adc.kicad_sch":
-                    outcomes[1].update(verdict="unresolved", finding="方案缺少通道触发网络", repair_scope="proposal")
-                return model(checks=outcomes)
+            def draw(_backend, _context, _folder, _destination, _attempt):
+                return BlockReply(drawing=drawing("DATA"), missing_materials=[], summary="drawn")
 
-            with (patch("eda_agent.schematic_review.load_checklist", return_value=checks),
-                  patch("eda_agent.document_review.run_structured", side_effect=respond) as agent):
-                updated, report = review_project(project, snapshot, "需求", "方案", materials=materials,
-                                                 backend=FakeBackend(("fake",), None), layout_planned=True,
-                                                 parallel_planned_review=2)
-            self.assertIs(updated, snapshot)
-            self.assertEqual(agent.call_count, 2)
-            self.assertEqual(materials.audit.call_count, 2)
-            self.assertEqual(report["completed"], 6)
-            unresolved = next(item for item in report["results"] if item["verdict"] == "unresolved")
-            self.assertEqual((unresolved["file"], unresolved["repair_scope"]), ("adc.kicad_sch", "proposal"))
-            self.assertTrue((output / unresolved["response"]).is_file())
+            def revise(_backend, context, _folder, _destination, attempt):
+                self.assertEqual(context["issue"]["networks"], ["BUS", "DATA"])
+                self.assertEqual(context["physical_pins"]["C1"]["pins"][0]["number"], "1")
+                if attempt == 2:
+                    self.assertIn("unmatched", context["findings"][0])
+                keys = ("load",) if attempt == 1 else ("source", "load")
+                return InterfaceRepair(interface="DATA", decisions=[], blocks=[
+                    dict(id=key, scope=f"{key} DATA", shared=["DATA"], missing_materials=[]) for key in keys
+                ])
 
+            def review_schematic(state):
+                self.assertEqual(state["block_records"]["source"]["drawing_attempt"], 2)
+                self.assertEqual(state["block_records"]["load"]["drawing_attempt"], 3)
+                return {"status": "passed"}
 
-class NativeSchematicTests(unittest.TestCase):
-    def test_power_annotations_require_a_physical_source_on_the_same_net(self):
+            with (patch.object(workflow, "draw_block", side_effect=draw),
+                  patch.object(workflow, "revise_interface", side_effect=revise) as repair_agent,
+                  patch.object(workflow, "review_schematic", review_schematic)):
+                result = workflow.build_workflow("draw_function_block").invoke(state)
+            self.assertEqual(result["status"], "passed", result.get("reason"))
+            self.assertEqual(repair_agent.call_count, 2)
+            self.assertEqual((output / "blocks/local-01.kicad_sch").read_bytes(), existing)
+            for name in ("source", "load"):
+                self.assertIn("DATA", (output / f"blocks/{name}-01.kicad_sch").read_text(encoding="utf-8"))
+
+    def test_adc_interface_repair_changes_both_unsaved_sides(self):
+        digital = [DIN, DOUTB, "ADC{copy}_DOUTA", "ADC{copy}_CS", "SCLK{copy}", "BUSY{copy}", "CONVST_ALL"]
+        controller = list(dict.fromkeys(net.replace("{copy}", str(copy)) for copy in (1, 2) for net in digital))
+        debug = ["UART_TX", "UART_RX", "SWDIO", "SWCLK"]
+        controller.extend(debug)
+        plan = BlockPlan.model_validate({"interface": "Digital: legacy ADC interface", "decisions": [], "blocks": [
+            dict(id=key, title=title, scope=title, shared=shared, copies=count, channels_per_copy=1, first_channel=1)
+            for key, title, shared, count in (
+                ("supply", "5 V", [], 1), ("adc", "ADS8588S", digital, 2),
+                ("mcu", "STM32F103C8T6 GPIO-sampled inputs", controller, 1), ("debug", "Debug and LED", debug, 1),
+            )
+        ]})
+        self.assertIsNone(repair_serial_plan(plan, plan.blocks[1], [ADC_CODE], {"mcu"}))
+        repaired = repair_serial_plan(plan, plan.blocks[1], [ADC_CODE], {"supply"})
+        self.assertEqual(repaired.blocks[0], plan.blocks[0])
+        self.assertEqual(repaired.blocks[1].shared, [name for name in digital if name not in {DIN, DOUTB}] + [RESET])
+        self.assertEqual(repaired.blocks[2].shared,
+                         [name for name in controller if not name.endswith(("_DIN", "_DOUTB"))] + [RESET, "STATUS_LED"])
+        self.assertIn("BUSY1=PB10 and BUSY2=PB11", repaired.blocks[2].scope)
+        self.assertEqual(repaired.blocks[3].shared, [*debug, "STATUS_LED"])
+
+    def test_plan_expands_eight_channel_copies_and_fixed_sixteen_channel_connector(self):
+        inputs = [f"PD{channel}" for channel in range(1, 17)]
+        blocks = [
+            dict(id="connector", copies=1, channels_per_copy=16, shared=inputs),
+            dict(id="adc", copies=2, channels_per_copy=8,
+                 shared=[*[f"PD{{ch{slot}}}" for slot in range(1, 9)], "ADC{copy}_CS"]),
+            dict(id="control", copies=1, channels_per_copy=1, shared=["ADC1_CS", "ADC2_CS"]),
+        ]
+        payload = {"interface": "16 inputs", "decisions": [], "blocks": [
+            dict(block, title=block["id"], scope=block["id"], first_channel=1) for block in blocks
+        ]}
+        plan = BlockPlan.model_validate(payload)
+        adc = plan.blocks[1]
+        self.assertEqual(concrete_net("PD{ch8}", adc, 1), "PD16")
+        self.assertEqual(concrete_net("ADC{copy}_CS", adc, 1), "ADC2_CS")
+        payload["blocks"][1]["shared"].append("PD{ch9}")
+        with self.assertRaisesRegex(ValidationError, "channel outside the template"):
+            BlockPlan.model_validate(payload)
+
+    def test_failed_plan_retry_uses_draft_with_sheet_budget_and_unmatched_nets(self):
         with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder).resolve()
-            project = stage_schematic_project("test", output, None)
-            refs = ("J1", "U1")
-            components = tuple(CircuitComponent(
-                ref=ref, unit=1, symbol_id="lcsc_C101:Part", footprint_id="lcsc_C101:Package", value="part",
-                lcsc_part="C101", pins=(CircuitPin(number="1", name="Supply", pin_type=role, x=0, y=0, angle=0,
-                                                 existing_net=None, planned_net="VIN", no_connect=False),),
-            ) for ref, role in zip(refs, ("passive", "power_in")))
-            endpoints = [{"ref": ref, "pin": "1"} for ref in refs]
-            analysis = CircuitAnalysis(sheets=(), components=components, source_components=(), existing_nets=(),
-                                       source_no_connects=(), planned_nets=(CircuitNet(name="VIN", endpoints=endpoints),))
-            proposal = DesignProposal(summary="电源", components=[
-                {"ref": ref, "part": "part", "value": "part", "lcsc_part": "C101", "reason": "供电"} for ref in refs],
-                modules=[{"name": "供电", "component_refs": refs, "circuit": "J1.1 接外部电源。"}],
-                critical_connections=[{"name": "VIN", "endpoints": endpoints, "purpose": "输入电源"}])
-            load = SupplyMarkers(markers=[{"net": "VIN", "ref": "U1", "pin": "1", "evidence": "负载"}])
-            with patch("eda_agent.schematic_native.run_structured", return_value=load):
-                with self.assertRaisesRegex(DesignError, r"VIN U1\.1"):
-                    plan_supply_markers(analysis, proposal, FakeBackend(("fake",), None), project, output / "flags.json")
+            output = Path(folder)
+            reports = output / "reports" / "blocks"
+            reports.mkdir(parents=True)
+            draft = {"interface": "16 inputs", "decisions": [], "blocks": [
+                dict(id=name, title=name, scope=name, copies=copies, channels_per_copy=1,
+                     first_channel=1, shared=["ORPHAN"] if name == "power" else [])
+                for name, copies in (("gain", 16), ("tia", 15), ("power", 1))
+            ]}
+            (reports / "plan.json").write_text(json.dumps(draft), encoding="utf-8")
+            with patch("eda_agent.schematic_blocks.block_call") as call:
+                plan_blocks(QoderCLI(("qoder",), None), "16 inputs", output)
+            context = call.call_args.args[1]
+            self.assertEqual(context["previous_plan"], draft)
+            findings = context["validation_findings"][0]
+            self.assertIn("planned 32 sheets, limit 24", findings)
+            self.assertIn("unmatched: ORPHAN", findings)
 
-    def test_paged_drawing_preserves_exact_planned_pins_and_global_nets(self):
+    def test_replan_rejects_multiplexed_adc_and_keeps_saved_block(self):
         with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder).resolve()
-            project = stage_schematic_project("test", output, None)
-            original = project.snapshot()
-            pins = tuple(CircuitPin(number=str(i), name=str(i), pin_type="passive", x=x, y=0, angle=angle,
-                                    existing_net=None, planned_net=f"NET_{i}", no_connect=False)
-                         for i, x, angle in ((1, -5.08, 0), (2, 5.08, 180)))
-            refs = ("R1", "R2")
-            components = tuple(CircuitComponent(ref=ref, unit=1, symbol_id="lcsc_C101:R", footprint_id="lcsc_C101:R0603",
-                                                value="10k", lcsc_part="C101", pins=pins) for ref in refs)
-            analysis = CircuitAnalysis(sheets=tuple(page.context() for page in original.pages), components=components,
-                                       source_components=(), existing_nets=(), source_no_connects=(),
-                                       planned_nets=tuple(CircuitNet(name=f"NET_{i}", endpoints=[{"ref": ref, "pin": str(i)}
-                                                                                               for ref in refs])
-                                                          for i in (1, 2)))
-            partition = FunctionalPartition(blocks=tuple(FunctionalBlock(name=ref, component_refs=(ref,), circuit="fixture")
-                                                         for ref in refs), connections=(), shared_memberships={})
-            plan = make_paged_layout(project, analysis, partition)
-            self.assertEqual(len(validate_layout(plan, project, analysis, partition, layout_only=False)), 4)
-            materials = MagicMock()
-            materials.embed.side_effect = lambda page: page
-            reports = output / "native.json"
-            result, _ = render_native_schematic(project, original, plan.model_dump(mode="json"), analysis, materials, reports)
-            self.assertEqual(len(result.pages), 3)
-            self.assertEqual(result.files[project.primary].root_id, original.files[project.primary].root_id)
-            self.assertEqual(check_layout(plan, project, result), [])
-            for sheet in plan.sheets[1:]:
-                self.assertEqual({(label.kind, label.name) for label in sheet.labels},
-                                 {("global_label", "NET_1"), ("global_label", "NET_2")})
+            output = Path(folder)
+            reports = output / "reports/blocks"
+            reports.mkdir(parents=True)
+            task = "16通道各50 kSPS并行采集"
+            bad = BlockPlan.model_validate({"interface": "5V", "decisions": [], "blocks": [
+                dict(id=key, title=key, scope=scope, copies=1, channels_per_copy=1, shared=[], first_channel=1)
+                for key, scope in (("power", "5V powers ADS8688"), ("adc", "ADS8688IDBTR"))
+            ]})
+            (reports / "plan.json").write_text(bad.model_dump_json(), encoding="utf-8")
+            corrected = bad.model_copy(update={"blocks": [bad.blocks[0].model_copy(update={"scope": "5V powers ADC"}), bad.blocks[1].model_copy(
+                update={"scope": "ADS8588SIPM"})]})
+            state = {"inputs": workflow.RunInputs("demo", output, task=task), "artifacts": {},
+                     "agent_backends": {"schematic_design": QoderCLI(("qoder",), None)},
+                     "max_schematic_rounds": 2,
+                     "block_plan": bad.model_dump(mode="json"),
+                     "block_records": {"power": {"sheets": ["blocks/power-01.kicad_sch"], "codes": ["C1"]}},
+                     "schematic_design": {"materials": {"C1": {"mpn": "Power"}}}}
+            with patch("eda_agent.schematic_blocks.block_call", side_effect=[bad, corrected]) as call:
+                retry = workflow.plan_schematic_blocks(state)
+                self.assertIn("multiplexed", retry["planning_findings"][0])
+                result = workflow.plan_schematic_blocks({**state, **retry})
+            self.assertEqual(result["block_queue"], ["adc"])
+            self.assertEqual(result["block_records"], state["block_records"])
+            self.assertEqual(result["schematic_design"]["materials"], state["schematic_design"]["materials"])
+            context = call.call_args.args[1]
+            self.assertEqual(context["saved_blocks"], [bad.blocks[0].model_dump(mode="json")])
+            self.assertIn("ADS8688", context["validation_findings"][0])
+
+    def test_block_retry_reuses_materials_and_preserves_completed_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp).resolve() / "project"
+            inputs = workflow.RunInputs("demo", output, task="Two functional blocks", schematic_only=True)
+            plan = BlockPlan.model_validate({"interface": "BUS", "decisions": [], "blocks": [
+                {"id": name, "title": name, "scope": name, "shared": ["BUS"], "copies": 1,
+                 "channels_per_copy": 1, "first_channel": 1} for name in ("source", "load")
+            ]})
+            part = ImportedPart(code="C1", mpn="R", symbol_id="lcsc_C1:R", footprint_id="lcsc_C1:R0603",
+                                   symbol_path=output / "libraries/r.kicad_sym",
+                                   footprint_path=output / "libraries/r.pretty/r.kicad_mod",
+                                   footprint_geometry=Counter(),
+                                   symbol=sexp.parse('(symbol "R" (symbol "R_0_1" '
+                                                     '(pin passive line (at 0 0 0) (name "~") (number "1"))))'))
+            evidence = PartEvidence(refs=["R1"], lcsc_part="C1", mpn="R",
+                                    datasheet_url="https://manufacturer.example/spec.pdf", ratings="test",
+                                    pin_mapping="test", package_and_pads="test")
+            rejected = PartCandidate.model_validate({**evidence.model_dump(), "refs": ["C1"],
+                                                     "lcsc_part": "C2", "datasheet_url": "https://lcsc.com/product/C2.html"})
+            source_code = MaterialReply(reuse=[], materials=[evidence, rejected], missing=[])
+            reused_code = MaterialReply(reuse=["C1 (R1)"], materials=[], missing=[])
+            verified_second_part = PartEvidence.model_validate({**rejected.model_dump(),
+                                                               "datasheet_url": "https://manufacturer.example/c2.pdf"})
+            drawing = CompactDrawing.model_validate({
+                "placements": [{"ref": "R1", "part": "C1", "value": "1k", "x": 70, "y": 70, "rotation": 0}],
+                "nets": [{"name": "BUS", "pins": [["R1", "1"]], "shared": True}], "no_connects": [],
+            })
+            sheet = output / "blocks/source-01.kicad_sch"
+            first_source = []
+
+            def source_materials(_backend, context, _folder, _output, attempt):
+                if context["block"]["id"] == "load":
+                    self.assertEqual(attempt, 1)
+                    return reused_code
+                if attempt == 1:
+                    return source_code
+                self.assertEqual(context["accepted_for_block"], ["C1"])
+                self.assertIn("C2", context["findings"][0])
+                self.assertNotIn("C2", context["verified_parts"])
+                return MaterialReply(reuse=["C2"], materials=[verified_second_part], missing=[])
+
+            def draw(_backend, context, folder, _output, attempt):
+                if context["block"]["id"] == "load":
+                    if attempt == 1:
+                        first_source.append(sheet.read_bytes())
+                        bad_net = drawing.nets[0].model_copy(update={"pins": [("R1", "2")]})
+                        draft = drawing.model_copy(update={"nets": [bad_net]})
+                        reply = BlockReply(drawing=draft, missing_materials=[], summary="draft")
+                        folder.mkdir(parents=True)
+                        (folder / "drawing-01.json").write_text(reply.model_dump_json(), encoding="utf-8")
+                        return reply
+                    self.assertEqual(sheet.read_bytes(), first_source[0])
+                    self.assertEqual(context["previous_drawing"]["nets"][0]["pins"], [["R1", "2"]])
+                    self.assertIn("未知 R1.2", context["findings"][0])
+                return BlockReply(drawing=drawing, missing_materials=[], summary="complete")
+
+            def verify_schematic(state):
+                return {}
+
+            with (patch.object(workflow, "find_tools", return_value=(Path("kicad"), Path(tmp))),
+                  patch.object(workflow.KiCad, "version", return_value="10.99"),
+                  patch.object(workflow, "configured_agents", return_value={
+                      "agent_backends": {"schematic_design": SimpleNamespace(name="test", model=None)},
+                      "max_schematic_rounds": 2}),
+                  patch.object(workflow, "plan_blocks", return_value=plan),
+                  patch.object(workflow, "source_block", side_effect=source_materials) as source,
+                  patch.object(workflow, "draw_block", side_effect=draw) as draw_calls,
+                  patch.object(workflow, "review_project", return_value={"results": []}),
+                  patch.object(workflow, "verify_schematic", verify_schematic),
+                  patch.object(workflow, "render_and_inspect", side_effect=lambda *_a, **_k: preview_result(output, ()))):
+                # A real importer also registers each returned part in the project cache.
+                def import_part(materials, code):
+                    imported = replace(part, code=code)
+                    materials.parts[code] = imported
+                    return imported
+                with patch.object(workflow.MaterialLibrary, "import_part", autospec=True, side_effect=import_part):
+                    state = workflow.build_workflow().invoke({"inputs": inputs})
+            self.assertEqual(state["status"], "passed", state.get("reason"))
+            self.assertEqual(source.call_count, 3)
+            self.assertEqual(draw_calls.call_count, 3)
+            self.assertEqual(state["block_records"]["source"]["codes"], ["C1", "C2"])
+            self.assertEqual(state["block_records"]["source"]["drawing_attempt"], 1)
+            self.assertEqual(state["block_records"]["load"]["drawing_attempt"], 2)
+
+    def test_lcsc_datasheet_viewer_requires_pdf_for_same_code(self):
+        viewer = "https://www.lcsc.com/datasheet/C1.pdf"
+        document = f"https://datasheet.lcsc.com/datasheet/pdf/{'0' * 32}.pdf?productCode=C1"
+        candidate = PartCandidate(refs=["U1"], lcsc_part="C1", mpn="test", datasheet_url=viewer,
+                                  ratings="test", pin_mapping="test", package_and_pads="test")
+        page, pdf = MagicMock(), MagicMock()
+        page.__enter__.return_value = SimpleNamespace(url=viewer, read=lambda _: f'<iframe src="{document}">'.encode())
+        for signature, expected in ((b"%PDF-", document), (b"<html", viewer)):
+            with self.subTest(signature=signature):
+                pdf.__enter__.return_value = SimpleNamespace(url=document, read=lambda _: signature)
+                with patch("eda_agent.schematic_ai.urlopen", side_effect=[page, pdf]):
+                    self.assertEqual(resolve_lcsc_datasheet(candidate), expected)
+        with patch("eda_agent.schematic_ai.urlopen") as fetch:
+            wrong = candidate.model_copy(update={"datasheet_url": viewer.replace("C1", "C2")})
+            self.assertEqual(resolve_lcsc_datasheet(wrong), wrong.datasheet_url)
+            fetch.assert_not_called()
+
+    def test_ready_draft_supplies_geometry_without_web_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp).resolve()
+            project = stage_schematic_project("demo", output, None)
+            part = SimpleNamespace(
+                symbol_id="lcsc_C1:R", footprint_id="lcsc_C1:R0603", mpn="R",
+                symbol=sexp.parse('(symbol "R" (symbol "R_0_1" '
+                                  '(pin passive line (at -5.08 0 0) (name "~") (number "1"))))'),
+            )
+            materials = SimpleNamespace(parts={"C1": part})
+            backend = QoderCLI(("qoder",), "auto", timeout=900, material_research=True)
+            cases = ({}, {"materials": {"C1": {}}},
+                     {"materials": {"C1": {}}, "research_requests": ["J1 needs a connector"]})
+            for previous, research in zip(cases, (True, False, True), strict=True):
+                with self.subTest(previous=previous), patch("eda_agent.schematic_ai.run_structured") as run:
+                    draft_schematic(project, project.snapshot(), "Draw a circuit", output, backend,
+                                    materials=materials, board_constraints={}, previous_design=previous,
+                                    feedback=[], layout_only=False, autonomy=2, attempt=2, max_rounds=5)
+                    effective, prompt, _ = run.call_args.args
+                    self.assertEqual(effective.material_research, research)
+                    self.assertEqual(effective.read_workspace, research)
+                    self.assertEqual(effective.thinking_mode, "disabled")
+                    self.assertEqual(effective.timeout, 900)
+                    self.assertIn('"x": -5.08', prompt)
+
+    def test_compact_drawing_assigns_each_imported_pin_once(self):
+        part = SimpleNamespace(
+            symbol_id="lcsc_C1:R", footprint_id="lcsc_C1:R0603", mpn="R",
+            symbol=sexp.parse('(symbol "R" (symbol "R_0_1" '
+                              '(pin passive line (at -5.08 0 0) (name "~") (number "1")) '
+                              '(pin passive line (at 5.08 0 180) (name "~") (number "2"))))'),
+        )
+        placements = [dict(ref=ref, part="C1", value="1k", x=x, y=50.8, rotation=0)
+                      for ref, x in (("R1", 50.8), ("R2", 101.6))]
+        drawing = CompactDrawing.model_validate({
+            "placements": placements, "nets": [{"name": "OUT", "pins": [["R1", "2"], ["R2", "1"]]}],
+            "no_connects": [["R1", "1"], ["R2", "2"]],
+        })
+        source = blank_schematic("demo")
+        materials = SimpleNamespace(parts={"C1": part})
+        page = render_drawing(source, "demo", drawing, materials)
+        tree = sexp.parse(page.source)
+        self.assertEqual(len(sexp.children(tree, "symbol")), 2)
+        self.assertEqual(len(sexp.children(tree, "no_connect")), 2)
+        self.assertEqual([label[1] for label in sexp.children(tree, "label")], ["OUT", "OUT"])
+        self.assertEqual(sexp.child(sexp.children(tree, "wire")[0], "pts")[1][1:], [55.88, 50.8])
+        with self.assertRaisesRegex(DesignError, "R2\\.2"):
+            render_drawing(source, "demo", drawing.model_copy(update={"no_connects": [("R1", "1")]}), materials)
+        repeated = drawing.model_copy(update={"no_connects": [*drawing.no_connects, ("R1", "2")]})
+        with self.assertRaisesRegex(DesignError, "重复 R1\\.2"):
+            render_drawing(source, "demo", repeated, materials)
+
+    def test_connector_fields_stay_clear_of_parallel_vertical_stubs(self):
+        part = SimpleNamespace(
+            symbol_id="lcsc_C1:J", footprint_id="lcsc_C1:J2", mpn="J",
+            symbol=sexp.parse('(symbol "J" (symbol "J_0_1" '
+                              '(pin passive line (at -1.27 -5.08 90) (name "~") (number "1")) '
+                              '(pin passive line (at 1.27 -5.08 90) (name "~") (number "2"))))'),
+        )
+        drawing = CompactDrawing.model_validate({
+            "placements": [dict(ref=ref, part="C1", value="INPUT", x=x, y=50.8, rotation=0)
+                           for ref, x in (("J1", 50.8), ("J2", 101.6))],
+            "nets": [{"name": name, "pins": [["J1", pin], ["J2", pin]]}
+                     for name, pin in (("VIN", "1"), ("GND", "2"))],
+            "no_connects": [],
+        })
+        page = render_drawing(blank_schematic("demo"), "demo", drawing, SimpleNamespace(parts={"C1": part}))
+        tree = sexp.parse(page.source)
+        for connector in sexp.children(tree, "symbol"):
+            fields = {prop[1]: sexp.child(prop, "at")[2] for prop in sexp.children(connector, "property")}
+            self.assertLess(fields["Reference"], 50.8)
+            self.assertLess(fields["Value"], 50.8)
+        self.assertTrue(all(sexp.child(label, "at")[3] == 90 for label in sexp.children(tree, "label")))
+
+    def test_drawing_is_saved_before_review_and_revised_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "project"
+            stages = []
+            source = Path(tmp) / "input.kicad_sch"
+            tree = sexp.parse(blank_schematic("demo").source)
+            tree.append(sexp.node("text", "Existing sheet note"))
+            source.write_text(sexp.dumps(tree), encoding="utf-8")
+            inputs = workflow.RunInputs("demo", output, schematic=source, task="Draw a circuit", schematic_only=True,
+                                        stage_progress=stages.append)
+
+            def draft(project, snapshot, task, *_args, **options):
+                current = snapshot.files[project.primary].source
+                self.assertEqual(task, inputs.task)
+                if options["attempt"] == 1:
+                    self.assertTrue((output / "demo.kicad_pro").is_file())
+                    before = "(lib_symbols)"
+                    after = '(lib_symbols)\n(symbol (lib_id "test:part"))'
+                else:
+                    self.assertIn('(lib_id "test:part")', current)
+                    self.assertEqual((output / project.primary).read_text(encoding="utf-8"), current)
+                    self.assertIn("R1 needs a value", options["feedback"][0])
+                    before, after = "test:part", "test:revised"
+                return EditResponse(edits=[SheetTextEdit(file=project.primary.as_posix(), before=before, after=after)],
+                                    new_sheets=[], materials=[], decisions=[], remaining_work=[], blocked_inputs=[],
+                                    summary=f"Draft {options['attempt']}")
+
+            def review(project, snapshot, *_args, **options):
+                self.assertIn(f"test:{'part' if options['attempt'] == 1 else 'revised'}",
+                              (output / project.primary).read_text(encoding="utf-8"))
+                return {"results": [{"number": 1, "check_title": "Value", "verdict": "unresolved",
+                                     "finding": "R1 needs a value"}] if options["attempt"] == 1 else []}
+
+            def verify_schematic(state):
+                return {}
+
+            with (patch.object(workflow, "find_tools", return_value=(Path("kicad"), Path(tmp))),
+                  patch.object(workflow.KiCad, "version", return_value="10.99"),
+                  patch.object(workflow, "configured_agents", return_value={
+                      "agent_backends": {"schematic_design": SimpleNamespace(name="test", model=None)},
+                      "max_schematic_rounds": 2}),
+                  patch.object(workflow, "draft_schematic", side_effect=draft),
+                  patch.object(workflow, "review_project", side_effect=review),
+                  patch.object(workflow, "verify_schematic", verify_schematic),
+                  patch.object(workflow, "render_and_inspect", side_effect=lambda *_a, **_k: preview_result(output, ()))):
+                state = workflow.build_workflow().invoke({"inputs": inputs})
+            self.assertEqual(state["status"], "passed", state.get("reason"))
+            self.assertEqual(stages[:6], ["prepare_project", "load_schematic", "edit_schematic_with_ai",
+                                         "review_schematic", "edit_schematic_with_ai", "review_schematic"])
+            self.assertEqual(state["schematic_draft"], 2)
+            self.assertEqual(state["ai_summary"], "Draft 2")
+
+    def test_remaining_issues_handoff_or_fail_at_the_round_limit(self):
+        for autonomy, expected in ((1, "needs_human_review"), (2, "needs_human_review"), (3, "failed")):
+            with self.subTest(autonomy=autonomy):
+                state = {"inputs": workflow.RunInputs("demo", Path("."), task="Draw it", autonomy=autonomy),
+                         "schematic_draft": 2, "max_schematic_rounds": 2}
+                result = workflow.schematic_feedback(state, "Unresolved", ["R1.1"], stage="review_schematic")
+                self.assertEqual(result["status"], expected)
+                self.assertFalse(result["revise_schematic"])
+                self.assertEqual(result["schematic_feedback"], ["R1.1"])
+
+    def test_layout_check_catches_named_net_or_no_connect_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, final = (Path(tmp) / name for name in ("before.xml", "after.xml"))
+            text = ('<export><components><comp ref="J1"><value>CONN</value></comp></components>'
+                    '<nets><net name="VIN"><node ref="J1" pin="1"/></net><net name="unconnected-(J1-2)">'
+                    '<node ref="J1" pin="2" pintype="passive+no_connect"/></net></nets></export>')
+            source.write_text(text, encoding="utf-8")
+            final.write_text(text.replace("VIN", "OUT").replace("+no_connect", ""), encoding="utf-8")
+            with self.assertRaisesRegex(DesignError, r"J1\.1.*J1\.2"):
+                verify_source_connectivity(source, final, ["VIN"])
+            final.write_text(text.replace("unconnected-(J1-2)", "unconnected-(J1-Pin_2)"), encoding="utf-8")
+            verify_source_connectivity(source, final, ["VIN"])
 
 
 def preview_result(output: Path, findings: tuple[PreviewFinding, ...]) -> PreviewResult:
@@ -141,6 +482,71 @@ def preview_result(output: Path, findings: tuple[PreviewFinding, ...]) -> Previe
     report.write_text("{}", encoding="utf-8")
     page = PreviewPage(page={}, svg=attempt / "svg" / "demo.svg", size_mm=(297.0, 210.0))
     return PreviewResult(pdf=pdf, pages=(page,), findings=findings, report=report)
+
+
+class FailureFeedbackTests(unittest.TestCase):
+    def edit_state(self, output: Path) -> dict:
+        return {
+            "inputs": workflow.RunInputs("demo", output, task="draw", autonomy=2),
+            "artifacts": {}, "kicad": SimpleNamespace(reports=output / "reports"),
+            "schematic_project": None, "snapshot": None,
+            "materials": SimpleNamespace(parts={}), "agent_backends": {"schematic_design": None},
+            "max_schematic_rounds": 3,
+        }
+
+    def test_edit_backend_failure_is_returned_to_the_agent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = self.edit_state(Path(folder))
+            with patch.object(workflow, "draft_schematic", side_effect=AgentTimeout("slow")):
+                result = workflow.edit_schematic_with_ai(state)
+            self.assertTrue(result["revise_schematic"])
+            self.assertNotIn("status", result)
+            self.assertIn("AgentTimeout", result["schematic_feedback"][0])
+            self.assertEqual(result["edit_attempt"], 1)
+
+    def test_edit_unavailable_backend_still_stops(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = self.edit_state(Path(folder))
+            with patch.object(workflow, "draft_schematic", side_effect=AgentUnavailable("offline")):
+                result = workflow.edit_schematic_with_ai(state)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["failed_stage"], "edit_schematic_with_ai")
+
+    def test_edit_budget_ignores_completed_block_count(self):
+        state = {"inputs": workflow.RunInputs("demo", Path("."), task="draw"),
+                 "schematic_draft": 9, "edit_attempt": 0, "max_schematic_rounds": 3}
+        result = workflow.schematic_feedback(state, "boom", ["finding"], stage="review_schematic")
+        self.assertTrue(result["revise_schematic"])
+
+    def test_review_failure_is_retried_then_handed_off(self):
+        state = {
+            "inputs": workflow.RunInputs("demo", Path("."), task="draw", autonomy=2),
+            "artifacts": {}, "schematic_project": None, "snapshot": SimpleNamespace(pages=[]),
+            "materials": None, "agent_backends": {}, "max_schematic_rounds": 2,
+        }
+        report = {"error": "timeout", "error_type": "AgentTimeout"}
+        with patch.object(workflow, "review_project", return_value=report):
+            first = workflow.review_schematic(state)
+            self.assertTrue(first["review_retry"])
+            second = workflow.review_schematic({**state, **first})
+        self.assertEqual(second["status"], "needs_human_review")
+        self.assertEqual(second["failed_stage"], "review_schematic")
+
+    def test_unattributed_visual_errors_are_sent_to_the_editing_agent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            finding = PreviewFinding("other.kicad_sch", "text_overlap", "overlap", "error", (10.0, 20.0))
+            preview = preview_result(output, (finding,))
+            state = {
+                "inputs": workflow.RunInputs("demo", output, task="draw", schematic_only=True, autonomy=2),
+                "schematic_draft": 0, "edit_attempt": 0, "max_schematic_rounds": 2,
+                "artifacts": {}, "kicad": None, "schematic_project": None, "snapshot": None,
+                "block_plan": {}, "block_records": {"b": {"sheets": ["demo.kicad_sch"]}},
+            }
+            with patch.object(workflow, "render_and_inspect", return_value=preview):
+                result = workflow.preview_schematic(state)
+            self.assertTrue(result["revise_schematic"])
+            self.assertNotIn("status", result)
 
 
 class OutputDirectoryTests(unittest.TestCase):
@@ -165,45 +571,6 @@ class OutputDirectoryTests(unittest.TestCase):
             (output / "demo.kicad_pro").write_text("{}", encoding="utf-8")
             with self.assertRaises(DesignError):
                 workflow.reserve_output_directory(output)
-
-
-class DocumentReviewTests(unittest.TestCase):
-    def run_review(self, output: Path, patch_kwargs: dict) -> None:
-        (output / "reports").mkdir()
-        backend = FakeBackend(command=(), model=None)
-        with patch("eda_agent.document_review.run_structured", **patch_kwargs):
-            with self.assertRaises((AgentError, TemplateError)):
-                draft_and_review(output, "design_requirements.docx", RequirementsDraft, author=backend,
-                                 reviewer=backend, draft_instructions="draft", review_criteria="review",
-                                 context={}, render=lambda draft, path: "text")
-
-    def test_backend_failure_stops_after_first_round(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp)
-            self.run_review(output, {"side_effect": AgentError("backend down")})
-            report = json.loads((output / "reports/design_requirements/review.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "error")
-            self.assertEqual(report["error"], "backend down")
-            self.assertEqual(len(report["rounds"]), 1)
-            self.assertEqual(len(list((output / "reports/design_requirements").glob("round-*"))), 1)
-
-    def test_template_failure_stops_after_first_round(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp)
-            (output / "reports").mkdir()
-
-            def fail_render(draft, path):
-                raise TemplateError("Word 模板渲染失败")
-
-            backend = FakeBackend(command=(), model=None)
-            with patch("eda_agent.document_review.run_structured", return_value=MagicMock()):
-                with self.assertRaises(TemplateError):
-                    draft_and_review(output, "design_requirements.docx", RequirementsDraft, author=backend,
-                                     reviewer=backend, draft_instructions="draft", review_criteria="review",
-                                     context={}, render=fail_render)
-            report = json.loads((output / "reports/design_requirements/review.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "error")
-            self.assertEqual(len(report["rounds"]), 1)
 
 
 class PreviewTests(unittest.TestCase):
@@ -250,6 +617,73 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["failed_stage"], "broken")
         self.assertIn("IndexError", result["reason"])
+
+
+class ERCEasyEDATests(unittest.TestCase):
+    def test_erc_allows_unspecified_pin_to_pin_warnings_but_blocks_other_warnings(self):
+        from eda_agent.kicad import KiCad
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            kicad = KiCad(Path("kicad-cli"), output, Path("lib"))
+            report = {
+                "sheets": [{"path": "/", "violations": [
+                    {"type": "pin_to_pin", "severity": "warning", "description": "类型为 Unspecified 和 Passive 的引脚已连接"},
+                    {"type": "pin_to_pin", "severity": "warning", "description": "类型为 Bidirectional 和 Power output 的引脚已连接",
+                     "items": [{"description": "Symbol U3 引脚 16"}, {"description": "Symbol #FLG001 引脚 1"}]},
+                ]}],
+            }
+            (output / "reports/erc.json").write_text(json.dumps(report), encoding="utf-8")
+            with patch.object(kicad, "run", return_value=MagicMock(returncode=5)):
+                res = kicad.check("erc", output / "demo.kicad_sch")
+            self.assertTrue(res.passed)
+            self.assertEqual(res.warnings, 2)
+            self.assertEqual(res.blocking_warnings, 0)
+
+            report["sheets"][0]["violations"].append(
+                {"type": "lib_symbol_mismatch", "severity": "warning", "description": "符号存在差异"}
+            )
+            (output / "reports/erc.json").write_text(json.dumps(report), encoding="utf-8")
+            with patch.object(kicad, "run", return_value=MagicMock(returncode=5)):
+                blocked = kicad.check("erc", output / "demo.kicad_sch")
+            self.assertFalse(blocked.passed)
+            self.assertEqual(blocked.blocking_warnings, 1)
+
+
+class PreviewInternalOverlapTests(unittest.TestCase):
+    def test_internal_symbol_pin_overlap_is_warning_while_label_overlap_is_error(self):
+        from shapely.geometry import MultiLineString
+        from eda_agent.schematic_preview import RenderedPage, inspect_page
+        from eda_agent.schematic_project import SheetPage
+
+        source = """(kicad_sch (version 20250114) (generator "eda")
+  (uuid "00000000-0000-0000-0000-000000000001") (paper "A4")
+  (lib_symbols
+    (symbol "lcsc_C1:D"
+      (symbol "D_0_1"
+        (pin passive line (at -5.08 0 0) (length 1.27) (name "1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+        (pin passive line (at 5.08 0 180) (length 1.27) (name "2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      )
+    )
+  )
+  (symbol (lib_id "lcsc_C1:D") (at 50 50 0) (unit 1)
+    (property "Reference" "D1" (at 50 40 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "D" (at 50 43 0) (effects (font (size 1.27 1.27))))
+    (instances (project "demo" (path "/00000000-0000-0000-0000-000000000001" (reference "D1") (unit 1))))
+  )
+  (label "SIG" (at 60 50 0) (effects (font (size 1.27 1.27))))
+)"""
+        pin1 = MultiLineString([[(49.5, 49.5), (50.5, 50.5)]])
+        pin2 = MultiLineString([[(49.5, 49.6), (50.5, 50.6)]])
+        sig = MultiLineString([[(60.0, 49.5), (62.0, 50.5)]])
+        other = MultiLineString([[(60.1, 49.5), (62.1, 50.5)]])
+        rendered = RenderedPage(Path("p.svg"), "1", "demo.kicad_sch", "/", (0.0, 0.0, 297.0, 210.0),
+                                (("1", pin1), ("2", pin2), ("SIG", sig), ("D1", other)))
+        page = SheetPage(Path("demo.kicad_sch"), "demo", "1", "/00000000-0000-0000-0000-000000000001", ())
+        findings = inspect_page(page, rendered, source, "demo")
+        by_msg = {item.message: item.severity for item in findings}
+        self.assertEqual(by_msg["Rendered text '1' overlaps '2'."], "warning")
+        self.assertEqual(by_msg["Rendered text 'SIG' overlaps 'D1'."], "error")
 
 
 if __name__ == "__main__":

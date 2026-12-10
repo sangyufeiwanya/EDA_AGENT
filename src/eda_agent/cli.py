@@ -38,16 +38,12 @@ def main() -> int:
     run.add_argument("--layout-only", action="store_true", help="require the existing schematic's electrical design to be preserved")
     run.add_argument("--review", action="store_true", help="also run AI checklist reviews on an existing schematic")
     run.add_argument("--schematic-only", action="store_true", help="stop after schematic verification and documentation")
-    run.add_argument("--approve", choices=("requirements", "proposal"),
-                     help="accept the last draft of a document handoff in autonomy level 1 or 2")
     run.add_argument("--autonomy", type=int, choices=(1, 2, 3), default=2,
-                     help="AI autonomy: 1=confirm every delivery, 2=ask when blocked, 3=revise automatically and stop if validation fails")
+                     help="AI autonomy: 1=confirm schematic and PCB, 2=handoff when blocked, 3=continue autonomously within the round limit")
     run.add_argument("--codex-cli", type=Path, help="override the executable for stages that use Codex CLI")
     run.add_argument("--agent-config", type=Path, help="agent configuration file (default: agents.toml)")
     run.add_argument("--model", help="override the model for every AI stage in this run")
     run.add_argument("--project-dir", "--out", type=Path, help="new or empty project directory (required with --task)")
-    run.add_argument("--templates-dir", type=Path,
-                     help="optional directory with V04 source templates or Markdown templates for verification runs")
     run.add_argument("--kicad-cli", type=Path, help="path to the KiCad 10.0 or 10.99 CLI executable")
     run.add_argument("--library-root", type=Path, help="KiCad data directory containing symbols/ and footprints/")
     for name, field in BoardRules.model_fields.items():
@@ -82,10 +78,6 @@ def main() -> int:
         run.error("--task cannot be blank")
     if args.task and args.project_dir is None:
         run.error("project development requires --project-dir")
-    if args.approve and not args.task:
-        run.error("--approve requires --task so the workflow can continue after the approved document")
-    if args.approve and args.autonomy == 3:
-        run.error("--approve requires --autonomy 1 or 2")
     approval = None
     if args.autonomy == 1:
         if not sys.stdin.isatty():
@@ -116,8 +108,7 @@ def main() -> int:
                        placement_overrides=placements,
                        executable=args.kicad_cli, library_root=args.library_root, codex=args.codex_cli, model=args.model,
                        agent_config=args.agent_config,
-                       templates_dir=args.templates_dir.resolve() if args.templates_dir else None, review=args.review,
-                       approve=args.approve, autonomy=args.autonomy, approval=approval,
+                       review=args.review, autonomy=args.autonomy, approval=approval,
                        review_progress=lambda message: print(message, file=sys.stderr, flush=True))
     try:
         state = workflow.invoke({"inputs": inputs})

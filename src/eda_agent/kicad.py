@@ -55,13 +55,17 @@ class CheckResult:
     errors: int
     warnings: int
     types: dict[str, int]
+    blocking_warnings: int | None = None
+    blocking_details: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
-        return self.errors == 0 and self.warnings == 0
+        remaining = self.warnings if self.blocking_warnings is None else self.blocking_warnings
+        return self.errors == 0 and remaining == 0
 
     def summary(self) -> dict:
-        return {**asdict(self), "passed": self.passed}
+        data = {key: value for key, value in asdict(self).items() if key != "blocking_details"}
+        return {**data, "passed": self.passed}
 
 
 class KiCad:
@@ -121,14 +125,38 @@ class KiCad:
                 hits = report["violations"] + report["unconnected_items"] + report["schematic_parity"]
             types: dict[str, int] = {}
             counts = {"error": 0, "warning": 0}
+            blocking_warnings = 0
+            blocking_details: list[str] = []
             for hit in hits:
                 counts[hit["severity"]] += 1
                 types[hit["type"]] = types.get(hit["type"], 0) + 1
+                is_blocking = hit["severity"] == "error"
+                if hit["severity"] == "warning":
+                    is_easyeda_unspecified = (
+                        name == "erc" and hit["type"] == "pin_to_pin"
+                        and "unspecified" in hit.get("description", "").casefold()
+                    )
+                    is_pwr_flag_pin_warning = (
+                        name == "erc" and hit["type"] == "pin_to_pin"
+                        and any("#FLG" in str(item.get("description", "")) for item in hit.get("items", []))
+                    )
+                    if not (is_easyeda_unspecified or is_pwr_flag_pin_warning):
+                        blocking_warnings += 1
+                        is_blocking = True
+                if is_blocking and len(blocking_details) < 20:
+                    desc = str(hit.get("description", "")).strip()
+                    detail = f"{hit['type']}: {desc}" if desc else str(hit["type"])
+                    items = [str(item.get("description", "")).strip()
+                             for item in hit.get("items", [])[:2] if item.get("description")]
+                    if items:
+                        detail += f" ({'; '.join(items)})"
+                    blocking_details.append(detail)
             if (process.returncode == 0) != (not hits):
                 raise ValueError("report count does not match the KiCad exit code")
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise DesignError(f"KiCad returned an invalid {name.upper()} report at reports/{output.name}: {error}") from error
-        return CheckResult(f"reports/{output.name}", counts["error"], counts["warning"], types)
+        return CheckResult(f"reports/{output.name}", counts["error"], counts["warning"], types,
+                           blocking_warnings=blocking_warnings, blocking_details=tuple(blocking_details))
 
     def export_netlist(self, schematic: Path, *, name: str = "netlist") -> Path:
         path = self.reports / f"{name}.xml"
@@ -140,13 +168,17 @@ class KiCad:
         pdf = output / "schematic.pdf"
         svg_dir = output / "svg"
         svg_dir.mkdir()
-        for kind, destination in (("pdf", pdf), ("svg", svg_dir)):
-            self.run(f"preview-{attempt:02d}-{kind}", ["sch", "export", kind, "--no-background-color",
-                                                       "--output", str(destination), str(schematic)])
+        self.run(f"preview-{attempt:02d}-pdf", ["sch", "export", "pdf", "--no-background-color",
+                                               "--output", str(pdf), str(schematic)])
+        svgs = self.export_schematic_svg(schematic, svg_dir, name=f"preview-{attempt:02d}-svg")
         with pdf.open("rb") as stream:
             if stream.read(5) != b"%PDF-":
                 raise DesignError(f"KiCad did not produce a valid schematic PDF at {pdf}")
-        return pdf, tuple(sorted(svg_dir.glob("*.svg")))
+        return pdf, svgs
+
+    def export_schematic_svg(self, schematic: Path, output: Path, *, name: str) -> tuple[Path, ...]:
+        self.run(name, ["sch", "export", "svg", "--no-background-color", "--output", str(output), str(schematic)])
+        return tuple(sorted(output.glob("*.svg")))
 
 
 def write_project(path: Path, rules: BoardRules, sheets: tuple[TopSheet, ...] = ()) -> None:

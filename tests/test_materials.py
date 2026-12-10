@@ -7,8 +7,10 @@ from unittest.mock import patch
 
 from eda_agent import sexp
 from eda_agent.library import Library
-from eda_agent.materials import (ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES, VERIFIED_PINOUTS,
-                                 revise_stm32f103c8_library, revise_two_terminal_resistor, revise_verified_pinout)
+from eda_agent.materials import (BOOMELE_HEADER_CODE, ImportedPart, MaterialLibrary, STM32F103C8_PIN_NAMES, VERIFIED_PINOUTS,
+                                 restore_hgsemi_opa2322,
+                                 revise_passive_symbol, revise_stm32f103c8_library,
+                                 revise_two_terminal_resistor, revise_verified_pinout)
 from eda_agent.schematic import blank_schematic, parse_schematic
 from eda_agent.spec import DesignError, MaterialSourceUnavailable
 
@@ -20,6 +22,57 @@ def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
 
 
 class MaterialTests(unittest.TestCase):
+    def test_boomele_catalog_alias_and_checkpoint_footprint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "libraries/lcsc_C97095.pretty/header.kicad_mod"
+            path.parent.mkdir(parents=True)
+            field = sexp.node("property", "LCSC Part", BOOMELE_HEADER_CODE)
+            symbol = sexp.node("symbol", "Header", field,
+                               sexp.node("symbol", "Header_1_1", *(pin(i, str(i)) for i in range(1, 33))))
+            footprint = sexp.node("footprint", "header", field, *(
+                sexp.node("pad", str(i + 1), sexp.Symbol("thru_hole"), sexp.Symbol("circle"),
+                          sexp.node("at", i // 2 * 2.54, i % 2 * 2.54), sexp.node("drill", 1.2))
+                for i in range(32)))
+            sexp.write(path, footprint)
+            part = ImportedPart(BOOMELE_HEADER_CODE, "2.54-2*16P弯针", "lcsc_C97095:Header",
+                                "lcsc_C97095:header", symbol, root / "unused", path, Counter())
+            materials = MaterialLibrary(root, Library(root, None))
+            materials.parts[part.code] = part
+
+            checked = materials.import_part(part.code)
+            self.assertTrue(checked.matches_mpn("2.54-2*16P"))
+            self.assertFalse(checked.matches_mpn("2.54-2*16P直针"))
+            raw = root / "libraries/raw/lcsc_C97095.pretty/header.kicad_mod"
+            self.assertEqual(sexp.read(raw), footprint)
+            pads = sexp.children(sexp.read(path), "pad")
+            self.assertEqual({sexp.child(pad, "drill")[1] for pad in pads}, {1.0})
+            self.assertEqual([sexp.child(pad, "at") for pad in pads],
+                             [sexp.child(pad, "at") for pad in sexp.children(footprint, "pad")])
+            report = (root / checked.revision_report).read_bytes()
+            self.assertIs(materials.import_part(part.code), checked)
+            self.assertEqual((root / checked.revision_report).read_bytes(), report)
+
+    def test_hgsemi_pinless_symbol_repair_preserves_imported_footprint(self):
+        symbol = sexp.node("symbol", "OPA2322MM_TR-HG",
+                           sexp.node("property", "LCSC Part", "C54430055"))
+        pads = [(number, -0.975 + 0.65 * i, y) for numbers, y in (("1234", 2.3), ("8765", -2.3))
+                for i, number in enumerate(numbers)]
+        footprint = sexp.node("footprint", "MSOP-8", *(sexp.node("pad", n, sexp.Symbol("smd"),
+                           sexp.Symbol("rect"), sexp.node("at", x, y)) for n, x, y in pads))
+        before = sexp.dumps(footprint)
+        corrected = restore_hgsemi_opa2322(symbol, footprint)
+        pins = sexp.children(sexp.child(corrected, "symbol"), "pin")
+        self.assertEqual(
+            [(sexp.child(p, "number")[1], sexp.child(p, "name")[1]) for p in pins],
+            list(zip("12345678", ("OUTA", "-INA", "+INA", "-VS", "+INB", "-INB", "OUTB", "+VS"))),
+        )
+        self.assertEqual(sexp.dumps(footprint), before)
+        self.assertIsNone(sexp.child(symbol, "symbol"))
+        sexp.child(sexp.children(footprint, "pad")[1], "at")[1] += 0.2
+        with self.assertRaisesRegex(DesignError, "0.65 mm"):
+            restore_hgsemi_opa2322(symbol, footprint)
+
     def test_resistor_pin_role_revision_preserves_geometry_and_skips_nonresistors(self):
         part = sexp.node("symbol", "resistor", sexp.node("property", "Reference", "R"),
                          sexp.node("property", "ki_keywords", "Resistors"),
@@ -47,7 +100,8 @@ class MaterialTests(unittest.TestCase):
                 base = Path(args[args.index("--output") + 1])
                 sexp.write(base.with_suffix(".kicad_sym"), sexp.parse(
                     '(kicad_symbol_lib (symbol "part" (property "LCSC Part" "C1234") '
-                    '(property "Value" "part") (property "Footprint" "lcsc_C1234:pkg")))'))
+                    '(property "Value" "part") (property "Footprint" "lcsc_C1234:pkg") '
+                    '(symbol "part_0_1" (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1")))))'))
                 if len(commands) == 1:
                     return subprocess.CompletedProcess(args, 1, b"TimeoutError: The read operation timed out")
                 if len(commands) == 2:
@@ -89,25 +143,27 @@ class MaterialTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 1, message)
 
             with (patch("eda_agent.materials.subprocess.run", side_effect=[
-                *(result(b"[Errno 11001] getaddrinfo failed") for _ in range(5)),
+                *(result(b"[Errno 11001] getaddrinfo failed") for _ in range(9)),
+                result(b"SSL: UNEXPECTED_EOF_WHILE_READING"),
                 result(b"HTTP Error 403: Forbidden"), result(b"HTTP Error 404: Not Found"),
             ]) as download, patch("eda_agent.materials.sleep") as backoff):
-                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*5 次"):
+                with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*10 次"):
                     materials.import_part("C22810")
-                self.assertEqual(download.call_count, 5)
-                self.assertEqual([int(call.args[0]) for call in backoff.call_args_list], [2, 5, 10, 20])
+                self.assertEqual(download.call_count, 10)
+                self.assertEqual([int(call.args[0]) for call in backoff.call_args_list],
+                                 [1, 2, 3, 4, 6, 8, 10, 12, 15])
                 self.assertNotIn("C22810", materials.errors)
                 with self.assertRaisesRegex(MaterialSourceUnavailable, "C22810.*403"):
                     materials.import_part("C22810")
-                self.assertEqual(download.call_count, 6)
+                self.assertEqual(download.call_count, 11)
                 self.assertNotIn("C22810", materials.errors)
                 with self.assertRaises(DesignError) as error:
                     materials.import_part("C22810")
                 self.assertNotIsInstance(error.exception, MaterialSourceUnavailable)
-                self.assertEqual(download.call_count, 7)
+                self.assertEqual(download.call_count, 12)
                 with self.assertRaises(DesignError):
                     materials.import_part("C22810")
-                self.assertEqual(download.call_count, 7)
+                self.assertEqual(download.call_count, 12)
 
     def test_stm32_revision_preserves_raw_mapping_and_copper(self):
         raw = sexp.node("symbol", "STM32F103C8T6", sexp.node("symbol", "STM32F103C8T6_0_1", *(
@@ -187,3 +243,128 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(migrated.source, materials.embed(schematic()).source)
         with self.assertRaisesRegex(DesignError, "工程库不一致"):
             materials.embed(schematic("output"), previous=legacy)
+
+    def test_passive_symbol_revision_normalizes_capacitors_tvs_and_hides_redundant_pin_names(self):
+        cap = sexp.node("symbol", "cap", sexp.node("property", "Reference", "C"),
+                        sexp.node("property", "ki_keywords", "Multilayer Ceramic Capacitors MLCC - SMD/SMT"),
+                        sexp.node("symbol", "cap_0_1", pin(1, "1", "input"), pin(2, "2", "input")))
+        cap_pkg = sexp.node("footprint", "C0603", sexp.node("pad", "1"), sexp.node("pad", "2"))
+        revised_cap, changes = revise_passive_symbol(cap, cap_pkg)
+        self.assertIsNotNone(revised_cap)
+        self.assertTrue(changes)
+        self.assertEqual([str(item[1]) for item in sexp.children(sexp.child(revised_cap, "symbol"), "pin")],
+                         ["passive", "passive"])
+        self.assertEqual(sexp.child(revised_cap, "pin_names"), sexp.node("pin_names", sexp.node("hide", sexp.Symbol("yes"))))
+
+        tvs = sexp.node("symbol", "NUP2105LT1G", sexp.node("property", "Reference", "D"),
+                        sexp.node("property", "ki_keywords", "TVS"),
+                        sexp.node("symbol", "tvs_0_1", pin(1, "1", "input"), pin(2, "2", "input"), pin(3, "3", "input")))
+        tvs_pkg = sexp.node("footprint", "SOT23", sexp.node("pad", "1"), sexp.node("pad", "2"), sexp.node("pad", "3"))
+        revised_tvs, _ = revise_passive_symbol(tvs, tvs_pkg)
+        self.assertEqual([str(item[1]) for item in sexp.children(sexp.child(revised_tvs, "symbol"), "pin")],
+                         ["passive", "passive", "passive"])
+
+        ic = sexp.node("symbol", "opamp", sexp.node("property", "Reference", "U"),
+                       sexp.node("property", "ki_keywords", "Operational Amplifier"),
+                       sexp.node("symbol", "opamp_0_1", pin(1, "OUT", "unspecified"), pin(2, "IN+", "unspecified")))
+        ic_pkg = sexp.node("footprint", "SOIC8", sexp.node("pad", "1"), sexp.node("pad", "2"))
+        self.assertEqual(revise_passive_symbol(ic, ic_pkg), (None, []))
+
+    def test_include_3d_reuses_cached_symbols_footprints_and_3dshapes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "reports").mkdir()
+            cache = root / "cache"
+            materials = MaterialLibrary(root, Library(root, None), include_3d=True, cache_dir=cache)
+
+            def export(args, **kwargs):
+                base = Path(args[args.index("--output") + 1])
+                sexp.write(base.with_suffix(".kicad_sym"), sexp.parse(
+                    '(kicad_symbol_lib (symbol "part" (property "LCSC Part" "C1234") '
+                    '(property "Value" "part") (property "Footprint" "lcsc_C1234:pkg") '
+                    '(symbol "part_0_1" (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1")))))'))
+                footprint = base.with_suffix(".pretty") / "pkg.kicad_mod"
+                footprint.parent.mkdir()
+                sexp.write(footprint, sexp.parse('(footprint "pkg" (property "LCSC Part" "C1234"))'))
+                shapes = base.with_suffix(".3dshapes")
+                shapes.mkdir()
+                (shapes / "pkg.step").write_text("ISO-10303-21;", encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0, b"exported")
+
+            with patch("eda_agent.materials.subprocess.run", side_effect=export) as run:
+                self.assertEqual(materials.import_part("C1234").mpn, "part")
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("--full", run.call_args.args[0])
+            resumed = root / "resumed"
+            (resumed / "reports").mkdir(parents=True)
+            reused = MaterialLibrary(resumed, Library(root, None), include_3d=True, cache_dir=cache)
+            with patch("eda_agent.materials.subprocess.run") as download:
+                self.assertEqual(reused.import_part("C1234").mpn, "part")
+                download.assert_not_called()
+            self.assertEqual((resumed / "libraries/lcsc_C1234.3dshapes/pkg.step").read_text(encoding="utf-8"),
+                             "ISO-10303-21;")
+
+    def test_export_alternates_to_official_lceda_cn_mirror_on_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "reports").mkdir()
+            materials = MaterialLibrary(root, Library(root, None), include_3d=False)
+            commands = []
+
+            def export(args, **kwargs):
+                commands.append(args)
+                if len(commands) == 1:
+                    return subprocess.CompletedProcess(args, 1, b"[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred")
+                base = Path(args[args.index("--output") + 1])
+                sexp.write(base.with_suffix(".kicad_sym"), sexp.parse(
+                    '(kicad_symbol_lib (symbol "part" (property "LCSC Part" "C25808") '
+                    '(property "Value" "part") (property "Footprint" "lcsc_C25808:pkg") '
+                    '(symbol "part_0_1" (pin passive line (at 0 0 0) (length 2.54) (name "1") (number "1")))))'))
+                footprint = base.with_suffix(".pretty") / "pkg.kicad_mod"
+                footprint.parent.mkdir()
+                sexp.write(footprint, sexp.parse('(footprint "pkg" (property "LCSC Part" "C25808"))'))
+                return subprocess.CompletedProcess(args, 0, b"exported")
+
+            with patch("eda_agent.materials.subprocess.run", side_effect=export), \
+                    patch("eda_agent.materials.sleep"):
+                imported = materials.import_part("C25808")
+            self.assertEqual(imported.mpn, "part")
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][commands[0].index("-m") + 1], "easyeda2kicad")
+            self.assertEqual(commands[1][commands[1].index("-m") + 1], "eda_agent.easyeda_cn")
+            for flag in ("--symbol", "--footprint", "--lcsc_id", "C25808", "--output", "--project-relative"):
+                self.assertIn(flag, commands[0])
+                self.assertIn(flag, commands[1])
+
+    def test_easyeda_cn_wrapper_points_endpoints_to_lceda_cn_and_restores_originals(self):
+        from easyeda2kicad import __main__ as easyeda_main
+        from easyeda2kicad.easyeda import easyeda_api
+        from eda_agent import easyeda_cn
+
+        orig_endpoint = easyeda_api.API_ENDPOINT
+        orig_3d = easyeda_api.ENDPOINT_3D_MODEL
+        orig_v2 = easyeda_api.API_BASE_V2
+        orig_referer = easyeda_api.EasyedaApi().headers["Referer"]
+        captured = {}
+
+        def fake_main(argv):
+            captured["argv"] = list(argv)
+            captured["endpoint"] = easyeda_api.API_ENDPOINT
+            captured["model_3d"] = easyeda_api.ENDPOINT_3D_MODEL
+            captured["api_v2"] = easyeda_api.API_BASE_V2
+            captured["referer"] = easyeda_api.EasyedaApi().headers["Referer"]
+            return 0
+
+        with patch.object(easyeda_main, "main", side_effect=fake_main):
+            rc = easyeda_cn.main(["--symbol", "--lcsc_id", "C25808"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["argv"], ["--symbol", "--lcsc_id", "C25808"])
+        self.assertTrue(captured["endpoint"].startswith("https://lceda.cn/"))
+        self.assertTrue(captured["model_3d"].startswith("https://modules.lceda.cn/"))
+        self.assertEqual(captured["api_v2"], "https://pro.lceda.cn")
+        self.assertEqual(captured["referer"], "https://lceda.cn/")
+        self.assertEqual(easyeda_api.API_ENDPOINT, orig_endpoint)
+        self.assertEqual(easyeda_api.ENDPOINT_3D_MODEL, orig_3d)
+        self.assertEqual(easyeda_api.API_BASE_V2, orig_v2)
+        self.assertEqual(easyeda_api.EasyedaApi().headers["Referer"], orig_referer)

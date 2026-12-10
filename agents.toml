@@ -1,53 +1,27 @@
-# 元器件与封装的强制来源规则见 AGENTS.md。工作流调用 easyeda2kicad 导入，
-# 并在 schematic_review 中核查来源。以下配置控制各阶段的 AI 后端。
-# 全局默认后端，可选 codexcli 或 qodercli。
+# 工作流直接编辑 KiCad 原理图，器件来源及封装要求见 AGENTS.md。
 backend = "qodercli"
 
-# AI 调用超时（秒），默认 900。阶段 timeout 优先于后端 timeout，后端 timeout 优先于全局。
+# 新建工程中每个功能块的物料核验和绘图各有独立轮数上限。已有工程的编辑使用总轮数上限。
+max_schematic_rounds = 5
+
+# 单次 AI 调用的额外重试次数。阶段设置优先于后端设置，后端设置优先于全局。
+max_retries = 1
+
+# AI 调用超时，默认为 900 秒。优先级与 max_retries 相同。
 # timeout = 900
 
-# 需求和方案各自的审核轮数上限，含首轮。最小值为 1。
-max_document_rounds = 10
-
-# 同一阶段独立分段可同时运行的 Agent 数，1 表示串行执行。
-max_parallel_agents = 3
-
-# 单次 AI 调用因超时、CLI 非零退出或响应无效而额外重试的次数，0 表示只调用一次。
-# 阶段设置优先于后端设置，后端设置优先于全局。
-max_retries = 10
-
-# 后端可覆盖 executable、model、timeout 和 max_retries。
 [backends.codexcli]
 # executable = 'C:\path\to\codex.exe'
 # model = "your-codex-model"
 # timeout = 1200
 
 [backends.qodercli]
+# Qoder 最高使用 auto。省略 model 时，新建原理图的功能块调用使用 Fast，其他调用默认使用 auto。
 # executable = "qodercli"
 # model = "auto"
 # timeout = 1200
 
-# 阶段可分别覆盖 backend、model、timeout 和 max_retries。省略 model 时使用所选后端的默认模型。
-[stages.design_requirements]
-
-[stages.requirements_review]
-# max_retries = 2
-
-[stages.design_plan]
-# backend = "codexcli"
-# model = "your-codex-model"
-# timeout = 1800
-
-[stages.proposal_review]
-
-[stages.schematic_layout]
-# backend = "codexcli"
-# model = "your-codex-model"
-
+# 阶段可单独设置 backend、model、timeout 和 max_retries。
 [stages.schematic_design]
-# backend = "codexcli"
-# model = "your-codex-model"
 
 [stages.schematic_review]
-# backend = "qodercli"
-# model = "auto"

@@ -8,12 +8,16 @@ from unittest.mock import patch
 
 from pydantic import BaseModel
 
-from eda_agent import workflow
+from eda_agent import sexp, workflow
 from eda_agent.agent_backends import QoderCLI, run_structured
 from eda_agent.agent_stream import AgentStream
-from eda_agent.document_review import DocumentRound, RequirementsDraft
 from eda_agent.run_runtime import RunRuntime, current_runtime
-from eda_agent.spec import DesignError
+from eda_agent.materials import ImportedPart, MaterialLibrary, footprint_signature
+from eda_agent.schematic_ai import PartEvidence
+from eda_agent.schematic_blocks import BlockPlan, BlockReply, MaterialReply
+from eda_agent.schematic_drawing import CompactDrawing
+from eda_agent.schematic_project import stage_schematic_project
+from eda_agent.spec import AgentOutputLimit, DesignError
 from eda_agent.web import Job, JobManager, parse_run_request
 
 
@@ -179,7 +183,10 @@ print(json.dumps({"type": "result", "subtype": "success", "result": {"ok": True}
                 output.mkdir()
                 return {"project_initialized": True, "artifacts": {}}
 
-            def write_design_requirements(state):
+            def load_schematic(state):
+                return {}
+
+            def edit_schematic_with_ai(state):
                 output = state["inputs"].output
                 backend = QoderCLI((sys.executable, "-u", str(script)), None, timeout=12, max_retries=0)
                 answer = run_structured(backend, "prompt", Answer, cwd=output, schema=output / "schema.json",
@@ -187,11 +194,12 @@ print(json.dumps({"type": "result", "subtype": "success", "result": {"ok": True}
                 return {"status": "passed" if answer.ok else "failed"}
 
             with (patch.object(workflow, "prepare_project", prepare_project),
-                  patch.object(workflow, "write_design_requirements", write_design_requirements)):
+                  patch.object(workflow, "load_schematic", load_schematic),
+                  patch.object(workflow, "edit_schematic_with_ai", edit_schematic_with_ai)):
                 manager = JobManager()
                 try:
                     job = manager.start(request(root / "project"))
-                    logs = wait_for(lambda: [line for line in job.detailed_events(0, "write_design_requirements")["events"]
+                    logs = wait_for(lambda: [line for line in job.detailed_events(0, "edit_schematic_with_ai")["events"]
                                              if line["kind"] == "tool"])
                     self.assertIn("STM32F103C8T6 LCSC", logs[0]["message"])
                     self.assertNotIn("private-value", logs[0]["detail"])
@@ -210,70 +218,135 @@ print(json.dumps({"type": "result", "subtype": "success", "result": {"ok": True}
                 finally:
                     manager.close()
 
-    def test_pause_drains_parallel_agents_before_resuming_queued_work(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            script = root / "agent.py"
-            script.write_text("""
-import json
-import re
-import sys
-import time
-from pathlib import Path
-
-part = re.search(r"BATCH-(\\d+)", sys.stdin.read())[1]
-marker = Path(f"started-{part}")
-if part in {"2", "3"} and not marker.exists():
-    marker.touch()
-    time.sleep(30)
-marker.touch()
-print(json.dumps({"type": "assistant", "message": {"content": "segment complete"}}), flush=True)
-print(json.dumps({"type": "result", "subtype": "success", "result": {"ok": True}}), flush=True)
-""", encoding="utf-8")
-
-            def prepare_project(state):
-                state["inputs"].output.mkdir()
-                return {"project_initialized": True, "artifacts": {}}
-
-            def write_design_requirements(state):
-                inputs = state["inputs"]
-                calls = DocumentRound(inputs.output, inputs.output, "文档第 1/1 轮", inputs.review_progress, False,
-                                      max_parallel_agents=2)
-                backend = QoderCLI((sys.executable, "-u", str(script)), None, timeout=12, max_retries=0)
-
-                def run(items, key, title):
-                    return calls.call(backend, Answer, "draft", f"BATCH-{items[0]}", {}, part=key, title=title)
-
-                answers = calls.run_batches([((i,), f"part-{i}", f"分段 {i}/4") for i in range(1, 5)], run)
-                return {"status": "passed" if all(answer.ok for answer in answers) else "failed"}
-
-            with (patch.object(workflow, "prepare_project", prepare_project),
-                  patch.object(workflow, "write_design_requirements", write_design_requirements)):
-                manager = JobManager()
-                try:
-                    job = manager.start(request(root / "project"))
-                    wait_for(lambda: all((job.output / f"started-{i}").exists() for i in (2, 3)))
-                    self.assertTrue((job.output / "draft-parts" / "part-1.sha256").exists())
-                    manager.control(job.id, "pause")
-                    wait_for(lambda: job.status == "paused")
-                    self.assertEqual(job.active_ai_attempts, 0)
-                    self.assertFalse((job.output / "started-4").exists())
-                    manager.control(job.id, "resume")
-                    self.assertTrue(job.completed.wait(12))
-                    self.assertEqual(job.status, "passed", job.reason)
-                    for i in range(1, 5):
-                        log = (job.output / "draft-parts" / f"part-{i}.log").read_text(encoding="utf-8")
-                        self.assertEqual(log.count("attempt 1/1: exit code 0"), 1)
-                        self.assertEqual("interrupted by run control" in log, i in (2, 3))
-                    messages = job.detailed_events(0, "write_design_requirements")["events"]
-                    self.assertEqual({message["message"].split(" · ")[-2] for message in messages
-                                      if message["kind"] == "model"}, {f"分段 {i}/4" for i in range(1, 5)})
-                finally:
-                    manager.close()
-
 
 class RetryAndHistoryTests(unittest.TestCase):
-    def test_stage_retry_restores_approved_state_and_files_after_restart(self):
+    def test_legacy_blank_retry_enters_blocks_and_web_resume_keeps_completed_work(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            history = root / "history.sqlite3"
+            output = root / "original"
+            manager = JobManager(history_path=history)
+            old = Job(request(output), store=manager.store)
+            project = stage_schematic_project("demo", output, None)
+            (output / "reports").mkdir()
+            (output / "reports/schematic-design.json").write_text("{}", encoding="utf-8")
+            symbol_path = output / "libraries" / "r.kicad_sym"
+            footprint_path = output / "libraries" / "r.pretty" / "r.kicad_mod"
+            footprint_path.parent.mkdir(parents=True)
+            symbol = sexp.parse('(symbol "R" (property "LCSC Part" "C1") (symbol "R_0_1" '
+                                '(pin passive line (at 0 0 0) (length 2.54) (name "~") (number "1"))))')
+            footprint = sexp.parse('(footprint "R" (property "LCSC Part" "C1"))')
+            sexp.write(symbol_path, sexp.node("kicad_symbol_lib", symbol))
+            sexp.write(footprint_path, footprint)
+            library = workflow.Library(root, None)
+            materials = MaterialLibrary(output, library)
+            part = ImportedPart("C1", "R", "lcsc_C1:R", "lcsc_C1:R0603", symbol, symbol_path,
+                                footprint_path, footprint_signature(footprint))
+            materials.parts[part.code] = part
+            materials.register(part)
+            evidence = PartEvidence(refs=["R1"], lcsc_part="C1", mpn="R", datasheet_url="https://maker.example/r.pdf",
+                                    ratings="fixture", pin_mapping="fixture", package_and_pads="fixture").model_dump()
+            old.enter_stage("edit_schematic_with_ai", {
+                "inputs": old.request.to_inputs(old.add_event, old.set_stage), "project_initialized": True,
+                "artifacts": {"schematic": project.primary.as_posix()}, "schematic_project": project,
+                "snapshot": project.snapshot(), "library": library, "materials": materials,
+                "schematic_design": {"materials": {"C1": evidence}},
+            })
+            old.status, old.failed_stage, old.finished = "error", "edit_schematic_with_ai", time.time()
+            old.persist()
+            manager.close()
+
+            plan = BlockPlan.model_validate({"interface": "BUS", "decisions": [], "blocks": [
+                {"id": name, "title": name, "scope": name, "shared": ["BUS"], "copies": 1,
+                 "channels_per_copy": 1, "first_channel": 1} for name in ("source", "load")
+            ]})
+            drawing = CompactDrawing.model_validate({
+                "placements": [{"ref": "R1", "part": "C1", "value": "1k", "x": 70, "y": 70, "rotation": 0}],
+                "nets": [{"name": "BUS", "pins": [["R1", "1"]], "shared": True}], "no_connects": [],
+            })
+            failed_sheet = None
+
+            def draw(_backend, context, _folder, destination, _attempt):
+                nonlocal failed_sheet
+                self.assertEqual(context["part_evidence"]["C1"], evidence)
+                if context["block"]["id"] == "load":
+                    saved = (destination / "blocks/source-01.kicad_sch").read_bytes()
+                    if failed_sheet is None:
+                        failed_sheet = saved
+                        raise AgentOutputLimit("native Qoder output limit after resume failed")
+                    self.assertEqual(saved, failed_sheet)
+                    self.assertIn("native Qoder output limit", context["findings"][0])
+                return BlockReply(drawing=drawing, missing_materials=[], summary="complete")
+
+            def edit_schematic_with_ai(state):
+                raise AssertionError("legacy edit")
+
+            def review_schematic(state):
+                return {"status": "passed"}
+
+            manager = JobManager(history_path=history)
+            try:
+                with (patch("eda_agent.workflow_checkpoints.find_tools", return_value=(Path(sys.executable), root)),
+                      patch("eda_agent.workflow_checkpoints.configured_agents", return_value={
+                          "agent_backends": {"schematic_design": QoderCLI(("qoder",), "auto")}, "max_schematic_rounds": 1}),
+                      patch.object(workflow, "plan_blocks", return_value=plan) as planned,
+                      patch.object(workflow, "source_block", return_value=MaterialReply(reuse=["C1"], materials=[], missing=[])) as sourced,
+                      patch.object(workflow, "draw_block", side_effect=draw),
+                      patch.object(workflow, "edit_schematic_with_ai", edit_schematic_with_ai),
+                      patch.object(workflow, "review_schematic", review_schematic)):
+                    first = manager.control(old.id, "resume")
+                    self.assertTrue(first.completed.wait(12))
+                    self.assertEqual(first.status, "failed", first.reason)
+                    self.assertIn("plan_schematic_blocks", first.log_stages)
+                    resumed = manager.control(first.id, "resume")
+                    self.assertTrue(resumed.completed.wait(12))
+                    self.assertEqual(resumed.retry_stage, "draw_function_block")
+                    self.assertEqual(resumed.status, "passed", resumed.reason)
+                    self.assertEqual(sourced.call_count, 2)
+                    self.assertEqual(planned.call_args.args[3], {"C1": evidence})
+                    self.assertTrue((resumed.output / footprint_path.relative_to(output)).is_file())
+            finally:
+                manager.close()
+
+    def test_plan_retry_restores_rejected_response(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            history = root / "history.sqlite3"
+            manager = JobManager(history_path=history)
+            old = Job(request(root / "original"), store=manager.store)
+            state = {"inputs": old.request.to_inputs(old.add_event, old.set_stage),
+                     "project_initialized": True, "artifacts": {}}
+            plan_path = Path("reports/blocks/plan.json")
+            draft = old.output / plan_path
+            draft.parent.mkdir(parents=True)
+            old.enter_stage("plan_schematic_blocks", state)
+            draft.write_text('{"blocks": []}', encoding="utf-8")
+            old.failed_stage = "plan_schematic_blocks"
+            old.enter_stage("summarize", {**state, "status": "error", "failed_stage": old.failed_stage})
+            old.status, old.finished = "error", time.time()
+            old.persist()
+            manager.close()
+
+            def finish(restored):
+                self.assertNotIn("status", restored)
+                self.assertNotIn("failed_stage", restored)
+                self.assertEqual((restored["inputs"].output / plan_path).read_bytes(), draft.read_bytes())
+                return {"status": "passed"}
+
+            manager = JobManager(history_path=history)
+            try:
+                with (patch("eda_agent.workflow_checkpoints.find_tools", return_value=(Path(sys.executable), root)),
+                      patch("eda_agent.workflow_checkpoints.configured_agents", return_value={}),
+                      patch("eda_agent.web.build_workflow") as build):
+                    build.return_value.invoke.side_effect = finish
+                    retry = manager.control(old.id, "resume")
+                    self.assertTrue(retry.completed.wait(12))
+                    self.assertEqual(retry.status, "passed", retry.reason)
+                    build.assert_called_once_with("plan_schematic_blocks")
+            finally:
+                manager.close()
+
+    def test_stage_retry_restores_draft_and_files_after_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             history = root / "history.sqlite3"
@@ -284,33 +357,29 @@ class RetryAndHistoryTests(unittest.TestCase):
                 state["inputs"].output.mkdir()
                 return {"project_initialized": True, "artifacts": {}, "attempts": []}
 
-            def write_design_requirements(state):
-                entries.append("requirements")
-                (state["inputs"].output / "approved.txt").write_text("approved", encoding="utf-8")
-                draft = RequirementsDraft(purpose="purpose", overview="overview", items=[
-                    {"category": "功能需求", "name": "采样", "target": "要求", "verification": "验证"},
-                ], open_questions=[])
-                return {"requirements": draft, "reviewed_requirements_text": "accepted"}
-
             def load_schematic(state):
                 entries.append("load")
                 return {}
 
-            def write_design_proposal(state):
-                entries.append("proposal")
+            def edit_schematic_with_ai(state):
+                entries.append("edit")
+                (state["inputs"].output / "draft.txt").write_text("drawing", encoding="utf-8")
+                return {"schematic_design": {"summary": "first drawing"}, "schematic_draft": 1}
+
+            def review_schematic(state):
+                entries.append("review")
                 output = state["inputs"].output
-                self.assertEqual(state["requirements"].items[0].name, "采样")
-                self.assertEqual(state["reviewed_requirements_text"], "accepted")
-                self.assertEqual((output / "approved.txt").read_text(encoding="utf-8"), "approved")
-                (output / "approved.txt").write_text("changed during proposal", encoding="utf-8")
+                self.assertEqual(state["schematic_design"]["summary"], "first drawing")
+                self.assertEqual((output / "draft.txt").read_text(encoding="utf-8"), "drawing")
+                (output / "draft.txt").write_text("changed during review", encoding="utf-8")
                 if not output.name.endswith("-retry"):
-                    return {"status": "error", "failed_stage": "write_design_proposal", "reason": "timeout"}
+                    return {"status": "error", "failed_stage": "review_schematic", "reason": "timeout"}
                 return {"status": "passed"}
 
             with (patch.object(workflow, "prepare_project", prepare_project),
-                  patch.object(workflow, "write_design_requirements", write_design_requirements),
+                  patch.object(workflow, "edit_schematic_with_ai", edit_schematic_with_ai),
                   patch.object(workflow, "load_schematic", load_schematic),
-                  patch.object(workflow, "write_design_proposal", write_design_proposal),
+                  patch.object(workflow, "review_schematic", review_schematic),
                   patch("eda_agent.workflow_checkpoints.find_tools", return_value=(Path(sys.executable), root)),
                   patch("eda_agent.workflow_checkpoints.configured_agents", return_value={})):
                 first = JobManager(history_path=history)
@@ -326,12 +395,12 @@ class RetryAndHistoryTests(unittest.TestCase):
                     prior = restored.get(old.id)
                     self.assertEqual(prior.reason, "timeout")
                     self.assertTrue(prior.snapshot()["events"])
-                    retry = restored.retry(prior.id, "write_design_proposal")
+                    retry = restored.retry(prior.id, "review_schematic")
                     self.assertTrue(retry.completed.wait(12))
                     self.assertEqual(retry.status, "passed", retry.reason)
-                    self.assertEqual(entries, ["prepare", "requirements", "load", "proposal", "proposal"])
+                    self.assertEqual(entries, ["prepare", "load", "edit", "review", "review"])
                     restored.delete(old.id)
-                    self.assertTrue((old.output / "approved.txt").is_file())
+                    self.assertTrue((old.output / "draft.txt").is_file())
                     self.assertTrue((retry.output / "summary.json").is_file())
                 finally:
                     restored.close()
@@ -351,7 +420,7 @@ class RetryAndHistoryTests(unittest.TestCase):
             job.persist()
             inputs = job.request.to_inputs(job.add_event, job.set_stage)
             job.enter_stage("prepare_project", {"inputs": inputs})
-            job.set_stage("write_design_requirements")
+            job.set_stage("edit_schematic_with_ai")
             manager.close()
 
             def finish(job, inputs):
@@ -361,7 +430,7 @@ class RetryAndHistoryTests(unittest.TestCase):
             try:
                 snapshot = recovered.get(job.id).snapshot()
                 self.assertEqual(snapshot["status"], "interrupted")
-                self.assertEqual(snapshot["failed_stage"], "write_design_requirements")
+                self.assertEqual(snapshot["failed_stage"], "edit_schematic_with_ai")
                 self.assertEqual(snapshot["resume_stage"], "prepare_project")
                 self.assertTrue(snapshot["finished"])
                 retry = recovered.control(job.id, "resume")
@@ -370,6 +439,48 @@ class RetryAndHistoryTests(unittest.TestCase):
                 self.assertEqual(retry.status, "passed")
             finally:
                 recovered.close()
+
+    def test_store_deduplicates_blobs_gcs_on_delete_and_restores_draft(self):
+        from eda_agent.web_store import RunStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            history = root / "history.sqlite3"
+            out1 = root / "run1"
+            (out1 / "reports").mkdir(parents=True)
+            (out1 / "reports/draft.json").write_text('{"round":1}', encoding="utf-8")
+            (out1 / "reports/review.json").write_text(
+                json.dumps({"status": "in_progress", "attempt": 1, "rounds": [{"round": 1}]}), encoding="utf-8"
+            )
+            store = RunStore(history)
+            try:
+                store.save({"id": "r1", "created": 1.0, "project": "demo", "external": False, "started": 1.0,
+                            "finished": 2.0, "status": "interrupted", "stage": "s", "stage_key": "review_schematic",
+                            "log_stages": [], "retry_stage": None, "parent_run": None,
+                            "failed_stage": "review_schematic", "reason": "stop", "summary": None,
+                            "output": str(out1), "request": None})
+                store.capture("r1", "review_schematic", {"project_initialized": True}, out1)
+                store.save({"id": "r2", "created": 2.0, "project": "demo", "external": False, "started": 2.0,
+                            "finished": 3.0, "status": "interrupted", "stage": "s", "stage_key": "review_schematic",
+                            "log_stages": [], "retry_stage": None, "parent_run": None,
+                            "failed_stage": "review_schematic", "reason": "stop", "summary": None,
+                            "output": str(out1), "request": None})
+                store.capture("r2", "review_schematic", {"project_initialized": True}, out1)
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 2)
+
+                import shutil
+                shutil.rmtree(out1)
+                restored = root / "restored"
+                store.restore("r2", "review_schematic", restored)
+                self.assertEqual((restored / "reports/draft.json").read_text(encoding="utf-8"), '{"round":1}')
+
+                # Deleting r1 keeps shared blobs referenced by r2; deleting r2 cleans orphaned blobs.
+                store.delete("r1")
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 2)
+                store.delete("r2")
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 0)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

@@ -23,37 +23,34 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from .agent_backends import read_config
 from .agent_stream import redact_log
-from .document_review import RequirementsDraft
-from .proposal_batches import ProposalChapter, ProposalOutline
+from .materials import pin_signature
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
+from .schematic_ai import PartEvidence
+from .schematic_blocks import BlockPlan, acquisition_findings
 from .spec import BoardRules, DesignError, Point
+from .web_schematic import read_saved_schematic
 from .web_store import RunStore, history_owner
-from .workflow import RunInputs, State, build_handoff, build_workflow, default_run_output, next_output_path
-from .workflow_checkpoints import capture_state, restore_state
-from .word_template import TEMPLATE_NAMES, word_template
+from .workflow import RunInputs, State, build_handoff, build_workflow, default_run_output, is_blank_project, next_output_path
+from .workflow_checkpoints import CHECKPOINT_VERSION, capture_state, restore_state
 
 PROJECT_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}")
 TERMINAL_STATUSES = {"passed", "failed", "error", "needs_human_review"}
 ACTIVE_STATUSES = {"queued", "running", "pausing", "paused"}
-DOCUMENT_STAGES = {"write_design_requirements", "write_design_proposal"}
 MAX_BODY = 2 * 1024 * 1024
 MAX_SUMMARY = 8 * 1024 * 1024
 MAX_EVENTS = 600
 STAGE_LABELS = {
     "prepare_project": "预检与目录初始化",
-    "write_design_requirements": "起草并审核设计需求",
-    "gate_requirements": "等待确认设计需求",
     "load_schematic": "载入 KiCad 工程",
-    "write_design_proposal": "起草并审核设计方案",
-    "gate_proposal": "等待确认设计方案",
-    "analyze_schematic_circuit": "电路分析",
-    "partition_schematic_functions": "功能分区",
-    "plan_schematic_geometry": "规划原理图版面",
-    "edit_schematic_with_ai": "绘制原理图",
+    "plan_schematic_blocks": "确定原理图功能块",
+    "resolve_block_materials": "核验当前功能块物料",
+    "draw_function_block": "绘制并保存当前功能块",
+    "repair_block_interface": "修正功能块之间的接口",
+    "edit_schematic_with_ai": "绘制与修订原理图",
     "review_schematic": "逐页审核",
     "verify_schematic": "ERC 与网表核对",
     "preview_schematic": "渲染与视觉复核",
@@ -64,6 +61,8 @@ STAGE_LABELS = {
     "gate_board": "等待确认 PCB",
     "summarize": "汇总结果",
 }
+BLOCK_PHASES = {"resolve_block_materials": "materials", "draw_function_block": "drawing",
+                "repair_block_interface": "interface"}
 INLINE_SUFFIXES = {".json", ".md", ".txt", ".log", ".csv", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".pdf",
                    ".kicad_sch", ".kicad_pro", ".kicad_dru", ".kicad_pcb", ".toml", ".yaml", ".yml"}
 
@@ -83,13 +82,8 @@ class RunRequest:
     executable: Path | None = None
     library_root: Path | None = None
     agent_config: Path | None = None
-    templates_dir: Path | None = None
     model: str | None = None
-    approve: str | None = None
     autonomy: int = 2
-    requirements_candidate: dict | None = None
-    proposal_framework: dict | None = None
-    proposal_chapters: list[dict] = field(default_factory=list)
 
     def record(self) -> dict:
         values = asdict(self)
@@ -99,12 +93,12 @@ class RunRequest:
     @classmethod
     def from_record(cls, values: dict) -> RunRequest:
         values = dict(values)
-        for key in ("output", "schematic", "executable", "library_root", "agent_config", "templates_dir"):
+        for key in ("output", "schematic", "executable", "library_root", "agent_config"):
             if values.get(key):
                 values[key] = Path(values[key])
         values["rules"] = BoardRules.model_validate(values["rules"])
         values["placements"] = {ref: (tuple(point), angle) for ref, (point, angle) in values["placements"].items()}
-        return cls(**values)
+        return cls(**{key: value for key, value in values.items() if key in cls.__dataclass_fields__})
 
     def to_inputs(self, review_progress: Callable[[str], None],
                   stage_progress: Callable[[str], None]) -> RunInputs:
@@ -112,13 +106,7 @@ class RunRequest:
                          schematic_only=self.schematic_only, layout_only=self.layout_only, rules=self.rules,
                          placement_overrides=self.placements, executable=self.executable,
                          library_root=self.library_root, model=self.model, agent_config=self.agent_config,
-                         templates_dir=self.templates_dir, review=self.review, approve=self.approve,
-                         autonomy=self.autonomy,
-                         requirements_candidate=(RequirementsDraft.model_validate(self.requirements_candidate)
-                                                 if self.requirements_candidate is not None else None),
-                         proposal_framework=(ProposalOutline.model_validate(self.proposal_framework)
-                                             if self.proposal_framework is not None else None),
-                         proposal_chapters=tuple(ProposalChapter.model_validate(chapter) for chapter in self.proposal_chapters),
+                         review=self.review, autonomy=self.autonomy,
                          review_progress=review_progress, stage_progress=stage_progress)
 
 
@@ -171,19 +159,12 @@ def parse_run_request(payload: Any) -> RunRequest:
         raise DesignError("设计任务过长，请精简到 20000 字符以内")
     task_value = task or None
 
-    approve = _text(payload, "approve") or None
-    if approve not in {None, "requirements", "proposal"}:
-        raise DesignError("approve 必须是 requirements 或 proposal")
-    if approve and not task_value:
-        raise DesignError("接受文档草稿继续运行需要设计任务")
     try:
         autonomy = int(payload.get("autonomy", 2))
     except (TypeError, ValueError) as error:
         raise DesignError("autonomy 必须是 1、2 或 3") from error
     if autonomy not in {1, 2, 3}:
         raise DesignError("autonomy 必须是 1、2 或 3")
-    if autonomy == 3 and approve:
-        raise DesignError("3 档自动起草、修订和审核文档，手动接受草稿请选择 1 或 2 档")
 
     layout_only = bool(payload.get("layout_only"))
     if layout_only and mode != "edit":
@@ -242,8 +223,7 @@ def parse_run_request(payload: Any) -> RunRequest:
         executable=_optional_path(payload, "kicad_cli", kind="file", label="KiCad CLI"),
         library_root=_optional_path(payload, "library_root", kind="dir", label="KiCad 库目录"),
         agent_config=_optional_path(payload, "agent_config", kind="file", label="后端配置文件"),
-        templates_dir=_optional_path(payload, "templates_dir", kind="dir", label="模板目录"),
-        model=_text(payload, "model") or None, approve=approve, autonomy=autonomy,
+        model=_text(payload, "model") or None, autonomy=autonomy,
     )
 
 
@@ -294,7 +274,6 @@ class Job:
         self.log_stages: list[str] = []
         self.retry_stages: list[str] = []
         self.retry_stage: str | None = None
-        self.resume_document: str | None = None
         self.parent_run: str | None = None
         self.failed_stage: str | None = None
         self.reason: str | None = None
@@ -319,9 +298,8 @@ class Job:
         for key in ("id", "project", "created", "started", "finished", "status", "stage", "stage_key",
                     "log_stages", "retry_stage", "parent_run", "failed_stage", "reason", "summary"):
             setattr(job, key, record[key])
-        job.resume_document = record.get("resume_document")
         job.seq = store.last_sequence(job.id)
-        job.retry_stages = store.stages(job.id)
+        job.retry_stages = store.stages(job.id, version=CHECKPOINT_VERSION)
         if job.status in ACTIVE_STATUSES or job.finished is None:
             summary = job.load_summary()
             if summary and summary.get("status") in TERMINAL_STATUSES:
@@ -339,7 +317,7 @@ class Job:
             with self.lock:
                 record = {key: getattr(self, key) for key in
                           ("id", "project", "external", "created", "started", "finished", "status", "stage",
-                           "stage_key", "log_stages", "retry_stage", "resume_document", "parent_run", "failed_stage",
+                           "stage_key", "log_stages", "retry_stage", "parent_run", "failed_stage",
                            "reason", "summary")}
                 try:
                     self.store.save({**record, "output": str(self.output),
@@ -400,9 +378,10 @@ class Job:
             except (sqlite3.OperationalError, OSError) as error:
                 self._report_store_error(error)
                 self.add_event("阶段检查点保存失败，继续运行", detail=f"{type(error).__name__}: {error}")
-            with self.lock:
-                if name not in self.retry_stages:
-                    self.retry_stages.append(name)
+            else:
+                with self.lock:
+                    if name not in self.retry_stages:
+                        self.retry_stages.append(name)
         self.wait_if_paused()
 
     def pause(self) -> None:
@@ -461,10 +440,11 @@ class Job:
 
     def recovery_stage(self) -> str | None:
         with self.lock:
+            if self.status in {"failed", "needs_human_review"}:
+                return self.failed_stage if (self.failed_stage in BLOCK_PHASES
+                                             and self.failed_stage in self.retry_stages) else None
             if self.status == "error":
-                if self.request and self.failed_stage in DOCUMENT_STAGES and self.failed_stage in self.retry_stages:
-                    return self.failed_stage
-                return None
+                return self.failed_stage if self.failed_stage in self.retry_stages else None
             if self.stage_key in self.retry_stages:
                 return self.stage_key
             return self.retry_stages[-1] if self.retry_stages else None
@@ -570,11 +550,23 @@ class Job:
             rows, more = self.store.events(self.id, since, stage=stage)
             return {"events": rows, "more": more, "event_seq": rows[-1]["seq"] if more else self.seq}
 
+    def saved_schematic(self):
+        artifact = (self.summary or {}).get("artifacts", {}).get("schematic")
+        return read_saved_schematic(self.output, self.project, artifact or f"{self.project}.kicad_sch")
+
+    def schematic_progress(self) -> dict:
+        try:
+            return self.saved_schematic().progress()
+        except FileNotFoundError:
+            return {"pages": []}
+        except (DesignError, OSError, ValueError, KeyError, TypeError) as error:
+            return {"pages": [], "error": str(error)}
+
 
 def run_workflow_job(job: Job, inputs: RunInputs) -> None:
     runtime = RunRuntime(job.enter_stage, job.wait_if_paused, job.interruption_requested, job.log_detail,
                          track_ai_attempt=job.track_ai_attempt)
-    inputs = replace(inputs, runtime=runtime, stage_progress=None, resume_document=job.resume_document)
+    inputs = replace(inputs, runtime=runtime, stage_progress=None)
     if inputs.autonomy == 1:
         inputs = replace(inputs, approval=job.wait_for_approval)
     job.add_event(f"输出目录：{inputs.output}")
@@ -582,11 +574,46 @@ def run_workflow_job(job: Job, inputs: RunInputs) -> None:
         job.add_event(f"源工程：{inputs.schematic}")
     job.wait_if_paused()
     state: State = {"inputs": inputs}
+    stage = job.retry_stage or "prepare_project"
     if job.retry_stage:
-        action = "继续中断的文档" if job.resume_document else "从阶段重试"
-        job.add_event(f"{action} · {STAGE_LABELS[job.retry_stage]}")
-        state = restore_state(job.store.restore(job.id, job.retry_stage, inputs.output), inputs)
-    workflow = build_workflow(job.retry_stage or "prepare_project")
+        state = restore_state(job.store.restore(job.id, stage, inputs.output), inputs)
+        if ((phase := BLOCK_PHASES.get(stage)) and state.get("status") in {"failed", "needs_human_review"}
+                and state.get("failed_stage") == stage):
+            record = state["block_records"][state["block_queue"][0]]
+            used = record.get(f"{phase}_attempt", 0)
+            baseline = f"{phase}_revision_start"
+            record[baseline] = max(record.get(baseline, 0), used - state["max_schematic_rounds"] + 1)
+            for key in ("status", "failed_stage", "reason", "handoff"):
+                state.pop(key, None)
+            if inputs.task and state.get("block_plan"):
+                plan = BlockPlan.model_validate(state["block_plan"])
+                if acquisition_findings(inputs.task, plan):
+                    stage = "plan_schematic_blocks"
+                    job.add_event("数据手册核对发现 ADC 架构不支持并行采样，将保留已保存图页并修订后续功能块")
+        elif stage == state.get("failed_stage") == "plan_schematic_blocks":
+            for key in ("status", "failed_stage", "reason", "handoff"):
+                state.pop(key, None)
+            state["planning_attempt"] = 0
+        if (stage == "edit_schematic_with_ai" and inputs.task and not inputs.layout_only
+                and is_blank_project(state)):
+            parts = state["materials"].parts
+            for code, part in list(parts.items()):
+                if not pin_signature(part.symbol):
+                    del parts[code]
+            evidence = {}
+            for code, data in state.get("schematic_design", {}).get("materials", {}).items():
+                if (part := parts.get(code)) is None:
+                    continue
+                try:
+                    checked = PartEvidence.model_validate(data)
+                except ValidationError:
+                    continue
+                if checked.lcsc_part == code and part.matches_mpn(checked.mpn):
+                    evidence[code] = checked.model_copy(update={"mpn": part.mpn}).model_dump(mode="json")
+            state["schematic_design"] = {"materials": evidence}
+            stage = "plan_schematic_blocks"
+        job.add_event(f"从阶段重试 · {STAGE_LABELS[stage]}")
+    workflow = build_workflow(stage)
     state = workflow.invoke(state)
     job.apply_state(state)
     job.add_event(f"运行结束：{job.status}")
@@ -656,12 +683,11 @@ class JobManager:
     def control(self, job_id: str, action: str) -> Job:
         with self._lock:
             job = self.get(job_id)
-            if action == "resume" and job.status in {"interrupted", "error"}:
+            if action == "resume" and job.status in {"interrupted", "error", "failed", "needs_human_review"}:
                 stage = job.recovery_stage()
                 if stage is None:
                     raise DesignError("该运行没有可继续的阶段检查点")
-                resume = job.status == "error" or stage in {job.stage_key, job.resume_document}
-                return self.retry(job_id, stage, resume=resume)
+                return self.retry(job_id, stage)
             if self._active != job_id:
                 raise DesignError("该运行已经结束")
             if action == "pause":
@@ -672,9 +698,7 @@ class JobManager:
                 raise DesignError("action 必须是 pause 或 resume")
             return job
 
-    def retry(self, job_id: str, stage: str, *, resume: bool = False,
-              requirements_candidate: Any = None, proposal_framework: Any = None,
-              proposal_chapters: Any = None, agent_config: Path | None = None) -> Job:
+    def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -684,47 +708,22 @@ class JobManager:
                 raise DesignError("请在运行到达暂停点后重试阶段")
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
-            request = replace(previous.request, output=Path(next_output_path(previous.output, "retry")), approve=None)
+            request = replace(previous.request, output=Path(next_output_path(previous.output, "retry")))
             if agent_config is not None:
                 read_config(agent_config)
                 request = replace(request, agent_config=agent_config)
-            if requirements_candidate is not None:
-                if stage != "write_design_requirements" or not request.task:
-                    raise DesignError("只有设计需求阶段可以提交工程修订稿")
-                try:
-                    candidate = RequirementsDraft.model_validate(requirements_candidate)
-                except ValidationError as error:
-                    raise DesignError(f"工程修订稿格式无效：{error}") from error
-                request = replace(request, requirements_candidate=candidate.model_dump(mode="json"))
-            if proposal_framework is not None:
-                if stage != "write_design_proposal" or not request.task:
-                    raise DesignError("只有设计方案阶段可以提交工程框架")
-                try:
-                    outline = ProposalOutline.model_validate(proposal_framework)
-                except ValidationError as error:
-                    raise DesignError(f"方案工程框架格式无效：{error}") from error
-                request = replace(request, proposal_framework=outline.model_dump(mode="json"))
-            if proposal_chapters is not None:
-                if stage != "write_design_proposal" or not request.task or request.schematic:
-                    raise DesignError("只有新设计的方案阶段可以提交工程章节")
-                try:
-                    chapters = TypeAdapter(list[ProposalChapter]).validate_python(proposal_chapters)
-                except ValidationError as error:
-                    raise DesignError(f"方案工程章节格式无效：{error}") from error
-                if not chapters or len({chapter.name for chapter in chapters}) != len(chapters):
-                    raise DesignError("方案工程章节不能为空，章节名称必须唯一")
-                combined = {chapter["name"]: chapter for chapter in request.proposal_chapters}
-                combined.update((chapter.name, chapter.model_dump(mode="json")) for chapter in chapters)
-                request = replace(request, proposal_chapters=list(combined.values()))
-                resume = True
             job = Job(request, store=self.store)
             job.retry_stage, job.parent_run = stage, previous.id
-            job.resume_document = stage if resume and stage in DOCUMENT_STAGES else None
             job.stage = f"等待重试：{STAGE_LABELS[stage]}"
             job.persist()
             try:
+                plan_failed = previous.status == "error" and stage == "plan_schematic_blocks"
+                block_failed = previous.status in {"failed", "needs_human_review"} and stage in BLOCK_PHASES
+                copy_final = stage == previous.failed_stage and (plan_failed or block_failed) and (
+                    "summarize" in previous.retry_stages
+                )
                 self.store.copy_checkpoint(previous.id, job.id, stage,
-                                           resume_from=previous.output if job.resume_document else None)
+                                          source_stage="summarize" if copy_final else None)
             except Exception:
                 self.store.delete(job.id)
                 raise
@@ -909,11 +908,23 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                     raise DesignError("打回时必须填写修改意见")
                 self.manager.decide(decision_match[1], approved, feedback, cancel)
                 return self._json(self.manager.get(decision_match[1]).snapshot())
-            match = re.fullmatch(r"/api/runs/([0-9a-f]{12})(?:/(files|file|logs|control|retry))?", path)
+            match = re.fullmatch(r"/api/runs/([0-9a-f]{12})(?:/(files|file|logs|control|retry|schematic-preview))?", path)
             if match:
                 job = self.manager.get(match[1])
                 if method == "GET" and match[2] is None:
-                    return self._json(job.snapshot(since=self._since(query)))
+                    details = job.snapshot(since=self._since(query))
+                    return self._json({**details, "schematic_progress": job.schematic_progress()})
+                if method == "GET" and match[2] == "schematic-preview":
+                    schematic = job.saved_schematic()
+                    requested = (query.get("page") or [""])[0]
+                    page = next((page for page in schematic.drawn_pages() if page.instance_path == requested), None)
+                    if page is None:
+                        raise FileNotFoundError("该原理图页尚未保存")
+                    request = job.request
+                    svg = schematic.render(page, request.executable if request else None,
+                                           request.library_root if request else None)
+                    return self._send(svg, "image/svg+xml", extra={"Cache-Control": "no-store",
+                                      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
                 if method == "GET" and match[2] == "logs":
                     self._require_token()
                     stage = (query.get("stage") or [""])[0]
@@ -928,10 +939,6 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                         updated = self.manager.control(job.id, _text(payload, "action"))
                     else:
                         updated = self.manager.retry(job.id, _text(payload, "stage"),
-                                                     resume=payload.get("resume") is True,
-                                                     requirements_candidate=payload.get("requirements_candidate"),
-                                                     proposal_framework=payload.get("proposal_framework"),
-                                                     proposal_chapters=payload.get("proposal_chapters"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)
@@ -984,12 +991,6 @@ class EDARequestHandler(BaseHTTPRequestHandler):
             config_path = str(path) if path else None
         except DesignError as error:
             config_error = str(error)
-        templates = {}
-        for document in TEMPLATE_NAMES:
-            try:
-                templates[document] = word_template(document, None).is_file()
-            except DesignError:
-                templates[document] = False
         return {
             "cwd": str(Path.cwd()),
             "config": config,
@@ -998,7 +999,6 @@ class EDARequestHandler(BaseHTTPRequestHandler):
             "stages": STAGE_LABELS,
             "rules": BoardRules().model_dump(),
             "default_output": default_run_output("design").as_posix(),
-            "templates": templates,
         }
 
     def _list_directory(self, query: dict) -> dict:

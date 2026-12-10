@@ -136,6 +136,10 @@
   .svg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
   .svg-grid a { border: 1px solid var(--line); border-radius: 10px; padding: 8px; background: #fff; }
   .svg-grid img { width: 100%; height: auto; display: block; }
+  .saved-sheet-view { display: block; border: 1px solid var(--line); border-radius: 10px;
+                      margin-top: 10px; background: #fff; }
+  .saved-sheet-view img { display: block; width: 100%; height: auto; }
+  .saved-sheet-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .file-list { max-height: 420px; overflow: auto; margin-top: 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
@@ -209,7 +213,7 @@
         </div>
 
         <label class="field" id="f-task" style="margin-top:12px">设计任务
-          <textarea name="task" rows="4" placeholder="描述功能、接口、供电、器件约束和交付范围。AI 会根据任务起草需求、方案并绘制原理图。"></textarea>
+          <textarea name="task" rows="4" placeholder="描述功能、接口、供电、器件约束和交付范围。AI 会直接在 KiCad 草图中落实任务，并根据核验结果修订。"></textarea>
         </label>
 
         <div class="options">
@@ -217,6 +221,7 @@
           <label id="f-layout-only"><input type="checkbox" name="layout_only"> 仅调整版面，保留现有电气设计</label>
           <label id="f-review"><input type="checkbox" name="review"> 启用 AI 逐页审核</label>
         </div>
+        <small class="hint">自动双层 PCB 布局布线当前支持 2~16 个单单元封装器件；多器件或含多单元符号的设计请勾选「仅交付原理图」。</small>
 
         <div class="grid two" style="margin-top:12px">
           <label class="field">AI 辅助程度
@@ -241,10 +246,6 @@
             <label class="field">过孔钻径 mm<input type="number" step="0.05" data-rule="via_drill"></label>
           </div>
           <div class="grid two" style="margin-top:12px">
-            <label class="field">模板目录
-              <span class="row"><input name="templates_dir" placeholder="留空使用工作区 模板/">
-              <button type="button" class="ghost small" data-pick="templates_dir" data-kind="dir">浏览</button></span>
-            </label>
             <label class="field">模型覆盖<input name="model" placeholder="留空使用后端默认模型"></label>
             <label class="field">KiCad CLI
               <span class="row"><input name="kicad_cli" placeholder="留空自动查找">
@@ -292,6 +293,19 @@
       <div id="job-error" class="alert error" hidden></div>
       <div id="job-decision" class="card decision" hidden></div>
       <div id="job-handoff" class="card handoff" hidden></div>
+
+      <div class="card">
+        <div class="row-between"><h3>原理图绘制进度</h3><span id="saved-sheet-count" class="hint" aria-live="polite"></span></div>
+        <p id="saved-sheet-status" class="hint"></p>
+        <div id="saved-sheet-actions" class="saved-sheet-actions" hidden>
+          <select id="saved-sheet-picker" aria-label="已保存的原理图页"></select>
+          <a id="saved-sheet-source" class="link-btn" download>下载当前 KiCad 图页</a>
+        </div>
+        <a id="saved-sheet-preview" class="saved-sheet-view" target="_blank" rel="noopener" hidden>
+          <img id="saved-sheet-image" alt="">
+        </a>
+        <p id="saved-sheet-error" class="hint" hidden>预览生成失败。可以下载当前 KiCad 图页查看。</p>
+      </div>
 
       <div class="columns">
         <div id="job-log-card" class="card log-card">
@@ -529,7 +543,7 @@ function collectPayload() {
     task: value("task"), schematic_only: $('[name="schematic_only"]').checked,
     layout_only: $('[name="layout_only"]').checked, review: $('[name="review"]').checked,
     autonomy: Number(value("autonomy") || 2),
-    rules, placements, templates_dir: value("templates_dir"), model: value("model"),
+    rules, placements, model: value("model"),
     kicad_cli: value("kicad_cli"), library_root: value("library_root"), agent_config: value("agent_config"),
   };
 }
@@ -557,6 +571,8 @@ async function showJob(jobId) {
   $("#job-decision").hidden = true;
   $("#job-handoff").replaceChildren();
   $("#job-handoff").hidden = true;
+  $("#saved-sheet-picker").replaceChildren();
+  renderSavedSchematic(null, {});
   $("#job-preview").replaceChildren();
   $("#job-files").replaceChildren();
   setDetailOpen(false);
@@ -634,8 +650,49 @@ function renderJob(job) {
   renderDecision(job);
   renderSummary(job);
   renderHandoff(job);
+  renderSavedSchematic(job.id, job.schematic_progress || {}, !job.finished);
   if (state.detailOpen) refreshDetails(job);
 }
+
+function renderSavedSchematic(jobId, progress, running = false) {
+  const pages = progress.pages || [];
+  const picker = $("#saved-sheet-picker");
+  const preview = $("#saved-sheet-preview");
+  const image = $("#saved-sheet-image");
+  $("#saved-sheet-count").textContent = progress.planned == null
+    ? (pages.length ? `已保存 ${pages.length} 张` : "") : `已保存 ${pages.length} / ${progress.planned} 张`;
+  $("#saved-sheet-status").textContent = progress.error || (running && progress.active
+    ? `当前功能块 · ${progress.active}`
+    : (pages.length ? "" : running ? "等待保存第一张电路图页。" : "本次运行没有保存电路图页。"));
+  $("#saved-sheet-actions").hidden = !pages.length;
+  preview.hidden = !pages.length;
+  if (!pages.length) {
+    image.removeAttribute("src");
+    $("#saved-sheet-error").hidden = true;
+    return;
+  }
+  const latest = pages.reduce((a, b) => b.version >= a.version ? b : a);
+  setStageOptions(picker, [["", `跟随最新图页 · ${latest.name}`],
+                          ...pages.map(page => [page.id, `第 ${page.number} 页 · ${page.name}`])], "");
+  const selected = pages.find(page => page.id === picker.value) || latest;
+  const query = new URLSearchParams({page: selected.id, version: selected.version});
+  const url = `/api/runs/${jobId}/schematic-preview?${query}`;
+  if (image.getAttribute("src") === url) return;
+  $("#saved-sheet-error").hidden = true;
+  $("#saved-sheet-source").href = fileUrl(jobId, selected.file, true);
+  preview.href = url;
+  preview.title = "打开原理图大图";
+  image.alt = `第 ${selected.number} 页 · ${selected.name}`;
+  image.src = url;
+}
+
+$("#saved-sheet-picker").addEventListener("change", () => {
+  const job = state.job;
+  if (job) renderSavedSchematic(job.id, job.schematic_progress || {}, !job.finished);
+});
+$("#saved-sheet-image").addEventListener("error", () => {
+  if ($("#saved-sheet-image").hasAttribute("src")) $("#saved-sheet-error").hidden = false;
+});
 
 function setStageOptions(select, choices, preferred) {
   const key = JSON.stringify(choices);
@@ -652,7 +709,7 @@ function renderControls(job) {
   const select = $("#retry-stage"), remove = $("#btn-run-delete"), note = $("#job-control-note");
   const stages = job.retry_stages || [];
   const otherActive = state.jobs.some(item => item.id !== job.id && !item.finished);
-  const recoverable = ["interrupted", "error"].includes(job.status) && job.resume_stage;
+  const recoverable = ["interrupted", "error", "failed", "needs_human_review"].includes(job.status) && job.resume_stage;
   pause.hidden = job.finished || !["queued", "running"].includes(job.status);
   resume.hidden = !["pausing", "paused"].includes(job.status) && !recoverable;
   retry.hidden = select.hidden = !stages.length || (!job.finished && job.status !== "paused");
@@ -814,7 +871,6 @@ function renderHandoff(job) {
   const summary = job.summary || state.summary || {};
   const request = summary.request || {};
   const autonomous = Number(request.autonomy ?? summary.autonomy ?? job.autonomy) === 3;
-  const development = Boolean(request.task || job.task) || ["new", "edit"].includes(request.mode || summary.mode || job.mode);
   let handoff = summary.handoff;
   if (autonomous) {
     handoff = {
@@ -836,14 +892,10 @@ function renderHandoff(job) {
   const title = document.createElement("h3");
   title.textContent = handoff.title || "运行未完成";
   box.append(title);
-  const availableActions = (handoff.actions || []).filter(action => action.kind !== "continue" || !development);
-  const outdatedContinuation = development && (handoff.actions || []).some(action => action.kind === "continue");
+  const availableActions = (handoff.actions || []).filter(action => action.kind !== "approve");
   const steps = document.createElement("ol");
   steps.className = "handoff-steps";
-  const instructions = outdatedContinuation
-    ? ["查看审核或验证报告，按原任务和交付范围重新运行。"]
-    : handoff.steps || [];
-  for (const text of instructions) {
+  for (const text of handoff.steps || []) {
     const item = document.createElement("li");
     item.textContent = text;
     steps.append(item);
@@ -854,14 +906,12 @@ function renderHandoff(job) {
   for (const action of availableActions) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = ["rerun", "approve"].includes(action.kind) ? "primary small" : "ghost small";
+    button.className = ["rerun", "edit"].includes(action.kind) ? "primary small" : "ghost small";
     button.textContent = action.label || action.kind;
     if (action.kind === "open" && action.path) {
       button.addEventListener("click", () => openFile(job.id, action.path));
-    } else if (action.kind === "continue" && action.source) {
+    } else if (["continue", "edit"].includes(action.kind) && action.source) {
       button.addEventListener("click", () => prefillContinuation(job, action));
-    } else if (action.kind === "approve") {
-      button.addEventListener("click", () => approveDraft(job, action));
     } else if (action.kind === "rerun") {
       button.addEventListener("click", () => prefillRerun(job, action));
     } else {
@@ -883,7 +933,7 @@ function applyRequestInputs(request) {
     if (rules[input.dataset.rule] !== undefined) input.value = rules[input.dataset.rule];
   }
   if (request.autonomy) applyAutonomy(request.autonomy);
-  for (const key of ["kicad_cli", "library_root", "agent_config", "templates_dir", "model"]) {
+  for (const key of ["kicad_cli", "library_root", "agent_config", "model"]) {
     const input = $(`[name="${key}"]`);
     if (input && request[key]) input.value = request[key];
   }
@@ -893,57 +943,22 @@ function applyRequestInputs(request) {
   }
 }
 
-async function approveDraft(job, action) {
-  const summary = job.summary || {};
-  const request = summary.request || {};
-  let mode = request.mode || summary.mode || (job.mode === "open" ? "new" : job.mode);
-  if (!["new", "edit"].includes(mode)) {
-    toast("该运行不是文档审核交接，无法直接接受草稿。", "error");
-    return;
-  }
-  const task = request.task || job.task || "";
-  if (!task) {
-    toast("缺少上次的设计任务，无法自动继续；请用“修改输入后重新运行”并重新填写任务。", "error");
-    return;
-  }
-  if (!window.confirm("确认接受最后一轮草稿并继续？该草稿未通过独立审核，接受后将直接用于后续设计。")) return;
-  const placements = Object.entries(request.placements || {})
-    .map(([ref, value]) => ({ ref, x: value[0], y: value[1], angle: value[2] }));
-  const payload = {
-    mode, project: summary.design || job.project || "", source: request.source || job.source || "",
-    output: action.output || job.output, task,
-    schematic_only: !!(request.schematic_only ?? summary.schematic_only),
-    layout_only: !!request.layout_only, review: false,
-    rules: request.rules || {}, placements,
-    templates_dir: request.templates_dir || "", model: request.model || "",
-    kicad_cli: request.kicad_cli || "", library_root: request.library_root || "",
-    agent_config: request.agent_config || "", approve: action.approve,
-    autonomy: Number(request.autonomy || summary.autonomy || job.autonomy || 2),
-  };
-  try {
-    const created = await api("/api/runs", { method: "POST", body: JSON.stringify(payload) });
-    await refreshJobs();
-    await showJob(created.id);
-    toast("已按接受草稿的方式继续运行。");
-  } catch (error) {
-    toast(error.message, "error");
-  }
-}
-
 function prefillContinuation(job, action) {
   const request = (job.summary || {}).request || {};
   showForm();
-  setMode("verify");
+  const editing = action.kind === "edit";
+  setMode(editing ? "edit" : "verify");
   $('[name="source"]').value = joinPath(job.output, action.source);
   $('[name="project"]').value = (job.summary || {}).design || job.project || "";
   $('[name="output"]').value = action.output || `${job.output}-continue`;
-  $('[name="task"]').value = "";
-  $('[name="schematic_only"]').checked = !!action.schematic_only;
+  $('[name="task"]').value = editing ? (request.task || job.task || "") : "";
+  $('[name="layout_only"]').checked = editing && !!request.layout_only;
+  $('[name="schematic_only"]').checked = !!(action.schematic_only ?? request.schematic_only ?? job.summary?.schematic_only);
   $('[name="review"]').checked = !!action.review;
   applyRequestInputs(request);
   applyAutonomy(request.autonomy || (job.summary || {}).autonomy || job.autonomy || 2);
   updatePlaceVisibility();
-  toast("已填入继续运行参数。请确认新的输出目录，然后点击“开始验证”。");
+  toast("已填入继续运行参数。确认输出目录后即可运行。");
 }
 
 function prefillRerun(job, action = {}) {
@@ -1101,7 +1116,6 @@ function renderSummary(job) {
   badge.textContent = statusText(summary.status);
   head.append(badge);
   for (const [label, value] of [["阶段", summary.failed_stage], ["KiCad", summary.kicad_version],
-                                ["方案重审", summary.proposal_replans ? `${summary.proposal_replans} 次` : null],
                                 ["原理图草稿", summary.schematic_drafts ? `${summary.schematic_drafts} 稿` : null]]) {
     if (!value) continue;
     const chip = document.createElement("span");

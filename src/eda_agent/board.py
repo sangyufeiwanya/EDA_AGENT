@@ -1,3 +1,4 @@
+import re
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import dataclass
@@ -30,6 +31,59 @@ def load_netlist_xml(path: Path) -> ET.Element:
     if root.tag != "export" or root.find("components") is None or root.find("nets") is None:
         raise DesignError("invalid KiCad XML netlist")
     return root
+
+
+def verify_source_connectivity(source: Path, final: Path, source_labels: list[str]) -> None:
+    def inventory(path: Path):
+        root = load_netlist_xml(path)
+        parts = {}
+        for item in root.findall("./components/comp"):
+            ref = item.attrib["ref"]
+            if ref.startswith("#"):
+                continue
+            if ref in parts:
+                raise DesignError(f"KiCad 网表含重复位号 {ref}")
+            parts[ref] = (
+                item.findtext("value", ""),
+                item.findtext("./fields/field[@name='LCSC Part']", ""),
+                item.findtext("./fields/field[@name='MPN']", ""),
+                {pin.attrib["num"] for pin in item.findall("./units/unit/pins/pin")},
+                {entry.get("name") for entry in item.findall("property")} & {"dnp", "exclude_from_board"},
+            )
+        connections, no_connects, seen = {}, set(), set()
+        for net in root.findall("./nets/net"):
+            name = net.attrib["name"]
+            nodes = [node for node in net.findall("node") if node.attrib["ref"] in parts]
+            pins = frozenset((node.attrib["ref"], node.attrib["pin"]) for node in nodes)
+            if len(pins) != len(nodes) or seen & pins:
+                raise DesignError(f"KiCad 网表含重复的引脚连接，见 {name}")
+            seen.update(pins)
+            generated = re.fullmatch(r"(?:[^/]*/)*((?:Net|unconnected)-\(.+\))", name)
+            named = generated is None or name in source_labels or generated[1] in source_labels
+            if pins and (len(pins) > 1 or named):
+                for pin in pins:
+                    connections[pin] = (pins, name if named else None)
+            no_connects.update((node.attrib["ref"], node.attrib["pin"]) for node in nodes
+                               if "+no_connect" in node.get("pintype", ""))
+        return parts, connections, no_connects
+
+    before, old_nets, old_nc = inventory(source)
+    after, new_nets, new_nc = inventory(final)
+    differences = [f"{ref} 位号新增或移除" for ref in sorted(before.keys() ^ after.keys())]
+    for ref in sorted(before.keys() & after.keys()):
+        value, code, mpn, pins, flags = before[ref]
+        new_value, new_code, new_mpn, new_pins, new_flags = after[ref]
+        if (value != new_value or (code and code != new_code) or (mpn and mpn.casefold() != new_mpn.casefold())
+                or (pins and pins != new_pins) or flags != new_flags):
+            differences.append(f"{ref} 的值、订货型号、料号、物理引脚或 DNP/PCB 标记发生变化")
+    for ref, pin in sorted(old_nets.keys() | new_nets.keys()):
+        old_pins, old_name = old_nets.get((ref, pin), (None, None))
+        new_pins, new_name = new_nets.get((ref, pin), (None, None))
+        if old_pins != new_pins or (old_name is not None and old_name != new_name):
+            differences.append(f"{ref}.{pin} 网络或端点发生变化（{old_name!r} → {new_name!r}）")
+    differences.extend(f"{ref}.{pin} 的明确未连接标记发生变化" for ref, pin in sorted(old_nc ^ new_nc))
+    if differences:
+        raise DesignError("仅整理版面时检测到电气变化：" + "；".join(differences[:20]))
 
 
 def read_netlist(path: Path, project: str, rules: BoardRules, library: Library,
