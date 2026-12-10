@@ -1,0 +1,193 @@
+"""Translate a small, single-sheet circuit into native KiCad drawing objects."""
+
+import re
+from collections import Counter
+from copy import deepcopy
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import sexp
+from .materials import LCSC_PATTERN, ImportedPart, MaterialLibrary
+from .schematic import Schematic, parse_schematic, symbol_to_sheet
+from .spec import DesignError
+
+
+class DrawingRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Placement(DrawingRecord):
+    ref: str = Field(pattern=r"^[A-Za-z]+[1-9][0-9]*$")
+    part: str = Field(pattern=LCSC_PATTERN)
+    value: str = Field(min_length=1)
+    x: float = Field(ge=20, le=270)
+    y: float = Field(ge=20, le=175)
+    rotation: Literal[0, 90, 180, 270]
+    unit: int = Field(default=1, ge=1)
+
+
+class Net(DrawingRecord):
+    name: str = Field(min_length=1, max_length=24)
+    pins: list[tuple[str, str]] = Field(min_length=1)
+    shared: bool = False
+
+
+class CompactDrawing(DrawingRecord):
+    placements: list[Placement] = Field(min_length=1)
+    nets: list[Net]
+    no_connects: list[tuple[str, str]]
+    power_flags: list[str] = Field(default_factory=list)
+
+
+def symbol_pins(part: ImportedPart) -> list[dict]:
+    pins = []
+    for unit in [part.symbol, *sexp.children(part.symbol, "symbol")]:
+        suffix = re.search(r"_(\d+)_(\d+)$", unit[1]) if unit is not part.symbol else None
+        unit_number, style = map(int, suffix.groups()) if suffix else (0, 0)
+        for pin in sexp.children(unit, "pin"):
+            x, y, angle = sexp.child(pin, "at")[1:4]
+            pins.append({"number": sexp.child(pin, "number")[1], "name": sexp.child(pin, "name")[1],
+                         "type": str(pin[1]), "x": x, "y": y, "angle": angle, "unit": unit_number, "style": style})
+    return pins
+
+
+def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, materials: MaterialLibrary,
+                   *, instance: str | None = None, reference_labels: dict[str, str] | None = None) -> Schematic:
+    tree = sexp.parse(schematic.source)
+    if any(sexp.children(tree, kind) for kind in ("symbol", "wire", "label", "global_label", "junction", "sheet")):
+        raise DesignError("结构化绘图只用于尚未放置器件或接线的单张原理图")
+
+    node, token, mm = sexp.node, sexp.Symbol, sexp.mm
+    anchors = {}
+    reference_labels = reference_labels or {}
+    refs: dict[str, tuple[str, str, set[int]]] = {}
+    if sexp.child(tree, "title_block") is None:
+        tree.append(node("title_block", node("title", project)))
+
+    def effects(hidden: bool = False, justify: tuple[str, ...] = ()) -> list:
+        result = node("effects", node("font", node("size", 1.0, 1.0)))
+        if justify:
+            result.append(node("justify", *(token(value) for value in justify)))
+        if hidden:
+            result.append(node("hide", token("yes")))
+        return result
+
+    for placement in drawing.placements:
+        ref = placement.ref
+        designator = reference_labels.get(ref, ref)
+        code, value, units = refs.setdefault(ref, (placement.part, placement.value, set()))
+        if (code, value) != (placement.part, placement.value) or placement.unit in units:
+            raise DesignError(f"{designator} 的单元重复或器件型号、标注值不一致")
+        units.add(placement.unit)
+        if (part := materials.parts.get(placement.part)) is None:
+            raise DesignError(f"{designator} 使用了尚未导入的料号 {placement.part}")
+        all_pins = symbol_pins(part)
+        pins = [pin for pin in all_pins if pin["style"] <= 1 and pin["unit"] in {0, placement.unit}]
+        if instance is None and any(pin["unit"] > 1 or pin["type"] != "passive" for pin in all_pins):
+            raise DesignError(f"{designator} 需要原生图元编辑方式绘制，结构化绘图适用于单单元无源器件")
+        valid_units = {pin["unit"] for pin in all_pins if pin["style"] <= 1 and pin["unit"]} or {1}
+        if not pins or placement.unit not in valid_units:
+            raise DesignError(f"{designator} 的单元 {placement.unit} 在工程库中没有可用引脚")
+        if len({pin["number"] for pin in pins}) != len(pins):
+            raise DesignError(f"{designator} 含重叠编号的引脚，请使用原生图元编辑方式")
+
+        x, y = (mm(round(value / 1.27) * 1.27) for value in (placement.x, placement.y))
+        rotation = placement.rotation
+        ident = sexp.uid(project, schematic.root_id, ref, placement.unit)
+        placed = node("symbol", node("lib_id", part.symbol_id), node("at", x, y, rotation), node("unit", placement.unit),
+                      node("in_bom", token("yes")), node("on_board", token("yes")), node("dnp", token("no")),
+                      node("uuid", ident))
+        inward = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}
+        vertical = set()
+        for pin in pins:
+            number = pin["number"]
+            dx, dy = symbol_to_sheet(pin["x"], pin["y"], rotation)
+            ix, iy = symbol_to_sheet(*inward[pin["angle"]], rotation)
+            anchor = ((mm(x + dx), mm(y + dy)), (-ix, -iy))
+            if (ref, number) in anchors:
+                raise DesignError(f"{designator}.{number} 在多个图元中重复显示，请使用只显示一次的库单元")
+            anchors[ref, number] = anchor
+            if iy:
+                vertical.add(-iy)
+            placed.append(node("pin", number, node("uuid", sexp.uid(project, ident, number))))
+        reference_y, value_y = -6.35, 6.35
+        if vertical == {1}:
+            reference_y, value_y = -8.89, -6.35
+        elif vertical == {-1}:
+            reference_y, value_y = 6.35, 8.89
+        for field, value, dy, hidden in (
+            ("Reference", ref, reference_y, False), ("Value", placement.value, value_y, False),
+            ("Footprint", part.footprint_id, 0, True), ("MPN", part.mpn, 0, True),
+        ):
+            placed.append(node("property", field, value, node("at", x, mm(y + dy), 0), effects(hidden)))
+        placed.append(node("instances", node("project", project, node("path", instance or f"/{schematic.root_id}",
+                                                                     node("reference", ref), node("unit", placement.unit)))))
+        tree.append(placed)
+
+    for ref, (code, _, units) in refs.items():
+        required = {pin["unit"] for pin in symbol_pins(materials.parts[code])
+                    if pin["style"] <= 1 and pin["unit"]} or {1}
+        if units != required:
+            raise DesignError(f"{reference_labels.get(ref, ref)} 缺少库单元 {sorted(required - units)}")
+
+    assigned = [pin for net in drawing.nets for pin in net.pins] + drawing.no_connects
+    assignment_counts = Counter(assigned)
+    if len(assigned) != len(assignment_counts) or assignment_counts.keys() != anchors.keys():
+        missing = ", ".join(f"{reference_labels.get(ref, ref)}.{pin}"
+                            for ref, pin in sorted(anchors.keys() - assignment_counts.keys()))
+        extra = ", ".join(f"{reference_labels.get(ref, ref)}.{pin}"
+                          for ref, pin in sorted(assignment_counts.keys() - anchors.keys()))
+        duplicates = ", ".join(f"{reference_labels.get(ref, ref)}.{pin}"
+                               for (ref, pin), count in sorted(assignment_counts.items()) if count > 1)
+        raise DesignError(f"每个引脚只能进入一个网络或标记未连接。缺失 {missing or '-'}，未知 {extra or '-'}，"
+                          f"重复 {duplicates or '-'}")
+    if len({net.name for net in drawing.nets}) != len(drawing.nets):
+        raise DesignError("结构化绘图网络名称必须唯一")
+
+    flags = set(drawing.power_flags)
+    if len(flags) != len(drawing.power_flags) or flags - {net.name for net in drawing.nets}:
+        raise DesignError("电源标记须引用唯一的已连接网络")
+    if flags:
+        folder = materials.library.root / "symbols"
+        path = folder / "power.kicad_sym"
+        if not path.is_file():
+            path = folder / "power.kicad_symdir" / "PWR_FLAG.kicad_sym"
+        flag = next((symbol for symbol in sexp.children(sexp.read(path), "symbol")
+                     if symbol[1] == "PWR_FLAG"), None)
+        if flag is None:
+            raise DesignError("KiCad 标准库没有 PWR_FLAG")
+        definition = deepcopy(flag)
+        definition[1] = "power:PWR_FLAG"
+        sexp.child(tree, "lib_symbols").append(definition)
+
+    for net in drawing.nets:
+        if not net.shared and len(net.pins) < 2 and net.name not in flags:
+            raise DesignError(f"局部网络 {net.name} 至少需要两个引脚，跨块网络请标记 shared")
+        for ref, pin in net.pins:
+            (x, y), (dx, dy) = anchors[ref, pin]
+            end = (mm(x + 5.08 * dx), mm(y + 5.08 * dy))
+            tree.append(node("wire", node("pts", node("xy", x, y), node("xy", *end)),
+                             node("stroke", node("width", 0), node("type", token("default"))),
+                             node("uuid", sexp.uid(project, schematic.root_id, ref, pin, "wire"))))
+            angle = {(1, 0): 180, (-1, 0): 0, (0, -1): 270, (0, 1): 90}[dx, dy]
+            kind = "global_label" if net.shared else "label"
+            attributes = [node("shape", token("passive"))] if net.shared else []
+            tree.append(node(kind, net.name, *attributes, node("at", *end, angle), effects(justify=("left", "bottom")),
+                             node("uuid", sexp.uid(project, schematic.root_id, ref, pin, "label"))))
+            if net.name in flags:
+                flags.remove(net.name)
+                flag_id = sexp.uid(project, schematic.root_id, net.name, "power-flag")
+                flag_ref = f"#FLG{int(flag_id[:8], 16):010d}"
+                flag_instance = node("path", instance or f"/{schematic.root_id}", node("reference", flag_ref),
+                                     node("unit", 1))
+                tree.append(node("symbol", node("lib_id", "power:PWR_FLAG"), node("at", *end, 0), node("unit", 1),
+                                 node("in_bom", token("no")), node("on_board", token("yes")),
+                                 node("uuid", flag_id), node("property", "Reference", flag_ref, node("at", *end, 0), effects(True)),
+                                 node("property", "Value", "PWR_FLAG", node("at", end[0], mm(end[1] - 3.81), 0), effects(True)),
+                                 node("instances", node("project", project, flag_instance))))
+    for ref, pin in drawing.no_connects:
+        position, _ = anchors[ref, pin]
+        tree.append(node("no_connect", node("at", *position),
+                         node("uuid", sexp.uid(project, schematic.root_id, ref, pin, "nc"))))
+    return parse_schematic(sexp.dumps(tree))
