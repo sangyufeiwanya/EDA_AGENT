@@ -20,7 +20,7 @@ from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
 from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue,
-                               acquisition_findings, block_library, commit_block, draw_block, plan_blocks,
+                               acquisition_findings, block_library, commit_block, concrete_net, draw_block, plan_blocks,
                                review_block_drawings, revise_interface, source_block, write_block_report)
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -365,7 +365,12 @@ def retry_block(state: State, block_id: str, record: dict, phase: str, error: st
     return save_block(state, block_id, record, action=phase, **updates)
 
 
-def request_interface_repair(state: State, block_id: str, record: dict, issue: InterfaceIssue, **updates) -> dict:
+def request_interface_repair(state: State, block_id: str, record: dict, issue: InterfaceIssue,
+                             *, draft_mismatch: dict | None = None, **updates) -> dict:
+    # A checkpoint may contain an earlier failed draft. Never attach it to a new material/agent issue.
+    record.pop("draft_mismatch", None)
+    if draft_mismatch is not None:
+        record["draft_mismatch"] = draft_mismatch
     record["interface_issue"] = issue.model_dump(mode="json")
     if progress := state["inputs"].review_progress:
         progress(f"{block_id} · 已将接口冲突交给 Agent 修正 · {issue.reason}")
@@ -517,10 +522,26 @@ def draw_function_block(state: State) -> dict:
     except AgentUnavailable:
         raise
     except BlockInterfaceMismatch as error:
-        if str(error) in record.get("drawing_findings", []) or block_rounds(record, "drawing") >= state["max_schematic_rounds"]:
-            issue = InterfaceIssue(reason=str(error), networks=error.networks)
-            return {**updates, **request_interface_repair(state, block.id, record, issue)}
-        return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
+        # A local redraw cannot decide whether the plan or the draft is wrong. Give that
+        # decision (and the actual rejected draft) to the interface agent on the first mismatch.
+        disputed = {concrete_net(net, block, copy) for net in error.networks for copy in range(block.copies)}
+        owners = {name: set() for name in sorted(disputed)}
+        for peer in plan.blocks:
+            for copy in range(peer.copies):
+                for net in peer.shared:
+                    name = concrete_net(net, peer, copy)
+                    if name in owners:
+                        owners[name].add(peer.id)
+        mismatch = {
+            "attempt": attempt, "missing": error.missing, "extra": error.extra,
+            "declared": block.shared, "drawn": sorted(net.name for net in reply.drawing.nets if net.shared),
+            "draft_parts": {p.ref: p.part for p in reply.drawing.placements},
+            "draft_nets": [net.model_dump(mode="json") for net in reply.drawing.nets],
+            "no_connects": [list(pin) for pin in reply.drawing.no_connects],
+            "owners": {name: sorted(ids) for name, ids in owners.items()},
+        }
+        issue = InterfaceIssue(reason=str(error), networks=error.networks)
+        return {**updates, **request_interface_repair(state, block.id, record, issue, draft_mismatch=mismatch)}
     except DesignError as error:
         return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
     queue = state["block_queue"][1:]
@@ -543,6 +564,8 @@ def repair_block_interface(state: State) -> dict:
                "saved_blocks": [key for key, item in state["block_records"].items() if item.get("sheets")],
                "verified_parts": {code: evidence[code] for code in record.get("codes", [])},
                "physical_pins": block_library(state["materials"], record.get("codes", []))}
+    if mismatch := record.get("draft_mismatch"):
+        context["draft_mismatch"] = mismatch
     if attempt > 1:
         try:
             previous = (folder / f"interface-{attempt - 1:02d}.json").read_text(encoding="utf-8")
@@ -551,6 +574,16 @@ def repair_block_interface(state: State) -> dict:
             pass
     try:
         reply = revise_interface(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        if reply.drawing_feedback:
+            if not record.get("draft_mismatch"):
+                raise DesignError("没有绘图校验记录，不能把物料或接口冲突改为仅重绘")
+            if reply.interface != plan.interface or reply.decisions != plan.decisions:
+                raise DesignError("仅重绘不得修改共享接口或设计决策")
+            feedback = f"{issue.reason} · 接口保留，重绘要求：{reply.drawing_feedback}"
+            record["interface_findings"] = []
+            record.pop("draft_mismatch", None)
+            # No fresh drawing budget for an unchanged plan. Success still requires commit_block.
+            return retry_block(state, block.id, record, "drawing", feedback)
         original = {item.id: item for item in plan.blocks}
         edits = {item.id: item for item in reply.blocks}
         if len(edits) != len(reply.blocks) or edits.keys() - original.keys():
@@ -564,6 +597,10 @@ def repair_block_interface(state: State) -> dict:
         changed = {item.id for item in revised.blocks if item != original[item.id]}
         if not changed:
             raise DesignError("接口修订未变更任何功能块的范围或共享网络")
+        if mismatch:
+            relevant_blocks = {block.id} | {owner for owners in mismatch["owners"].values() for owner in owners}
+            if not changed.intersection(relevant_blocks):
+                raise DesignError("接口修订未涉及报错的功能块或争议网络的端点")
         if findings := acquisition_findings(inputs.task, revised):
             raise DesignError(findings[0])
     except AgentUnavailable:
@@ -573,6 +610,7 @@ def repair_block_interface(state: State) -> dict:
 
     records = {**state["block_records"], block.id: record}
     record["interface_findings"] = []
+    record.pop("draft_mismatch", None)
     affected = changed | {block.id}
     for key in affected:
         item = dict(records.get(key, {}))

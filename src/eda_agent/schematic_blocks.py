@@ -128,13 +128,21 @@ class InterfaceBlockEdit(DrawingRecord):
 
 
 class InterfaceRepair(DrawingRecord):
-    blocks: list[InterfaceBlockEdit] = Field(min_length=1)
+    blocks: list[InterfaceBlockEdit]
     interface: Text
     decisions: list[DesignDecision]
+    drawing_feedback: Text | None = None
+
+    @model_validator(mode="after")
+    def one_repair_target(self) -> "InterfaceRepair":
+        if bool(self.blocks) == bool(self.drawing_feedback and self.drawing_feedback.strip()):
+            raise ValueError("return either block edits or drawing_feedback for the unchanged contract")
+        return self
 
 
 class BlockInterfaceMismatch(DesignError):
     def __init__(self, block_id: str, missing: set[str], extra: set[str]):
+        self.missing, self.extra = sorted(missing), sorted(extra)
         self.networks = sorted(missing | extra)
         super().__init__(f"{block_id} 跨块网络缺少 {', '.join(sorted(missing)) or '无'}，"
                          f"多出 {', '.join(sorted(extra)) or '无'}")
@@ -319,8 +327,12 @@ def revise_interface(backend: AgentBackend, context: dict, folder: Path, output:
     return block_call(
         backend, context, InterfaceRepair, folder, output, f"interface-{attempt:02d}",
         """Resolve the reported interface conflict using the verified physical pins and the user's task.
-Edit the scope and shared networks of only the affected existing blocks. Update both endpoints of each changed
-interface. Return the complete shared list for each edited block, with {copy} and {chN} on repeated sheets.
+If draft_mismatch is supplied, compare the planned and actually drawn nets, peer owners, and physical pins.
+If the existing contract is correct, return blocks=[] and a specific drawing_feedback instruction to fix the
+draft with verified pins. Preserve interface and decisions in this case. Do not drop a required net just to pass
+the check, invent a physical pin, or claim a correct connection without verifying it.
+If the contract is contradicted by the physical evidence, set drawing_feedback=null and edit the scope and
+shared networks of only the affected existing blocks. Update both endpoints of each changed interface. Return the complete shared list for each edited block, with {copy} and {chN} on repeated sheets.
 Keep block IDs, page order, copy counts, and the rest of the design intact. Saved affected sheets will be
 redrawn in place after the change is validated. Use missing_materials only for parts requiring new verification.
 Keep the unchanged design decisions, correct contradicted decisions, and include the source and validation for

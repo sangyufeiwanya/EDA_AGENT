@@ -98,7 +98,7 @@ class SchematicFirstTests(unittest.TestCase):
                 records[key] = {"sheets": list(refs), "references": refs, "codes": ["C1"], "drawing_attempt": 1}
             existing = (output / "blocks/local-01.kicad_sch").read_bytes()
             records["load"] = {"codes": ["C1"], "drawing_attempt": 1,
-                               "drawing_findings": ["load 跨块网络缺少 BUS，多出 DATA"]}
+                               "drawing_findings": ["unrelated previous error"]}
             state = {"inputs": workflow.RunInputs("demo", output, task="circuit", autonomy=3),
                      "artifacts": {}, "schematic_project": project, "snapshot": snapshot, "library": library,
                      "materials": materials, "agent_backends": {"schematic_design": QoderCLI(("qoder",), None)},
@@ -110,6 +110,9 @@ class SchematicFirstTests(unittest.TestCase):
 
             def revise(_backend, context, _folder, _destination, attempt):
                 self.assertEqual(context["issue"]["networks"], ["BUS", "DATA"])
+                self.assertEqual(context["draft_mismatch"]["missing"], ["BUS"])
+                self.assertEqual(context["draft_mismatch"]["extra"], ["DATA"])
+                self.assertEqual(context["draft_mismatch"]["owners"]["BUS"], ["load", "source"])
                 self.assertEqual(context["physical_pins"]["C1"]["pins"][0]["number"], "1")
                 if attempt == 2:
                     self.assertIn("unmatched", context["findings"][0])
@@ -132,6 +135,91 @@ class SchematicFirstTests(unittest.TestCase):
             self.assertEqual((output / "blocks/local-01.kicad_sch").read_bytes(), existing)
             for name in ("source", "load"):
                 self.assertIn("DATA", (output / f"blocks/{name}-01.kicad_sch").read_text(encoding="utf-8"))
+
+    def test_missing_adc_template_net_returns_to_agent_and_revalidates_both_copies(self):
+        self._run_missing_adc_template(always_wrong=False)
+
+    def test_missing_adc_template_does_not_reset_budget_or_save_invalid_pages(self):
+        self._run_missing_adc_template(always_wrong=True)
+
+    def _run_missing_adc_template(self, *, always_wrong):
+        # Minimal symptom reproduction, not a claim about a specific ADC pinout.
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder).resolve()
+            (output / "reports").mkdir()
+            project = stage_schematic_project("demo", output, None)
+            library = workflow.Library(output, None)
+            materials = MaterialLibrary(output, library)
+            part = ImportedPart("C1", "fixture", "lcsc_C1:pin", "lcsc_C1:item", sexp.parse(
+                '(symbol "pin" (symbol "pin_0_1" (pin passive line (at 0 0 0) (length 2.54) '
+                '(name "A") (number "1"))))'), output / "fixture.kicad_sym", output / "fixture.kicad_mod", Counter())
+            materials.parts["C1"] = part
+            materials.register(part)
+            plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
+                dict(id="mcu", title="MCU", scope="peer", shared=["ADC1_DIN", "ADC2_DIN"],
+                     copies=1, channels_per_copy=1, first_channel=1),
+                dict(id="adc_bank", title="ADC bank", scope="repeated sheet", shared=[DIN],
+                     copies=2, channels_per_copy=1, first_channel=1),
+            ]})
+            def draft(names):
+                return CompactDrawing.model_validate({
+                    "placements": [dict(ref=f"R{i}", part="C1", value="fixture", x=60+20*i, y=65, rotation=0)
+                                   for i in range(1, len(names)+1)],
+                    "nets": [{"name": name, "shared": True, "pins": [[f"R{i}", "1"]]}
+                             for i, name in enumerate(names, 1) if name],
+                    "no_connects": [[f"R{i}", "1"] for i, name in enumerate(names, 1) if not name],
+                })
+
+            snapshot, refs = commit_block(project, project.snapshot(), plan, plan.blocks[0],
+                                          draft(plan.blocks[0].shared), materials)
+            peer = output / next(iter(refs))
+            original = peer.read_bytes()
+            state = {"inputs": workflow.RunInputs("demo", output, task="测试模板", autonomy=3, schematic_only=True),
+                     "artifacts": {}, "schematic_project": project, "snapshot": snapshot, "library": library,
+                     "materials": materials, "agent_backends": {"schematic_design": QoderCLI(("fake",), None)},
+                     "max_schematic_rounds": 2, "block_plan": plan.model_dump(mode="json"),
+                     "block_records": {"mcu": {"codes": ["C1"], "sheets": list(refs), "references": refs},
+                                       "adc_bank": {"codes": ["C1"]}},
+                     "block_queue": ["adc_bank"], "schematic_design": {"materials": {"C1": {"mpn": "fixture"}}}}
+
+            def draw(_backend, context, _folder, _destination, attempt):
+                if attempt == 2:
+                    self.assertIn("保留", context["findings"][0])
+                    self.assertIn("Use verified pin 1", context["findings"][0])
+                return BlockReply(drawing=draft([None if attempt == 1 or always_wrong else DIN]),
+                                  missing_materials=[], summary="fixture")
+
+            def revise(_backend, context, _folder, _destination, attempt):
+                self.assertEqual(context["issue"]["reason"], "adc_bank 跨块网络缺少 ADC{copy}_DIN，多出 无")
+                self.assertEqual(context["draft_mismatch"]["attempt"], attempt)
+                self.assertEqual(context["draft_mismatch"]["drawn"], [])
+                self.assertEqual(context["draft_mismatch"]["draft_parts"], {"R1": "C1"})
+                self.assertEqual(context["draft_mismatch"]["no_connects"], [["R1", "1"]])
+                self.assertEqual(context["draft_mismatch"]["owners"],
+                                 {name: ["adc_bank", "mcu"] for name in ("ADC1_DIN","ADC2_DIN")})
+                self.assertEqual(peer.read_bytes(), original)
+                return InterfaceRepair(blocks=[], interface="fixture", decisions=[],
+                                       drawing_feedback="Use verified pin 1 on R1 for the declared fixture net.")
+
+            def review_schematic(_state):
+                return {"status": "passed"}
+
+            with (patch.object(workflow, "draw_block", side_effect=draw) as drawing_agent,
+                  patch.object(workflow, "revise_interface", side_effect=revise) as interface_agent,
+                  patch.object(workflow, "review_schematic", review_schematic)):
+                result = workflow.build_workflow("draw_function_block").invoke(state)
+            self.assertEqual(drawing_agent.call_count, 2)
+            self.assertEqual(interface_agent.call_count, 2 if always_wrong else 1)
+            self.assertEqual(peer.read_bytes(), original)
+            self.assertEqual(result["block_plan"], plan.model_dump(mode="json"))
+            if always_wrong:
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("ADC{copy}_DIN", result["reason"])
+                self.assertFalse(list((output / "blocks").glob("adc_bank-*.kicad_sch")))
+            else:
+                self.assertEqual(result["status"], "passed", result.get("reason"))
+                for index in (1, 2):
+                    self.assertIn(f"ADC{index}_DIN", (output / f"blocks/adc_bank-{index:02}.kicad_sch").read_text())
 
     def test_adc_interface_repair_changes_both_unsaved_sides(self):
         digital = [DIN, DOUTB, "ADC{copy}_DOUTA", "ADC{copy}_CS", "SCLK{copy}", "BUSY{copy}", "CONVST_ALL"]
