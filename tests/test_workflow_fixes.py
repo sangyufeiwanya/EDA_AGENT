@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from pydantic import ValidationError
 
 from eda_agent import sexp, workflow
-from eda_agent.ads8588s import ADC_CODE, DIN, DOUTB, RESET, repair_serial_plan
+from eda_agent.ads8588s import ADC_CODE, DIN, repair_serial_plan
 from eda_agent.agent_backends import QoderCLI
 from eda_agent.board import verify_source_connectivity
 from eda_agent.materials import ImportedPart, MaterialLibrary
@@ -491,7 +491,7 @@ class SchematicFirstTests(unittest.TestCase):
                     self.assertIn(f"ADC{index}_DIN", (output / f"blocks/adc_bank-{index:02}.kicad_sch").read_text())
 
     def test_adc_interface_repair_changes_both_unsaved_sides(self):
-        digital = [DIN, DOUTB, "ADC{copy}_DOUTA", "ADC{copy}_CS", "SCLK{copy}", "BUSY{copy}", "CONVST_ALL"]
+        digital = [DIN, "ADC{copy}_DOUTB", "ADC{copy}_DOUTA", "ADC{copy}_CS", "SCLK{copy}", "BUSY{copy}", "CONVST_ALL"]
         controller = list(dict.fromkeys(net.replace("{copy}", str(copy)) for copy in (1, 2) for net in digital))
         debug = ["UART_TX", "UART_RX", "SWDIO", "SWCLK"]
         controller.extend(debug)
@@ -505,11 +505,10 @@ class SchematicFirstTests(unittest.TestCase):
         self.assertIsNone(repair_serial_plan(plan, plan.blocks[1], [ADC_CODE], {"mcu"}))
         repaired = repair_serial_plan(plan, plan.blocks[1], [ADC_CODE], {"supply"})
         self.assertEqual(repaired.blocks[0], plan.blocks[0])
-        self.assertEqual(repaired.blocks[1].shared, [name for name in digital if name not in {DIN, DOUTB}] + [RESET])
-        self.assertEqual(repaired.blocks[2].shared,
-                         [name for name in controller if not name.endswith(("_DIN", "_DOUTB"))] + [RESET, "STATUS_LED"])
-        self.assertIn("BUSY1=PB10 and BUSY2=PB11", repaired.blocks[2].scope)
-        self.assertEqual(repaired.blocks[3].shared, [*debug, "STATUS_LED"])
+        self.assertEqual(repaired.blocks[1].shared, [name for name in digital if name != DIN])
+        self.assertEqual(repaired.blocks[2].shared, [name for name in controller if not name.endswith("_DIN")])
+        self.assertIn("STM32F103C8T6 GPIO-sampled inputs", repaired.blocks[2].scope)
+        self.assertEqual(repaired.blocks[3], plan.blocks[3])
 
     def test_plan_expands_eight_channel_copies_and_fixed_sixteen_channel_connector(self):
         inputs = [f"PD{channel}" for channel in range(1, 17)]

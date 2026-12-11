@@ -581,8 +581,11 @@ def run_workflow_job(job: Job, inputs: RunInputs) -> None:
                 and state.get("failed_stage") == stage):
             record = state["block_records"][state["block_queue"][0]]
             used = record.get(f"{phase}_attempt", 0)
-            baseline = f"{phase}_revision_start"
-            record[baseline] = max(record.get(baseline, 0), used - state["max_schematic_rounds"] + 1)
+            # A manual retry starts a new allowance only for this failed block phase.
+            # Keep attempt IDs, saved evidence and rejected candidates from the checkpoint.
+            record[f"{phase}_revision_start"] = used
+            job.add_event(f"手动重试 · {state['block_queue'][0]} · {STAGE_LABELS[stage]}："
+                          f"本次 0/{state['max_schematic_rounds']} 轮，历史累计 {used} 次")
             for key in ("status", "failed_stage", "reason", "handoff"):
                 state.pop(key, None)
             if inputs.task and state.get("block_plan"):

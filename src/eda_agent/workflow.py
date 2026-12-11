@@ -1,6 +1,7 @@
 import json
 import re
 from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable, Literal, TypedDict
 from uuid import uuid4
@@ -9,18 +10,19 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from . import sexp
-from .ads8588s import ADC_CODE, repair_serial_draft, repair_serial_plan, serial_evidence
+from .ads8588s import repair_serial_plan
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
-from .board import SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
+from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
-from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary
+from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary, instance_reference
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
 from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair, InterfaceRepairReply, RedrawOnly,
-                               acquisition_findings, block_library, commit_block, concrete_net, draw_block, plan_blocks,
+                               acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
+                               draw_block, drawing_digest, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -270,6 +272,12 @@ def edit_repair_fallback(state: State, updates: dict, reason: str, findings: lis
     return merged
 
 
+def unverified_artifacts(artifacts: dict) -> dict:
+    return {key: value for key, value in artifacts.items()
+            if key not in {"erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews",
+                           "visual_review", "board", "drc_report"}}
+
+
 def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
     library, output = state["library"], state["inputs"].output
     pages = snapshot.files.values()
@@ -329,7 +337,9 @@ def block_state(state: State, phase: str):
     attempt = record.get(f"{phase}_attempt", 0) + 1
     if inputs.review_progress:
         label = {"materials": "核验物料", "drawing": "绘制原理图", "interface": "修正跨块接口"}[phase]
-        inputs.review_progress(f"{block.title} · {label} · 第 {attempt} 次")
+        current = attempt - record.get(f"{phase}_revision_start", 0)
+        inputs.review_progress(f"{block.title} · {label} · 本次第 {current}/{state['max_schematic_rounds']} 轮"
+                               f"（历史累计第 {attempt} 次）")
     return inputs, plan, block, record, attempt, inputs.output / "reports" / "blocks" / block.id
 
 
@@ -389,6 +399,7 @@ def resolve_block_materials(state: State) -> dict:
     design = {**state["schematic_design"], "materials": dict(state["schematic_design"]["materials"])}
     evidence = design["materials"]
     context = {"task": inputs.task, "interface": plan.interface, "block": block.model_dump(mode="json"),
+               "port_contract": block_port_contract(plan, block),
                "verified_parts": evidence, "accepted_for_block": record.get("codes", []),
                "findings": record.get("materials_findings", []), "requested": record.get("requested", [])}
     stage_backend = state["agent_backends"]["schematic_design"]
@@ -466,44 +477,24 @@ def draw_function_block(state: State) -> dict:
             pass
     updates = {}
     try:
-        fixed_reply = None
         saved = {key for key, entry in state["block_records"].items() if entry.get("sheets")}
         if revised_plan := repair_serial_plan(plan, block, record["codes"], saved):
-            old_block = block
             plan = revised_plan
-            block = next(candidate for candidate in plan.blocks if candidate.id == old_block.id)
-            evidence = dict(state["schematic_design"]["materials"])
-            evidence[ADC_CODE] = {**evidence[ADC_CODE], "pin_mapping": serial_evidence()}
-            updates = {"block_plan": plan.model_dump(mode="json"), "schematic_design": {
-                **state["schematic_design"], "materials": evidence,
-                "decisions": [decision.model_dump(mode="json") for decision in plan.decisions],
-            }}
+            block = next(candidate for candidate in plan.blocks if candidate.id == state["block_queue"][0])
+            updates = {"block_plan": plan.model_dump(mode="json")}
             state = {**state, **updates}
-            record["drawing_findings"] = ["已按 TI 数据手册修改 ADC 与控制器的共享接口，使用更新后的图页定义。"]
+            record["drawing_findings"] = list(dict.fromkeys([*record.get("drawing_findings", []),
+                "已移除 ADS8588S 串行模式不存在的 DIN；按已核验的实际端点绘图，不要臆定其他引脚。"]))
             if inputs.review_progress:
                 inputs.review_progress("已修正 ADS8588S 与 STM32 的串行接口，保留已保存的图页")
-            if previous_reply and (fixed := repair_serial_draft(previous_reply, old_block)):
-                fixed_reply, new_parts = fixed
-                codes = list(record["codes"])
-                for part in new_parts:
-                    imported = materials.import_part(part.lcsc_part)
-                    if not imported.matches_mpn(part.mpn):
-                        raise DesignError(f"{part.lcsc_part} 对应 {imported.mpn}，与厂家校核型号 {part.mpn} 不符")
-                    materials.register(imported)
-                    evidence[part.lcsc_part] = part.model_dump(mode="json")
-                    codes.append(part.lcsc_part)
-                    record["codes"] = list(dict.fromkeys(codes))
-                revised_response = folder / f"drawing-{attempt:02d}.json"
-                pending = revised_response.with_suffix(".json.tmp")
-                pending.write_text(fixed_reply.model_dump_json(indent=2) + "\n", encoding="utf-8")
-                pending.replace(revised_response)
         context = {"task": inputs.task, "interface": plan.interface, "block": block.model_dump(mode="json"),
+                   "port_contract": block_port_contract(plan, block),
                    "parts": block_library(materials, record["codes"]),
                    "part_evidence": {code: state["schematic_design"]["materials"][code] for code in record["codes"]},
                    "findings": record.get("drawing_findings", [])}
         if previous_reply and previous_reply.drawing:
             context["previous_drawing"] = previous_reply.drawing.model_dump(mode="json")
-        reply = fixed_reply or draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
         if reply.drawing is not None:
             record["drawing_response"] = attempt
         if reply.interface_issue:
@@ -556,12 +547,14 @@ def draw_function_block(state: State) -> dict:
     queue = state["block_queue"][1:]
     record.pop("redraw_ports", None)
     record.update(status="saved", sheets=list(references), references=references,
-                  summary=reply.summary, drawing_findings=[])
+                  drawing_digest=drawing_digest(reply.drawing),
+                  sheet_digests={file: sha256(snapshot.files[Path(file)].source.encode("utf-8")).hexdigest()
+                                for file in references}, summary=reply.summary, drawing_findings=[])
     if inputs.review_progress:
         inputs.review_progress(f"{block.title} · 已保存 {len(references)} 张图页")
     return {**updates, **save_block(state, block.id, record, action=next_block_action(state["block_records"], queue),
                                  block_queue=queue, snapshot=snapshot, ai_summary=reply.summary, revise_schematic=False,
-                                 erc=None, schematic_review=None)}
+                                 erc=None, schematic_review=None, artifacts=unverified_artifacts(state.get("artifacts", {})))}
 
 
 def unmatched_changes(plan: BlockPlan, proposed: list[Block]) -> dict:
@@ -575,7 +568,7 @@ def unmatched_changes(plan: BlockPlan, proposed: list[Block]) -> dict:
 def repeated_port_review(plan: BlockPlan, block: Block, mismatch: dict) -> dict:
     # Literal names are replicated unchanged. Placeholder nets may instead designate different
     # controls on different copies. Do not guess which was intended from a name or part number.
-    fixed = sorted({net for net in mismatch.get("missing", []) if net in block.shared and "{" not in net})
+    fixed = sorted({net for net in mismatch.get("missing", []) if net in block.shared and concrete_net(net, block, 0) == net})
     if block.copies < 2 or not fixed:
         return {}
     owners = shared_sheet_owners(plan.blocks)
@@ -720,7 +713,8 @@ def repair_block_interface(state: State) -> dict:
         changed_blocks = ", ".join(key for key in queue if key in affected)
         inputs.review_progress(f"Agent 已修正共享接口，接下来更新 {len(affected)} 个相关功能块 · {changed_blocks}")
     return {"block_plan": proposed, "block_records": records, "block_queue": queue,
-            "block_action": next_block_action(records, queue), "schematic_design": design}
+            "block_action": next_block_action(records, queue), "schematic_design": design,
+            "erc": None, "schematic_review": None, "artifacts": unverified_artifacts(state.get("artifacts", {}))}
 
 
 def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tuple[str, str, bool]]) -> dict:
@@ -733,6 +727,13 @@ def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tu
         if key is None:
             continue
         record = records[key]
+        hashes = record.get("sheet_digests", {})
+        if hashes and any(Path(name) not in state["snapshot"].files or sha256(
+                state["snapshot"].files[Path(name)].source.encode("utf-8")).hexdigest() != digest
+                          for name, digest in hashes.items()):
+            # A project-level edit changed at least one instance. Regenerating the
+            # whole template here would overwrite that work; use the bounded edit fallback.
+            continue
         phase = "materials" if material else "drawing"
         if block_rounds(record, phase) >= state["max_schematic_rounds"]:
             continue
@@ -771,6 +772,10 @@ def edit_schematic_with_ai(state: State) -> dict:
     available = set(materials.parts)
     design = None
     constraints = {"schematic_only": inputs.schematic_only}
+    if "block_plan" in state:
+        constraints["accepted_block_interfaces"] = [
+            {field: item[field] for field in ("id", "copies", "channels_per_copy", "first_channel", "shared")}
+            for item in state["block_plan"]["blocks"]]
     if not inputs.schematic_only:
         constraints.update(rules=inputs.rules.model_dump(), placements=inputs.placement_overrides)
     if inputs.review_progress:
@@ -815,8 +820,7 @@ def edit_schematic_with_ai(state: State) -> dict:
         write_library_tables(state, snapshot)
         design["applied"] = True
         result.update(snapshot=snapshot, ai_summary=summary, erc=None, schematic_review=None, schematic_feedback=[])
-        for key in ("erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews", "visual_review"):
-            artifacts.pop(key, None)
+        result["artifacts"] = artifacts = unverified_artifacts(artifacts)
         if response.blocked_inputs:
             result.update(schematic_feedback({**state, **result}, "原理图仍有待解决的设计输入，见绘图记录",
                                              response.blocked_inputs, stage="edit_schematic_with_ai",
@@ -857,7 +861,8 @@ def review_schematic(state: State) -> dict:
     templates = {file: key for key, block in state.get("block_records", {}).items()
                  for file in block.get("sheets", [])}
     drawings = (review_block_drawings(inputs.output, BlockPlan.model_validate(state["block_plan"]),
-                                      state["block_records"]) if templates else {})
+                                      state["block_records"], state["snapshot"]) if templates else {})
+    templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
@@ -900,6 +905,48 @@ def review_schematic(state: State) -> dict:
     return result
 
 
+def exported_port_findings(state: State, netlist: Path) -> list[tuple[str, str, bool]]:
+    """Check physical sheet ownership in the actual export, independent of compact AI drafts."""
+    plan = BlockPlan.model_validate(state["block_plan"])
+    snap, project = state["snapshot"], state["schematic_project"]
+    xml = load_netlist_xml(netlist)
+    parts = {c.get("ref") for c in xml.findall("./components/comp")}
+    actual = {}
+    for n in xml.findall("./nets/net"):
+        pins = actual.setdefault(n.attrib["name"], set())
+        pins.update((pin.attrib["ref"], pin.attrib["pin"]) for pin in n.findall("node")
+                    if pin.attrib["ref"] in parts and not pin.attrib["ref"].startswith("#")
+                    and "+no_connect" not in pin.get("pintype", ""))
+    by_file = {}
+    for page in snap.pages:
+        by_file.setdefault(page.file.as_posix(), []).append(page)
+    findings = []
+    for block in plan.blocks:
+        sheets = state["block_records"].get(block.id, {}).get("sheets", [])
+        if len(sheets) != block.copies or len(set(sheets)) != block.copies:
+            findings.append(("", f"{block.id} 缺少已保存的 {block.copies} 个独立功能块图页", False))
+            continue
+        for copy, file in enumerate(sheets):
+            pages = by_file.get(file, [])
+            if len(pages) != 1:
+                findings.append((file, f"{block.id} 副本 {copy+1} 必须恰好对应一个现行图页：{file}", False))
+                continue
+            if not block.shared:
+                continue
+            page = pages[0]
+            tree = sexp.parse(snap.files[page.file].source)
+            on_page = set()
+            for symbol in sexp.children(tree, "symbol"):
+                ref = instance_reference(symbol, page, project.name)
+                if ref and not ref.startswith("#"):
+                    on_page.update((ref, str(pin[1])) for pin in sexp.children(symbol, "pin"))
+            expected = {concrete_net(name, block, copy) for name in block.shared}
+            missing = sorted(name for name in expected if not on_page.intersection(actual.get(name, set())))
+            if missing:
+                findings.append((file, f"{block.id} 副本 {copy+1} 导出网表缺少本页真实端点：{', '.join(missing)}", False))
+    return findings
+
+
 def verify_schematic(state: State) -> dict:
     inputs, kicad = state["inputs"], state["kicad"]
     artifacts = state["artifacts"].copy()
@@ -924,6 +971,11 @@ def verify_schematic(state: State) -> dict:
         return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
                                                 stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
+    if "block_plan" in state and (findings := exported_port_findings(state, netlist)):
+        reason = "导出网表与已接受的功能块接口不符"
+        updated = repair_saved_blocks(state, "verify_schematic", reason, findings)
+        return {**result, **edit_repair_fallback(state, updated, reason, [f[1] for f in findings],
+                                                 stage="verify_schematic")}
     artifacts["netlist"] = netlist.relative_to(inputs.output).as_posix()
     if inputs.layout_only:
         try:
@@ -935,7 +987,10 @@ def verify_schematic(state: State) -> dict:
 
 def preview_schematic(state: State) -> dict:
     inputs = state["inputs"]
-    number = max(1, state.get("schematic_draft", 0))
+    number = max(1, state.get("schematic_draft", 0),
+                 max((item["attempt"] for item in state.get("preview_attempts", [])), default=0) + 1)
+    while (inputs.output / "preview" / f"attempt-{number:02d}").exists():
+        number += 1  # Also retain partial directories from interrupted exports.
     preview = render_and_inspect(state["kicad"], state["schematic_project"], state["snapshot"], attempt=number)
     report_path = preview.report.relative_to(inputs.output).as_posix()
     artifacts = {**state["artifacts"], "schematic_pdf": preview.pdf.relative_to(inputs.output).as_posix(),

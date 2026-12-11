@@ -4,6 +4,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -80,8 +81,10 @@ class Block(DrawingRecord):
     @model_validator(mode="after")
     def validate_slots(self) -> "Block":
         for name in self.shared:
-            remaining = CHANNEL_SLOT.sub("", name).replace("{copy}", "")
-            if "{ch" in remaining or "{copy" in remaining:
+            remaining = CHANNEL_SLOT.sub("1", name).replace("{copy}", "1")
+            # KiCad uses these braces for text markup, not copy/channel expansion.
+            remaining = re.sub(r"[~^_]\{[^{}]+\}", "", remaining)
+            if "{" in remaining or "}" in remaining:
                 raise ValueError(f"{self.id}:{name} uses an invalid template placeholder")
             if any(int(slot) > self.channels_per_copy for slot in CHANNEL_SLOT.findall(name)):
                 raise ValueError(f"{self.id}:{name} uses a channel outside the template")
@@ -121,6 +124,23 @@ class BlockPlan(DrawingRecord):
         if problems:
             raise ValueError(" | ".join(problems))
         return self
+
+
+def block_port_contract(plan: BlockPlan, block: Block) -> dict:
+    """Exact sheet declarations for one template; never an inferred physical connection."""
+    owners = shared_sheet_owners(plan.blocks)
+    expansion = {net: [concrete_net(net, block, i) for i in range(block.copies)]
+                 for net in block.shared if "{copy}" in net or CHANNEL_SLOT.search(net)}
+    fixed = [net for net in block.shared if net not in expansion]
+    relevant = sorted(set(fixed).union(name for names in expansion.values() for name in names))
+    by_net = {}
+    for name in relevant:
+        sheets: dict[str, list[int]] = {}
+        for owner, copy in sorted(owners[name]):
+            sheets.setdefault(owner, []).append(copy)
+        by_net[name] = sheets
+    return {"fixed_on_every_copy": fixed, "expanded_names_in_copy_order": expansion,
+            "declared_sheet_owners": by_net}
 
 
 class InterfaceIssue(DrawingRecord):
@@ -292,7 +312,9 @@ On repeated sheets list only one template of the shared nets. Use {ch1} through 
 nets, where N is channels_per_copy. For example, with two 8-channel ADCs and first_channel=1, IN{ch8}
 becomes IN8 on copy 1 and IN16 on copy 2. Use {copy} for the 1-based device index, e.g. ADC{copy}_CS becomes
 ADC1_CS and ADC2_CS. List all required shared nets individually. Names without placeholders are the same
-on every copy. A non-repeated block must list the concrete names it connects to.
+on every copy: only choose that form for genuinely common signals with physical endpoints on each copy;
+do not list all indexed control names on every copy when the copies should have separate controls. A
+non-repeated block must list the concrete names it connects to. Use only the documented template slots.
 Keep scope and decisions brief. Include topology, rail levels, gain and ADC ranges and interface ownership.
 Leave physical pin numbers and component-level drawing details for later. Select no LCSC codes. Use
 existing_materials as optional candidates when compatible with the task. If previous_plan is supplied, fix its
@@ -327,7 +349,9 @@ termination, protection, and connectors that the block scope requires. Reuse a v
 given evidence when it fits. Prefer applicable known_catalog_parts and use the cited datasheet to check ratings.
 Device-specific local settings in the plan are provisional. When the data sheet differs, record its actual
 setting and why it meets the user's requirements and the shared interface. If verified physical parts cannot
-implement a shared connection, return interface_issue with the affected network names and cited physical reason.
+implement a shared connection on each required physical copy, return interface_issue with the affected network
+names and cited physical reason. port_contract gives the plan's declaration owners, not verified connections;
+fixed_on_every_copy requires actual functional endpoints on every copy, not an array of independent controls.
 For each other new orderable part, make one targeted LCSC lookup and one targeted
 manufacturer document lookup. Use the manufacturer's own PDF or data sheet page, or the direct PDF linked
 by LCSC. The exact LCSC datasheet viewer /datasheet/C123.pdf is also accepted once the workflow verifies
@@ -351,7 +375,10 @@ with the same reference. Terminate unused units according to the manufacturer's 
 pin once in a net or explicit no_connects. Do not invent C-numbers,
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
-only one template. Place in A4 landscape; space components to leave
+only one template. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
+one concrete net per copy. Confirm an actual local endpoint for each shared template using parts and scope;
+owner counts alone never justify dummy wires. If the declarations conflict, report interface_issue, not
+fabricated pins or label stubs. Place in A4 landscape; space components to leave
 room for pin labels. For a completely absent required part, specify the actual missing item; no web. Do not
 place fake loads, hide supply pins, or leave required signals unconnected. Use verified device settings
 consistent with the user's requirements and the shared interface. Add a power flag only on a genuinely externally driven
@@ -420,18 +447,28 @@ def instantiated_drawing(drawing: CompactDrawing, block: Block, copy: int, refs:
     })
 
 
-def review_block_drawings(output: Path, plan: BlockPlan, records: dict) -> dict:
+def drawing_digest(drawing: CompactDrawing) -> str:
+    return sha256(drawing.model_dump_json().encode("utf-8")).hexdigest()
+
+
+def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot: SchematicSnapshot) -> dict:
+    """Cached AI drawings are evidence only for the exact source pages last rendered from them."""
     drawings = {}
     for block in plan.blocks:
-        record = records[block.id]
-        attempt = record.get("drawing_response", record["drawing_attempt"])
+        record = records.get(block.id, {})
+        if not record.get("drawing_digest"):
+            continue  # Checkpoints from older versions: review the actual KiCad source.
+        attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
         report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}.json"
         try:
             drawing = BlockReply.model_validate_json(report.read_text(encoding="utf-8")).drawing
         except (OSError, ValueError):
             continue
-        if drawing is not None:
+        if drawing is not None and drawing_digest(drawing) == record["drawing_digest"]:
             for copy, file in enumerate(record["sheets"]):
+                source = snapshot.files.get(Path(file))
+                if not source or sha256(source.source.encode("utf-8")).hexdigest() != record.get("sheet_digests", {}).get(file):
+                    continue
                 page = instantiated_drawing(drawing, block, copy, record["references"][file])
                 drawings[file] = {"title": block.title, "scope": block.scope, **page.model_dump(mode="json")}
     return drawings
