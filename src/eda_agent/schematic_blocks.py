@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
@@ -87,6 +88,16 @@ class Block(DrawingRecord):
         return self
 
 
+def shared_sheet_owners(blocks: list[Block]) -> dict[str, set[tuple[str, int]]]:
+    by_net: dict[str, set[tuple[str, int]]] = {}
+    for item in blocks:
+        for copy in range(item.copies):
+            for template in item.shared:
+                name = concrete_net(template, item, copy)
+                by_net.setdefault(name, set()).add((item.id, copy + 1))
+    return by_net
+
+
 class BlockPlan(DrawingRecord):
     blocks: list[Block] = Field(min_length=1, max_length=BLOCK_LIMIT)
     interface: Text
@@ -100,15 +111,12 @@ class BlockPlan(DrawingRecord):
         pages = sum(block.copies for block in self.blocks)
         if pages > BLOCK_LIMIT:
             problems.append(f"planned {pages} sheets, limit {BLOCK_LIMIT}; group channels per physical package to reduce copies")
-        network_owners = defaultdict(set)
         for block in self.blocks:
             for copy in range(block.copies):
                 names = [concrete_net(name, block, copy) for name in block.shared]
                 if len(names) != len(set(names)):
                     problems.append(f"{block.id} copy {copy + 1} has duplicate shared networks after expansion")
-                for name in names:
-                    network_owners[name].add((block.id, copy))
-        if isolated := sorted(name for name, owners in network_owners.items() if len(owners) < 2):
+        if isolated := sorted(name for name, owners in shared_sheet_owners(self.blocks).items() if len(owners) < 2):
             problems.append(f"each shared network must connect at least two sheets; unmatched: {', '.join(isolated)}")
         if problems:
             raise ValueError(" | ".join(problems))
@@ -132,6 +140,7 @@ class InterfaceRepair(DrawingRecord):
     interface: Text
     decisions: list[DesignDecision]
     drawing_feedback: Text | None = None
+    base: Literal["accepted_plan", "rejected_candidate"] = "accepted_plan"
 
     @model_validator(mode="after")
     def one_repair_target(self) -> "InterfaceRepair":
@@ -336,7 +345,13 @@ shared networks of only the affected existing blocks. Update both endpoints of e
 Keep block IDs, page order, copy counts, and the rest of the design intact. Saved affected sheets will be
 redrawn in place after the change is validated. Use missing_materials only for parts requiring new verification.
 Keep the unchanged design decisions, correct contradicted decisions, and include the source and validation for
-changed decisions. Use previous_repair and findings to correct a rejected repair. Return JSON only.""",
+changed decisions. When rejected_candidate is provided, its edit set was NOT accepted. For each unmatched net,
+compare the accepted and candidate sheet owners. Distinguish an accidentally removed declaration from a
+new net missing its real peer. Do not add an arbitrary peer or delete a required signal to satisfy the check.
+With base="rejected_candidate" amend only the edited blocks that need correction; all other candidate edits
+will be retained. Each returned block still replaces that block's complete shared list. With base="accepted_plan"
+start over and include EVERY required block edit. Always return the complete intended interface and decisions.
+Return JSON only.""",
     )
 
 

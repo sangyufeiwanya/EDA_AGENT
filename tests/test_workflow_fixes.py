@@ -136,6 +136,95 @@ class SchematicFirstTests(unittest.TestCase):
             for name in ("source", "load"):
                 self.assertIn("DATA", (output / f"blocks/{name}-01.kicad_sch").read_text(encoding="utf-8"))
 
+    def test_unmatched_feedback_identifies_removed_peer_and_counts_physical_copies(self):
+        plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
+            dict(id="gain", title="gain", scope="gain", shared=["GA1", "COMMON"], copies=1,
+                 channels_per_copy=1, first_channel=1),
+            dict(id="peer", title="peer", scope="peer", shared=["GA1", "COMMON"], copies=1,
+                 channels_per_copy=1, first_channel=1),
+            dict(id="repeated", title="repeated", scope="fixture", shared=["DUP"], copies=2,
+                 channels_per_copy=1, first_channel=1),
+        ]})
+        proposed = [plan.blocks[0], plan.blocks[1].model_copy(update={"shared": ["COMMON"]}), plan.blocks[2]]
+        self.assertEqual(workflow.unmatched_changes(plan, proposed),
+                         {"GA1": {"accepted_owners": [{"block": "gain", "copy": 1}, {"block": "peer", "copy": 1}],
+                                  "candidate_owners": [{"block": "gain", "copy": 1}]}})
+
+    def test_eight_unmatched_gain_nets_are_recovered_by_amending_only_the_evidenced_peer(self):
+        self._exercise_gain_net_repair(continue_rejected=True)
+
+    def test_incomplete_second_proposal_from_accepted_plan_still_fails_without_writing_sheets(self):
+        self._exercise_gain_net_repair(continue_rejected=False)
+
+    def _exercise_gain_net_repair(self, *, continue_rejected):
+        # The peer name here is a fixture, not an assumption about the user's wiring.
+        nets = [f"G{bank}{i}" for bank in "AB" for i in range(1, 5)]
+        plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
+            dict(id=key, title=key, scope=key, shared=[], copies=1, channels_per_copy=1, first_channel=1)
+            for key in ("gain_switch", "fixture_peer", "unrelated")
+        ]})
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "reports").mkdir()
+            project = stage_schematic_project("demo", output, None)
+            library = workflow.Library(output, None)
+            materials = MaterialLibrary(output, library)
+            part = ImportedPart("C1", "fixture", "lcsc_C1:pin", "lcsc_C1:item", sexp.parse(
+                '(symbol "pin" (symbol "pin_0_1" (pin passive line (at 0 0 0) (length 2.54) '
+                '(name "A") (number "1"))))'), output / "fixture.kicad_sym", output / "fixture.kicad_mod", Counter())
+            materials.parts["C1"] = part
+            materials.register(part)
+            state = {"inputs": workflow.RunInputs("demo", output, task="fixture", autonomy=3, schematic_only=True),
+                     "artifacts": {}, "schematic_project": project, "snapshot": project.snapshot(), "library": library,
+                     "materials": materials, "agent_backends": {"schematic_design": QoderCLI(("fake",), None)},
+                     "max_schematic_rounds": 2, "block_plan": plan.model_dump(mode="json"),
+                     "block_records": {"gain_switch": {"codes": ["C1"], "interface_issue":
+                                      {"reason": "fixture gain control", "networks": nets}},
+                                       "fixture_peer": {"codes": ["C1"]}},
+                     "block_queue": ["gain_switch"], "schematic_design": {"materials": {"C1": {"mpn": "fixture"}}}}
+
+            def repair(_backend, context, _folder, _dest, attempt):
+                key = "gain_switch" if attempt == 1 else "fixture_peer"
+                if attempt == 2:
+                    self.assertFalse(list(output.rglob("gain_switch-*.kicad_sch")))
+                    self.assertEqual(context["plan"], plan.model_dump(mode="json"))
+                    candidate = context["rejected_candidate"]
+                    self.assertEqual(candidate["proposal"]["blocks"][0]["id"], "gain_switch")
+                    self.assertEqual(candidate["unmatched_nets"], {n: {"accepted_owners": [],
+                                     "candidate_owners": [{"block": "gain_switch", "copy": 1}]} for n in nets})
+                return InterfaceRepair(interface="fixture", decisions=[],
+                    base="rejected_candidate" if attempt == 2 and continue_rejected else "accepted_plan",
+                    blocks=[dict(id=key, scope=key, shared=nets, missing_materials=[])])
+
+            def draw(_backend, context, _folder, _dest, _attempt):
+                self.assertEqual(context["block"]["shared"], nets)
+                return BlockReply(missing_materials=[], summary="fixture", drawing=CompactDrawing.model_validate({
+                    "placements": [dict(ref=f"R{i}", part="C1", value="fixture", x=40+15*i, y=50, rotation=0)
+                                   for i in range(1, 9)], "no_connects": [],
+                    "nets": [dict(name=net, shared=True, pins=[[f"R{i}", "1"]]) for i, net in enumerate(nets, 1)]}))
+
+            def review_schematic(_):
+                return {"status": "passed"}
+            with (patch.object(workflow, "revise_interface", side_effect=repair) as repair_agent,
+                  patch.object(workflow, "draw_block", side_effect=draw) as drawing_agent,
+                  patch.object(workflow, "review_schematic", review_schematic)):
+                result = workflow.build_workflow("repair_block_interface").invoke(state)
+            self.assertEqual(repair_agent.call_count, 2)
+            self.assertFalse(list(output.rglob("unrelated-*.kicad_sch")))
+            if not continue_rejected:
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["failed_stage"], "repair_block_interface")
+                self.assertIn("2/2", result["reason"])
+                self.assertEqual(result["block_plan"], plan.model_dump(mode="json"))
+                drawing_agent.assert_not_called()
+                return
+            self.assertEqual(result["status"], "passed", result.get("reason"))
+            self.assertEqual(drawing_agent.call_count, 2)
+            for key in ("gain_switch", "fixture_peer"):
+                sheet = (output / "blocks" / f"{key}-01.kicad_sch").read_text()
+                for name in nets:
+                    self.assertIn(f'"{name}"', sheet)
+
     def test_missing_adc_template_net_returns_to_agent_and_revalidates_both_copies(self):
         self._run_missing_adc_template(always_wrong=False)
 

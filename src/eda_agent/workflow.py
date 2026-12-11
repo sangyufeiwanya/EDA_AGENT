@@ -19,9 +19,9 @@ from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
-from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue,
+from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair,
                                acquisition_findings, block_library, commit_block, concrete_net, draw_block, plan_blocks,
-                               review_block_drawings, revise_interface, source_block, write_block_report)
+                               review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_review import REVIEW_REPORT, review_project
@@ -359,9 +359,10 @@ def retry_block(state: State, block_id: str, record: dict, phase: str, error: st
         status = "failed" if state["inputs"].autonomy == 3 else "needs_human_review"
         stage = {"materials": "resolve_block_materials", "drawing": "draw_function_block",
                  "interface": "repair_block_interface"}[phase]
-        updates.update(status=status, failed_stage=stage, reason=f"{block_id}：{error}")
+        prefix = f"接口修订次数已用尽（{block_rounds(record, phase)}/{state['max_schematic_rounds']}）：" if phase == "interface" else ""
+        updates.update(status=status, failed_stage=stage, reason=f"{block_id}：{prefix}{error}")
     elif progress := state["inputs"].review_progress:
-        progress(f"{block_id} · 已把校验问题发回 Agent · {error}")
+        progress(f"{block_id} · 已把校验问题发回 Agent（{block_rounds(record, phase)}/{state['max_schematic_rounds']}） · {error}")
     return save_block(state, block_id, record, action=phase, **updates)
 
 
@@ -369,6 +370,8 @@ def request_interface_repair(state: State, block_id: str, record: dict, issue: I
                              *, draft_mismatch: dict | None = None, **updates) -> dict:
     # A checkpoint may contain an earlier failed draft. Never attach it to a new material/agent issue.
     record.pop("draft_mismatch", None)
+    record.pop("rejected_candidate", None)
+    record.pop("last_interface_proposal", None)
     if draft_mismatch is not None:
         record["draft_mismatch"] = draft_mismatch
     record["interface_issue"] = issue.model_dump(mode="json")
@@ -554,6 +557,14 @@ def draw_function_block(state: State) -> dict:
                                  erc=None, schematic_review=None)}
 
 
+def unmatched_changes(plan: BlockPlan, proposed: list[Block]) -> dict:
+    accepted, candidate = shared_sheet_owners(plan.blocks), shared_sheet_owners(proposed)
+    def sheets(owners):
+        return [{"block": block, "copy": copy} for block, copy in sorted(owners)]
+    return {net: {"accepted_owners": sheets(accepted.get(net, set())), "candidate_owners": sheets(owners)}
+            for net, owners in sorted(candidate.items()) if len(owners) < 2}
+
+
 def repair_block_interface(state: State) -> dict:
     inputs, plan, block, record, attempt, folder = block_state(state, "interface")
     record["interface_attempt"] = attempt
@@ -566,21 +577,25 @@ def repair_block_interface(state: State) -> dict:
                "physical_pins": block_library(state["materials"], record.get("codes", []))}
     if mismatch := record.get("draft_mismatch"):
         context["draft_mismatch"] = mismatch
-    if attempt > 1:
-        try:
-            previous = (folder / f"interface-{attempt - 1:02d}.json").read_text(encoding="utf-8")
-            context["previous_repair"] = json.loads(previous)
-        except (OSError, ValueError):
-            pass
+    rejected = record.get("rejected_candidate")
+    if rejected:
+        context["rejected_candidate"] = rejected
+    elif previous := record.get("last_interface_proposal"):
+        context["previous_repair"] = previous
     try:
         reply = revise_interface(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        record["last_interface_proposal"] = reply.model_dump(mode="json")
+        record.pop("rejected_candidate", None)
         if reply.drawing_feedback:
+            if reply.base != "accepted_plan":
+                raise DesignError("仅重绘必须使用已接受的计划")
             if not record.get("draft_mismatch"):
                 raise DesignError("没有绘图校验记录，不能把物料或接口冲突改为仅重绘")
             if reply.interface != plan.interface or reply.decisions != plan.decisions:
                 raise DesignError("仅重绘不得修改共享接口或设计决策")
             feedback = f"{issue.reason} · 接口保留，重绘要求：{reply.drawing_feedback}"
             record["interface_findings"] = []
+            record.pop("last_interface_proposal", None)
             record.pop("draft_mismatch", None)
             # No fresh drawing budget for an unchanged plan. Success still requires commit_block.
             return retry_block(state, block.id, record, "drawing", feedback)
@@ -588,12 +603,29 @@ def repair_block_interface(state: State) -> dict:
         edits = {item.id: item for item in reply.blocks}
         if len(edits) != len(reply.blocks) or edits.keys() - original.keys():
             raise DesignError("接口修订只能引用已有功能块，每个功能块只返回一项修改")
+        if reply.base == "rejected_candidate":
+            if not rejected:
+                raise DesignError("没有本轮接口冲突对应的被拒方案，请从 accepted_plan 提交完整修订")
+            prior = InterfaceRepair.model_validate(rejected["proposal"])
+            edits = {**{item.id: item for item in prior.blocks}, **edits}
         proposed = plan.model_dump(mode="json")
         for item in proposed["blocks"]:
             if edit := edits.get(item["id"]):
                 item.update(scope=edit.scope, shared=edit.shared)
         proposed.update(interface=reply.interface, decisions=[item.model_dump(mode="json") for item in reply.decisions])
-        revised = BlockPlan.model_validate(proposed)
+        try:
+            revised = BlockPlan.model_validate(proposed)
+        except ValidationError as error:
+            # Do not admit invalid candidates into block_plan or write any sheets. Keep a
+            # complete normalized edit set scoped to this issue for the next bounded round.
+            inspected = [Block.model_validate(item) for item in proposed["blocks"]]
+            if unmatched := unmatched_changes(plan, inspected):
+                candidate = reply.model_copy(update={"base": "accepted_plan", "blocks": list(edits.values())})
+                record["rejected_candidate"] = {"proposal": candidate.model_dump(mode="json"),
+                                                "unmatched_nets": unmatched}
+                reason = f"unmatched: {', '.join(unmatched)}；共享网络缺少第二张图页，候选方案未应用"
+                raise DesignError(reason) from error
+            raise
         changed = {item.id for item in revised.blocks if item != original[item.id]}
         if not changed:
             raise DesignError("接口修订未变更任何功能块的范围或共享网络")
@@ -610,6 +642,7 @@ def repair_block_interface(state: State) -> dict:
 
     records = {**state["block_records"], block.id: record}
     record["interface_findings"] = []
+    record.pop("last_interface_proposal", None)
     record.pop("draft_mismatch", None)
     affected = changed | {block.id}
     for key in affected:
