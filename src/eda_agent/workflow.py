@@ -519,6 +519,10 @@ def draw_function_block(state: State) -> dict:
             raise DesignError("功能块缺少绘图回执")
         if extra := {p.part for p in reply.drawing.placements} - set(record["codes"]):
             raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
+        for net, ref, pin in record.get("redraw_ports", []):
+            drawn = next((n for n in reply.drawing.nets if n.shared and n.name == net), None)
+            if drawn is not None and (ref, pin) not in drawn.pins:
+                raise DesignError(f"{net} 须连接修订确认的真实端点 {ref}.{pin}，不能仅添标签或换接其他引脚。")
         snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
                                             previous_refs=record.get("references"))
         write_library_tables(state, snapshot)
@@ -539,6 +543,8 @@ def draw_function_block(state: State) -> dict:
             "attempt": attempt, "missing": error.missing, "extra": error.extra,
             "declared": block.shared, "drawn": sorted(net.name for net in reply.drawing.nets if net.shared),
             "draft_parts": {p.ref: p.part for p in reply.drawing.placements},
+            "draft_units": {ref: sorted({p.unit for p in reply.drawing.placements if p.ref == ref})
+                            for ref in {p.ref for p in reply.drawing.placements}},
             "draft_nets": [net.model_dump(mode="json") for net in reply.drawing.nets],
             "no_connects": [list(pin) for pin in reply.drawing.no_connects],
             "owners": {name: sorted(ids) for name, ids in owners.items()},
@@ -548,6 +554,7 @@ def draw_function_block(state: State) -> dict:
     except DesignError as error:
         return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
     queue = state["block_queue"][1:]
+    record.pop("redraw_ports", None)
     record.update(status="saved", sheets=list(references), references=references,
                   summary=reply.summary, drawing_findings=[])
     if inputs.review_progress:
@@ -565,6 +572,43 @@ def unmatched_changes(plan: BlockPlan, proposed: list[Block]) -> dict:
             for net, owners in sorted(candidate.items()) if len(owners) < 2}
 
 
+def repeated_port_review(plan: BlockPlan, block: Block, mismatch: dict) -> dict:
+    # Literal names are replicated unchanged. Placeholder nets may instead designate different
+    # controls on different copies. Do not guess which was intended from a name or part number.
+    fixed = sorted({net for net in mismatch.get("missing", []) if net in block.shared and "{" not in net})
+    if block.copies < 2 or not fixed:
+        return {}
+    owners = shared_sheet_owners(plan.blocks)
+    return {"copies": block.copies, "required_on_every_copy": fixed,
+            "owners": {net: [{"block": bid, "copy": copy} for bid, copy in sorted(owners.get(net, set()))]
+                       for net in fixed}}
+
+
+def checked_redraw_ports(reply: RedrawOnly, review: dict, mismatch: dict, library: dict) -> list[list[str]]:
+    required = set(review["required_on_every_copy"])
+    bindings = sorted([item.net, item.ref, item.pin] for item in reply.shared_endpoints)
+    if len(bindings) != len(required) or {net for net, _, _ in bindings} != required:
+        raise DesignError("重复图页的固定共享网络必须逐网给出本模板上的真实位号和引脚（shared_endpoints）："
+                          + ", ".join(sorted(required)) + "。悬空标签不能充当端点；若端点因副本而异请修订共享计划。")
+    used: dict[tuple[str, str], set[str]] = {}
+    for declared in mismatch.get("draft_nets", []):
+        for ref, pin in declared["pins"]:
+            used.setdefault((ref, pin), set()).add(declared["name"])
+    observed = set(used) | {tuple(pin) for pin in mismatch.get("no_connects", [])}
+    seen = set()
+    for net, ref, pin in bindings:
+        target = (ref, pin)
+        code = mismatch.get("draft_parts", {}).get(ref)
+        pins = library.get(code, {}).get("pins", [])
+        units = mismatch.get("draft_units", {}).get(ref)
+        valid_pin = any(str(p["number"]) == pin and p.get("style", 0) <= 1 and (
+            not p.get("unit") or (p["unit"] in units if units is not None else target in observed)) for p in pins)
+        if not valid_pin or target in seen or used.get(target, set()) - {net}:
+            raise DesignError(f"{net}：{ref}.{pin} 不属于可用的已核验端点，不能占用另一个网络或复用同一引脚。")
+        seen.add(target)
+    return bindings
+
+
 def repair_block_interface(state: State) -> dict:
     inputs, plan, block, record, attempt, folder = block_state(state, "interface")
     record["interface_attempt"] = attempt
@@ -577,6 +621,8 @@ def repair_block_interface(state: State) -> dict:
                "physical_pins": block_library(state["materials"], record.get("codes", []))}
     if mismatch := record.get("draft_mismatch"):
         context["draft_mismatch"] = mismatch
+        if port_review := repeated_port_review(plan, block, mismatch):
+            context["endpoint_review"] = {**port_review, "last_redraw_endpoints": record.get("redraw_ports", [])}
     rejected = record.get("rejected_candidate")
     if rejected:
         context["rejected_candidate"] = rejected
@@ -591,7 +637,17 @@ def repair_block_interface(state: State) -> dict:
                 raise DesignError("没有绘图校验记录，不能把物料或接口冲突改为仅重绘")
             # This branch has no plan-changing fields. No textual equality check
             # and no path to apply echoed interface prose or design decisions.
-            feedback = f"{issue.reason} · 接口保留，重绘要求：{reply.drawing_feedback}"
+            if review := context.get("endpoint_review"):
+                ports = checked_redraw_ports(reply, review, mismatch, context["physical_pins"])
+                if ports == record.get("redraw_ports"):
+                    raise DesignError("相同端点方案重绘后仍不符合接口，请诊断模板/对端声明，不能原样重放。")
+                record["redraw_ports"] = ports
+                # Do not forward arbitrary prose such as a request for floating label stubs.
+                instruction = "按核验端点连接模板图；禁止空标签或虚拟负载：" + "，".join(
+                    f"{net} → {ref}.{pin}" for net, ref, pin in ports)
+            else:
+                instruction = reply.drawing_feedback
+            feedback = f"{issue.reason} · 接口保留，重绘要求：{instruction}"
             record["interface_findings"] = []
             record.pop("last_interface_proposal", None)
             record.pop("draft_mismatch", None)
@@ -648,6 +704,7 @@ def repair_block_interface(state: State) -> dict:
     affected = changed | {block.id}
     for key in affected:
         item = dict(records.get(key, {}))
+        item.pop("redraw_ports", None)
         used = item.get("drawing_attempt", 0)
         item["drawing_revision_start"] = max(item.get("drawing_revision_start", 0), used - state["max_schematic_rounds"] + 1)
         item["drawing_findings"] = [f"共享接口已修订 · {issue.reason}"]

@@ -225,6 +225,125 @@ class SchematicFirstTests(unittest.TestCase):
                 for name in nets:
                     self.assertIn(f'"{name}"', sheet)
 
+    def test_repeated_gain_sheet_rejects_empty_stubs_and_accepts_evidenced_template_change(self):
+        # Synthetic two-pin fixture; does not assign an ADG1412 pin or establish the user's topology.
+        fixed = [f"G{g}{i}" for g in "AB" for i in range(1, 5)]
+        missing = sorted(set(fixed) - {"GA1", "GB1"})
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "reports").mkdir()
+            project = stage_schematic_project("demo", output, None)
+            library = workflow.Library(output, None)
+            materials = MaterialLibrary(output, library)
+            part = ImportedPart("C1", "fixture", "lcsc_C1:pair", "lcsc_C1:item", sexp.parse(
+                '(symbol "pair" (symbol "pair_0_1" (pin passive line (at -5.08 0 0) (length 2.54) '
+                '(name "A") (number "1")) (pin passive line (at 5.08 0 180) (length 2.54) '
+                '(name "B") (number "2"))))'), output / "fixture.kicad_sym", output / "fixture.kicad_mod", Counter())
+            materials.parts["C1"] = part
+            materials.register(part)
+            plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
+                dict(id=key, title=key, scope="fixture", shared=fixed, copies=n, channels_per_copy=1, first_channel=1)
+                for key, n in (("fixture_control", 1), ("gain_switch", 4))
+            ]})
+            def draft(names):
+                placements, nets = [], []
+                for i in range(len(names)//2):
+                    ref = f"U{i+1}"
+                    placements.append(dict(ref=ref, part="C1", value="fixture", x=50+25*i, y=65, rotation=0))
+                    for j in range(2):
+                        nets.append(dict(name=names[2*i+j], shared=True, pins=[[ref, str(j+1)]]))
+                return CompactDrawing.model_validate(dict(placements=placements,nets=nets,no_connects=[]))
+            snapshot, refs = commit_block(project, project.snapshot(), plan, plan.blocks[0], draft(fixed), materials)
+            peer = output / next(iter(refs))
+            original = peer.read_bytes()
+            state = {"inputs": workflow.RunInputs("demo", output, task="fixture", autonomy=3, schematic_only=True),
+                     "block_plan": plan.model_dump(mode="json"), "block_queue": ["gain_switch"],
+                     "max_schematic_rounds": 2, "artifacts": {}, "snapshot": snapshot, "schematic_project": project,
+                     "block_records": {"gain_switch": {"codes": ["C1"]}, "fixture_control": {"codes": ["C1"],
+                         "sheets": list(refs), "references": refs}}, "library": library, "materials": materials,
+                     "agent_backends": {"schematic_design": QoderCLI(("fake",), None)},
+                     "schematic_design": {"materials": {"C1": {"mpn": "fixture"}}}}
+            stubs = "Add pass-through interface global label stubs with nothing else attached."
+            def draw(_backend, context, _folder, _dest, attempt):
+                if attempt == 2:
+                    self.assertNotIn(stubs, str(context))
+                    self.assertEqual(context["block"]["shared"], ["GA{copy}", "GB{copy}"])
+                return BlockReply(drawing=draft(["GA1", "GB1"] if attempt == 1 else ["GA{copy}", "GB{copy}"]),
+                                  missing_materials=[], summary="fixture")
+            def repair(_backend, context, _folder, _dest, attempt):
+                self.assertEqual(context["endpoint_review"]["required_on_every_copy"], missing)
+                self.assertEqual(context["endpoint_review"]["owners"]["GA2"], [
+                    {"block": "fixture_control", "copy": 1},
+                    *[{"block": "gain_switch", "copy": n} for n in range(1, 5)]])
+                self.assertFalse(list(output.rglob("gain_switch-*.kicad_sch")))
+                if attempt == 1:
+                    return InterfaceRepairReply.model_validate({"repair": {"kind":"redraw","drawing_feedback":stubs}}).repair
+                self.assertIn("shared_endpoints", context["findings"][0])
+                return InterfaceRepair(kind="change_plan", interface="fixture per copy", decisions=[], blocks=[
+                    dict(id="gain_switch", scope="one fixture pair per copy", shared=["GA{copy}", "GB{copy}"],
+                         missing_materials=[])])
+            def review_schematic(_):
+                return {"status": "passed"}
+            with (patch.object(workflow, "draw_block", side_effect=draw) as drawer,
+                  patch.object(workflow, "revise_interface", side_effect=repair) as fixer,
+                  patch.object(workflow, "review_schematic", review_schematic)):
+                result = workflow.build_workflow("draw_function_block").invoke(state)
+            self.assertEqual(result["status"], "passed", result.get("reason"))
+            self.assertEqual((drawer.call_count, fixer.call_count), (2, 2))
+            self.assertEqual(peer.read_bytes(), original)
+            for n in range(1, 5):
+                page = sexp.read(output / f"blocks/gain_switch-{n:02}.kicad_sch")
+                self.assertEqual({tag[1] for tag in sexp.children(page, "global_label")}, {f"GA{n}", f"GB{n}"})
+                self.assertEqual(len(sexp.children(page, "wire")), 2)
+
+    def test_witnessed_fixed_net_redraw_ignores_freeform_stubs_and_does_not_replay_same_witness(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "reports").mkdir()
+            plan = BlockPlan.model_validate({"interface": "common rail fixture", "decisions": [], "blocks": [
+                dict(id="bank", title="bank", scope="common fixed net", shared=["COMMON"], copies=2,
+                     channels_per_copy=1, first_channel=1)]}).model_dump(mode="json")
+            mismatch = {"missing":["COMMON"], "draft_parts":{"U1":"C1"}, "draft_units":{"U1":[1]},
+                        "draft_nets": [], "no_connects":[["U1","1"]]}
+            state = {"inputs": workflow.RunInputs("demo", output, task="fixture", autonomy=3), "block_plan": plan,
+                     "block_queue":["bank"], "max_schematic_rounds":3, "materials":MagicMock(),
+                     "block_records":{"bank":{"codes":["C1"],"draft_mismatch":mismatch, "drawing_attempt":1,
+                         "interface_issue":{"reason":"fixture","networks":["COMMON"]}}},
+                     "agent_backends":{"schematic_design":QoderCLI(("fake",),None)},
+                     "schematic_design":{"materials":{"C1":{"mpn":"fixture"}}}}
+            reply = InterfaceRepairReply.model_validate({"repair":{"kind":"redraw","drawing_feedback":"add fake stubs",
+                "shared_endpoints":[{"net":"COMMON","ref":"U1","pin":"1"}]}}).repair
+            with (patch.object(workflow, "block_library",return_value={"C1":{"pins":[{"number":"1","unit":1}]}}),
+                  patch.object(workflow, "revise_interface",return_value=reply)):
+                accepted = workflow.repair_block_interface(state)
+                record = accepted["block_records"]["bank"]
+                self.assertEqual(accepted["block_action"], "drawing")
+                self.assertEqual(record["redraw_ports"], [["COMMON","U1","1"]])
+                self.assertNotIn("fake stubs", record["drawing_findings"][0])
+                self.assertIn("U1.1", record["drawing_findings"][0])
+                record["draft_mismatch"] = mismatch
+                retried = workflow.repair_block_interface({**state, **accepted})
+            self.assertEqual(retried["block_action"], "interface")
+            self.assertIn("不能原样重放", retried["block_records"]["bank"]["interface_findings"][0])
+            self.assertNotIn("block_plan", retried)
+
+    def test_repeated_shared_controls_require_distinct_real_available_pins(self):
+        review = {"required_on_every_copy": ["G1", "G2"]}
+        mismatch = {"draft_parts": {"U1":"C1"}, "draft_nets": [{"name":"OTHER","pins":[["U1","3"]]}]}
+        library = {"C1":{"pins":[{"number":str(n)} for n in (1,2,3)]}}
+        def reply(ports):
+            return InterfaceRepairReply.model_validate({"repair":{"kind":"redraw","drawing_feedback":"fix",
+                "shared_endpoints":[dict(net=net,ref=ref,pin=pin) for net,ref,pin in ports]}}).repair
+        good = [["G1","U1","1"],["G2","U1","2"]]
+        self.assertEqual(workflow.checked_redraw_ports(reply(good),review,mismatch,library), good)
+        for bad in ([], [good[0]], [good[0], ["G2","U1","1"]], [good[0], ["G2","U1","99"]],
+                    [good[0], ["G2","U1","3"]], [good[0], ["G2","U9","2"]]):
+            with self.subTest(bad=bad), self.assertRaises(DesignError):
+                workflow.checked_redraw_ports(reply(bad),review,mismatch,library)
+        with self.assertRaises(ValidationError):
+            CompactDrawing.model_validate(dict(placements=[dict(ref="U1",part="C1",value="fixture",x=50,y=65,
+                rotation=0)], nets=[dict(name="G1",shared=True,pins=[])], no_connects=[]))
+
     def test_gain_switch_fifth_round_redraw_keeps_accepted_interface_and_decisions(self):
         feedback = "Redraw only the reported fixture net; verify its physical endpoints."
         canonical = {"repair": {"kind": "redraw", "drawing_feedback": feedback}}
@@ -279,7 +398,7 @@ class SchematicFirstTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
                 InterfaceRepairReply.model_validate(invalid)
         schema = InterfaceRepairReply.model_json_schema()["$defs"]["RedrawOnly"]
-        self.assertEqual(set(schema["properties"]), {"kind", "drawing_feedback"})
+        self.assertEqual(set(schema["properties"]), {"kind", "drawing_feedback", "shared_endpoints"})
         self.assertFalse(schema["additionalProperties"])
 
     def test_missing_adc_template_net_returns_to_agent_and_revalidates_both_copies(self):

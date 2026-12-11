@@ -135,9 +135,16 @@ class InterfaceBlockEdit(DrawingRecord):
     missing_materials: list[Text]
 
 
+class SharedEndpoint(DrawingRecord):
+    net: Text
+    ref: Text
+    pin: Text
+
+
 class RedrawOnly(DrawingRecord):
     kind: Literal["redraw"]
     drawing_feedback: Text
+    shared_endpoints: list[SharedEndpoint] = Field(default_factory=list)
 
 
 class InterfaceRepair(DrawingRecord):
@@ -362,6 +369,12 @@ def revise_interface(backend: AgentBackend, context: dict, folder: Path, output:
 If draft_mismatch is supplied, compare the planned and actually drawn nets, peer owners, and physical pins.
 If the contract is correct and there is a draft_mismatch, return only
 {"repair":{"kind":"redraw","drawing_feedback":"specific local correction using verified pins"}}.
+When endpoint_review is present, each fixed missing template name is required on EVERY copy. Supply
+shared_endpoints with one electronically justified {net, ref, pin} per listed name only if the same real
+placed template pin implements that connection on every copy. No bare wire, pass-through global label,
+dummy component, or invented pin counts. If the wiring differs by copy, propose an evidenced change_plan
+using the correct templates and peers rather than drawing all per-copy controls on one sheet. A shared net
+may legitimately connect repeated copies. Ownership alone is not evidence of the intended wiring.
 Do not return blocks, interface, decisions, or base for redraw. The software retains the accepted plan. Do not drop a required net just to pass
 the check, invent a physical pin, or claim a correct connection without verifying it.
 If the contract is contradicted by physical evidence, use repair.kind="change_plan" and edit the scope and
