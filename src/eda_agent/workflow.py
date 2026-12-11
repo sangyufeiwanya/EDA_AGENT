@@ -19,7 +19,7 @@ from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
-from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair,
+from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair, InterfaceRepairReply, RedrawOnly,
                                acquisition_findings, block_library, commit_block, concrete_net, draw_block, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_preview import render_and_inspect
@@ -586,13 +586,11 @@ def repair_block_interface(state: State) -> dict:
         reply = revise_interface(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
         record["last_interface_proposal"] = reply.model_dump(mode="json")
         record.pop("rejected_candidate", None)
-        if reply.drawing_feedback:
-            if reply.base != "accepted_plan":
-                raise DesignError("仅重绘必须使用已接受的计划")
+        if isinstance(reply, RedrawOnly):
             if not record.get("draft_mismatch"):
                 raise DesignError("没有绘图校验记录，不能把物料或接口冲突改为仅重绘")
-            if reply.interface != plan.interface or reply.decisions != plan.decisions:
-                raise DesignError("仅重绘不得修改共享接口或设计决策")
+            # This branch has no plan-changing fields. No textual equality check
+            # and no path to apply echoed interface prose or design decisions.
             feedback = f"{issue.reason} · 接口保留，重绘要求：{reply.drawing_feedback}"
             record["interface_findings"] = []
             record.pop("last_interface_proposal", None)
@@ -606,7 +604,10 @@ def repair_block_interface(state: State) -> dict:
         if reply.base == "rejected_candidate":
             if not rejected:
                 raise DesignError("没有本轮接口冲突对应的被拒方案，请从 accepted_plan 提交完整修订")
-            prior = InterfaceRepair.model_validate(rejected["proposal"])
+            raw = rejected["proposal"]
+            prior = InterfaceRepairReply.model_validate({"repair": raw} if "kind" in raw else raw).repair
+            if not isinstance(prior, InterfaceRepair):
+                raise DesignError("被拒候选必须是接口变更，而非重绘意见")
             edits = {**{item.id: item for item in prior.blocks}, **edits}
         proposed = plan.model_dump(mode="json")
         for item in proposed["blocks"]:

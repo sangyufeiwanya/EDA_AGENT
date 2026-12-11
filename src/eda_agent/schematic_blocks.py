@@ -135,18 +135,41 @@ class InterfaceBlockEdit(DrawingRecord):
     missing_materials: list[Text]
 
 
+class RedrawOnly(DrawingRecord):
+    kind: Literal["redraw"]
+    drawing_feedback: Text
+
+
 class InterfaceRepair(DrawingRecord):
-    blocks: list[InterfaceBlockEdit]
+    kind: Literal["change_plan"]
+    blocks: list[InterfaceBlockEdit] = Field(min_length=1)
     interface: Text
     decisions: list[DesignDecision]
-    drawing_feedback: Text | None = None
     base: Literal["accepted_plan", "rejected_candidate"] = "accepted_plan"
 
-    @model_validator(mode="after")
-    def one_repair_target(self) -> "InterfaceRepair":
-        if bool(self.blocks) == bool(self.drawing_feedback and self.drawing_feedback.strip()):
-            raise ValueError("return either block edits or drawing_feedback for the unchanged contract")
-        return self
+
+class InterfaceRepairReply(DrawingRecord):
+    # The root is an object for structured-output backends. The branches are
+    # disjoint by kind and forbid extra fields; only one can express plan edits.
+    repair: RedrawOnly | InterfaceRepair
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_flat_reply(cls, value):
+        if not isinstance(value, dict) or "repair" in value or "blocks" not in value:
+            return value
+        allowed = {"blocks", "base", "interface", "decisions", "drawing_feedback"}
+        if value.keys() - allowed:
+            return value
+        if value["blocks"] == [] and value.get("drawing_feedback") is not None:
+            if value.get("base", "accepted_plan") != "accepted_plan":
+                raise ValueError("a redraw cannot use a rejected candidate")
+            # Legacy schema required informational echoes even on redraw. Never
+            # pass either field into the redraw instruction or the plan updater.
+            return {"repair": {"kind": "redraw", "drawing_feedback": value["drawing_feedback"]}}
+        if value.get("drawing_feedback") is None:
+            return {"repair": {"kind": "change_plan", **{k: v for k, v in value.items() if k != "drawing_feedback"}}}
+        raise ValueError("block edits and drawing_feedback cannot be combined")
 
 
 class BlockInterfaceMismatch(DesignError):
@@ -332,15 +355,16 @@ repair across the affected blocks. Return the current draft if one is available,
     )
 
 
-def revise_interface(backend: AgentBackend, context: dict, folder: Path, output: Path, attempt: int) -> InterfaceRepair:
+def revise_interface(backend: AgentBackend, context: dict, folder: Path, output: Path, attempt: int) -> RedrawOnly | InterfaceRepair:
     return block_call(
-        backend, context, InterfaceRepair, folder, output, f"interface-{attempt:02d}",
+        backend, context, InterfaceRepairReply, folder, output, f"interface-{attempt:02d}",
         """Resolve the reported interface conflict using the verified physical pins and the user's task.
 If draft_mismatch is supplied, compare the planned and actually drawn nets, peer owners, and physical pins.
-If the existing contract is correct, return blocks=[] and a specific drawing_feedback instruction to fix the
-draft with verified pins. Preserve interface and decisions in this case. Do not drop a required net just to pass
+If the contract is correct and there is a draft_mismatch, return only
+{"repair":{"kind":"redraw","drawing_feedback":"specific local correction using verified pins"}}.
+Do not return blocks, interface, decisions, or base for redraw. The software retains the accepted plan. Do not drop a required net just to pass
 the check, invent a physical pin, or claim a correct connection without verifying it.
-If the contract is contradicted by the physical evidence, set drawing_feedback=null and edit the scope and
+If the contract is contradicted by physical evidence, use repair.kind="change_plan" and edit the scope and
 shared networks of only the affected existing blocks. Update both endpoints of each changed interface. Return the complete shared list for each edited block, with {copy} and {chN} on repeated sheets.
 Keep block IDs, page order, copy counts, and the rest of the design intact. Saved affected sheets will be
 redrawn in place after the change is validated. Use missing_materials only for parts requiring new verification.
@@ -350,9 +374,9 @@ compare the accepted and candidate sheet owners. Distinguish an accidentally rem
 new net missing its real peer. Do not add an arbitrary peer or delete a required signal to satisfy the check.
 With base="rejected_candidate" amend only the edited blocks that need correction; all other candidate edits
 will be retained. Each returned block still replaces that block's complete shared list. With base="accepted_plan"
-start over and include EVERY required block edit. Always return the complete intended interface and decisions.
-Return JSON only.""",
-    )
+start over and include EVERY required block edit. Only for change_plan return the complete intended interface
+and decisions; never include drawing_feedback in that branch. Return JSON only.""",
+    ).repair
 
 
 def block_library(materials: MaterialLibrary, codes: list[str]) -> dict:

@@ -16,7 +16,7 @@ from eda_agent.board import verify_source_connectivity
 from eda_agent.materials import ImportedPart, MaterialLibrary
 from eda_agent.schematic import blank_schematic
 from eda_agent.schematic_ai import EditResponse, PartCandidate, PartEvidence, SheetTextEdit, draft_schematic, resolve_lcsc_datasheet
-from eda_agent.schematic_blocks import BlockPlan, BlockReply, InterfaceRepair, MaterialReply, commit_block, concrete_net, plan_blocks
+from eda_agent.schematic_blocks import BlockPlan, BlockReply, InterfaceRepair, InterfaceRepairReply, MaterialReply, commit_block, concrete_net, plan_blocks
 from eda_agent.schematic_drawing import CompactDrawing, render_drawing
 from eda_agent.schematic_preview import PreviewFinding, PreviewPage, PreviewResult
 from eda_agent.schematic_project import stage_schematic_project
@@ -117,7 +117,7 @@ class SchematicFirstTests(unittest.TestCase):
                 if attempt == 2:
                     self.assertIn("unmatched", context["findings"][0])
                 keys = ("load",) if attempt == 1 else ("source", "load")
-                return InterfaceRepair(interface="DATA", decisions=[], blocks=[
+                return InterfaceRepair(kind="change_plan", interface="DATA", decisions=[], blocks=[
                     dict(id=key, scope=f"{key} DATA", shared=["DATA"], missing_materials=[]) for key in keys
                 ])
 
@@ -192,7 +192,7 @@ class SchematicFirstTests(unittest.TestCase):
                     self.assertEqual(candidate["proposal"]["blocks"][0]["id"], "gain_switch")
                     self.assertEqual(candidate["unmatched_nets"], {n: {"accepted_owners": [],
                                      "candidate_owners": [{"block": "gain_switch", "copy": 1}]} for n in nets})
-                return InterfaceRepair(interface="fixture", decisions=[],
+                return InterfaceRepair(kind="change_plan", interface="fixture", decisions=[],
                     base="rejected_candidate" if attempt == 2 and continue_rejected else "accepted_plan",
                     blocks=[dict(id=key, scope=key, shared=nets, missing_materials=[])])
 
@@ -224,6 +224,63 @@ class SchematicFirstTests(unittest.TestCase):
                 sheet = (output / "blocks" / f"{key}-01.kicad_sch").read_text()
                 for name in nets:
                     self.assertIn(f'"{name}"', sheet)
+
+    def test_gain_switch_fifth_round_redraw_keeps_accepted_interface_and_decisions(self):
+        feedback = "Redraw only the reported fixture net; verify its physical endpoints."
+        canonical = {"repair": {"kind": "redraw", "drawing_feedback": feedback}}
+        legacy = {"blocks": [], "base": "accepted_plan", "drawing_feedback": feedback,
+                  "interface": "changed echo", "decisions": [{"decision": "changed decision", "basis": "echo",
+                                                               "verification": "not authoritative"}]}
+        for raw in (canonical, legacy):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as folder:
+                output = Path(folder)
+                (output / "reports").mkdir()
+                plan = BlockPlan.model_validate({"interface": "accepted contract", "decisions": [
+                    {"decision": "original", "basis": "fixture", "verification": "check original"}], "blocks": [
+                    dict(id="gain_switch", title="gain", scope="fixture", shared=[], copies=1,
+                         channels_per_copy=1, first_channel=1)]}).model_dump(mode="json")
+                state = {"inputs": workflow.RunInputs("demo", output, task="fixture", autonomy=3),
+                         "block_plan": plan, "block_queue": ["gain_switch"], "max_schematic_rounds": 5,
+                         "block_records": {"gain_switch": {"codes": [], "interface_attempt": 4, "drawing_attempt": 1,
+                             "draft_mismatch": {"missing": ["fixture"]},
+                             "interface_issue": {"reason": "fixture mismatch", "networks": ["fixture"]}}},
+                         "agent_backends": {"schematic_design": QoderCLI(("mock",), None)},
+                         "materials": MagicMock(), "schematic_design": {"materials": {}}}
+
+                def respond(_backend, _prompt, response_type, **options):
+                    self.assertIs(response_type, InterfaceRepairReply)
+                    return response_type.model_validate_json(json.dumps(raw))
+
+                def draw_function_block(state):
+                    self.assertEqual(state["block_plan"], plan)
+                    findings = state["block_records"]["gain_switch"]["drawing_findings"]
+                    self.assertIn(feedback, findings[0])
+                    self.assertNotIn("changed echo", findings[0])
+                    self.assertNotIn("changed decision", findings[0])
+                    return {"status": "failed", "reason": "test stopped at the redraw boundary"}
+
+                with (patch("eda_agent.schematic_blocks.run_structured", side_effect=respond) as agent,
+                      patch.object(workflow, "draw_function_block", draw_function_block)):
+                    result = workflow.build_workflow("repair_block_interface").invoke(state)
+                self.assertEqual(result["reason"], "test stopped at the redraw boundary")
+                self.assertEqual(result["block_records"]["gain_switch"]["interface_attempt"], 5)
+                self.assertEqual(result["block_plan"], plan)
+                self.assertEqual(agent.call_count, 1)
+
+    def test_repair_schema_disallows_mixed_or_ambiguous_authority(self):
+        edit = dict(id="gain_switch", scope="fixture", shared=[], missing_materials=[])
+        plan = dict(kind="change_plan", interface="contract", decisions=[], blocks=[edit])
+        redraw = dict(kind="redraw", drawing_feedback="fix only the drawing")
+        self.assertEqual(InterfaceRepairReply.model_validate({"repair": plan}).repair.blocks[0].id, "gain_switch")
+        for invalid in ({"repair": {**redraw, "blocks": [edit]}}, {"repair": {**redraw, "decisions": []}},
+                        {"repair": {**plan, "drawing_feedback": "also redraw"}}, {"repair": {**plan, "blocks": []}},
+                        {"blocks": [edit], "drawing_feedback": "also redraw", "interface": "contract", "decisions": []},
+                        {"blocks": [], "drawing_feedback": "redraw", "base": "rejected_candidate"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                InterfaceRepairReply.model_validate(invalid)
+        schema = InterfaceRepairReply.model_json_schema()["$defs"]["RedrawOnly"]
+        self.assertEqual(set(schema["properties"]), {"kind", "drawing_feedback"})
+        self.assertFalse(schema["additionalProperties"])
 
     def test_missing_adc_template_net_returns_to_agent_and_revalidates_both_copies(self):
         self._run_missing_adc_template(always_wrong=False)
@@ -287,8 +344,12 @@ class SchematicFirstTests(unittest.TestCase):
                 self.assertEqual(context["draft_mismatch"]["owners"],
                                  {name: ["adc_bank", "mcu"] for name in ("ADC1_DIN","ADC2_DIN")})
                 self.assertEqual(peer.read_bytes(), original)
-                return InterfaceRepair(blocks=[], interface="fixture", decisions=[],
-                                       drawing_feedback="Use verified pin 1 on R1 for the declared fixture net.")
+                return InterfaceRepairReply.model_validate({
+                    "blocks": [], "interface": "A rewritten echo which must not change the accepted contract",
+                    "decisions": [{"decision": "A non-authoritative design change", "basis": "alternate wording",
+                                   "verification": "never apply this echo"}],
+                    "drawing_feedback": "Use verified pin 1 on R1 for the declared fixture net.",
+                }).repair
 
             def review_schematic(_state):
                 return {"status": "passed"}
