@@ -126,6 +126,13 @@ def direct_reference(original):
     return _change(drawing, raw_cap, REF_CAP, "4.7uF")
 
 
+def confirm_saved_interface(block, drawing):
+    # A saved template can retain historical retry diagnostics. The current accepted
+    # plan plus native partition export, not the presence of narrative, determines scope.
+    shared = {n.name for n in drawing.nets if n.shared}
+    require(shared == set(block.shared), "已保存的依赖页当前接口仍与接受的模板计划不一致")
+
+
 def bind(state, binding, plan, rail_block, protected):
     rows = state["block_records"]
     by_id = {block.id: block for block in plan.blocks}
@@ -142,12 +149,13 @@ def bind(state, binding, plan, rail_block, protected):
         require(row["status"] == "saved" and row["drawing_digest"] == digest
                 and not any(row.get(k) for k in ("pending_branch_findings", "pending_design_findings",
                     "rail_revision", "design_revision", "pending_materials", "pending_strap_repair",
-                    "pending_usage_redraw", "interface_issue", "feedback_guard", "spi_clock_guard",
+                    "pending_usage_redraw", "feedback_guard", "spi_clock_guard",
                     "material_accessories", "awaiting_drawing_materials")),
                 "候选依赖页已有未决约束或摘要已改变")
         drawing = accepted_drawing(state["inputs"].output, by_id[key], row)
         require(drawing is not None and drawing_digest(drawing) == digest,
                 "候选依赖页旧回执不一致")
+        confirm_saved_interface(by_id[key], drawing)
         result.append(drawing)
     adjusted, contacts = frontend_margin(result[0])
     bypass, cap = adc_reference(result[1])

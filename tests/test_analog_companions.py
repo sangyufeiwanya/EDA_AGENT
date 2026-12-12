@@ -1,5 +1,6 @@
 """Exercise gain changes by connectivity instead of replacing same-code devices."""
 
+from types import SimpleNamespace
 import unittest
 from eda_agent import analog_companions as c
 from eda_agent.schematic_drawing import CompactDrawing
@@ -37,3 +38,12 @@ class AnalogueCompanionTests(unittest.TestCase):
         original.nets[1].shared = True
         with self.assertRaises(DesignError):
             c.adc_reference(original)
+
+
+    def test_interface_revalidated_from_current_template_not_historical_attempt(self):
+        b = SimpleNamespace(shared=["ADC{copy}_CS"])
+        d = drawing({"U1": c.ADC}, {"ADC{copy}_CS": "U1.23"}, shared=("ADC{copy}_CS",))
+        c.confirm_saved_interface(b, d)
+        d.nets[0].name = "ADC1_CS"
+        with self.assertRaises(DesignError):
+            c.confirm_saved_interface(b, d)

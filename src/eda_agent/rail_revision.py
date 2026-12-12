@@ -235,6 +235,11 @@ def _review(state, item, candidate, issue, audit, folder, *, review_cwd):
     prior = {"negative_rail": issue["reason"]}
     for field in ("requested", "materials_findings", "drawing_findings"):
         prior.update({f"{field}.{i}": value for i, value in enumerate(row.get(field) or [], 1)})
+    if binding := item.analog_companions:
+        for owner in (binding.frontend, binding.adc):
+            for field in ("requested", "materials_findings", "drawing_findings"):
+                prior.update({f"{owner}.{field}.{i}": text
+                              for i, text in enumerate(state["block_records"][owner].get(field) or [], 1)})
     used = sorted({p.part for p in item.drawing.placements})
     data = {"task": state["inputs"].task, "prior_findings": prior, "drawing": item.drawing.model_dump(mode="json"),
             "library_pins": block_library(candidate["materials"], used), "prototype": audit["calculation"],
@@ -262,7 +267,10 @@ dual-inductor topology, polarity, NFB, actual physical pins, both steady-state c
 startup waveform with SHDN RC. Low load, input ramp, soft-stop/restart and damping require board tests;
 do not claim scopes or waveforms were measured. Check actual same-switch rail voltage including margins,
 the 16 changed TIA feedback and unchanged PGA resistors, both ADS8588S REFSEL/REFIO and isolated 4 V
-per-chip REF CAP networks. Reference is driven by REF5025, not paralleled outputs. Review exact
+per-chip REF CAP networks. Check TI SBAS642A section 8.3.8: short 44 to 45 within each individual
+ADC, never short the two devices' independently driven local REFCAP networks. REF5025 is a single
+shared driver, not paralleled outputs. An old material description of another sheet is not the
+current pin assignment; use the final part values and verified contact table. Review exact
 component ratings, independent uncertainty and expected margins; reject real topology, DC, current,
 source or reference deficiencies. Reject invalid manufacturer citations. Distinguish untested bench
 acceptance from defensible schematic margins. Give all verdicts and every prior finding exactly once.
@@ -425,6 +433,8 @@ def _stage_verified(state, item, audit, folder, plan, block, issue, regulator, b
         # Geometry is staged privately; the backend must resolve its durable
         # schema, response and event log under the actual child run directory.
         _review(state, item, candidate, issue, audit, folder, review_cwd=review_cwd)
+        for key in (companions or {}):
+            records[key].update(requested=[], materials_findings=[], drawing_findings=[])
         row.pop("pending_rail_revision", None)
         row.pop("pending_branch_findings", None)
         row.update(status="saved", rail_revision_attempt=audit["attempt"],
