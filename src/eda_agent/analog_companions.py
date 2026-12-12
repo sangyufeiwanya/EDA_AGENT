@@ -232,3 +232,63 @@ def warning_witnesses(candidate, item, evidence):
         # combinations on the device or capacitor inherit these witnesses.
         pairs.update(frozenset((ids[adc, a], ids[cap, c])) for a, c in (("35", "2"), ("42", "1")))
     return profiled, pairs
+
+
+# Intrinsic manufacturer evidence only. The accepted catalogue and prior prose
+# stay archived; no earlier board's node names are presented as pin properties.
+INTRINSIC_REVIEW = {
+    "C116808": ("1210B106K500NT", "10 µF ±10%, 50 V X7R 1210, Fenghua",
+        "https://datasheet.lcsc.com/datasheet/pdf/09fe2daf22580a99fa7fea93ccb20fb7.pdf?productCode=C116808"),
+    "C14663": ("CC0603KRX7R9BB104", "100 nF ±10%, 50 V X7R 0603, Yageo",
+        "https://datasheet.lcsc.com/datasheet/pdf/23ccee80ee542e7cf156a772bb589942.pdf?productCode=C14663"),
+    "C98220": ("RC0603FR-0710KL", "10 kΩ ±1%, 0.1 W 0603 thick film, Yageo",
+        "https://datasheet.lcsc.com/datasheet/pdf/b426be3ce22c6de3e0c3a2248e49159e.pdf?productCode=C98220"),
+    "C559769": ("CC0603KRX7R9BB105", "1 µF ±10%, 50 V X7R 0603, Yageo",
+        "https://www.yageo.com/upload/media/product/products/datasheet/mlcc/UPY-GPHC_X7R_6.3V-to-50V_18.pdf"),
+    MUX: ("74HCT4051PW-Q100118", "Nexperia 74HCT4051-Q100; pin 9 S2, 12 Y3, 13 Y0, 14 Y1, 15 Y2",
+        "https://assets.nexperia.com/documents/data-sheet/74HC_HCT4051_Q100.pdf"),
+    TIA: ("OPA2192IDR", "TI OPA2192; 25°C input bias 5 pA typical, 20 pA maximum under datasheet conditions",
+        "https://www.ti.com/lit/ds/symlink/opa2192.pdf#page=8"),
+    REFERENCE: ("REF5025AIDR", "TI REF50xxAI standard grade: 2.5 V, initial accuracy ±0.1% max, drift 8 ppm/°C max",
+        "https://www.ti.com/lit/ds/symlink/ref50.pdf#page=7"),
+}
+
+
+def review_materials(candidate, item, xml):
+    """Supply source-backed role facts and the complete final pins on their exact copies."""
+    from .board import load_netlist_xml
+
+    doc = load_netlist_xml(xml)
+    codes = {p.get("ref"): p.findtext("./fields/field[@name='LCSC Part']") for p in doc.findall("./components/comp")}
+    pins = {(n.get("ref"), n.get("pin")): net.get("name")
+            for net in doc.findall("./nets/net") for n in net.findall("node")}
+    rows = candidate["block_records"]
+    results = {}
+    for key in (item.block, item.analog_companions.adc, item.analog_companions.frontend):
+        entries = {}
+        for sheet, refs in rows[key]["references"].items():
+            devices = {}
+            for physical in refs.values():
+                code = codes.get(physical)
+                if code not in INTRINSIC_REVIEW:
+                    continue
+                mpn, ratings, source = INTRINSIC_REVIEW[code]
+                part = candidate["materials"].parts[code]
+                require(part.matches_mpn(mpn), f"{physical} 器件身份不同，不能沿用厂家证据")
+                if code in {MUX, TIA}:
+                    # Exact relevant signal contacts, not every capacitor on every repeated sheet.
+                    relevant = ({"3", "9", "10", "11", "12", "13", "14", "15", "16", "7"} if code == MUX
+                                else {"1", "2", "4", "6", "7", "8"})
+                else:
+                    relevant = {p for r, p in pins if r == physical}
+                contacts = {p: pins[physical, p] for p in sorted(relevant) if (physical, p) in pins}
+                devices[physical] = {"lcsc_part": code, "mpn": mpn, "manufacturer_spec": ratings,
+                                     "datasheet_url": source, "actual_pin_nets": contacts}
+                if code == MUX:
+                    require(contacts.get("9") == "GND" and contacts.get("12") and contacts.get("12") == contacts.get("13"),
+                            f"{physical} 的第四档不是和 Y0 同接的真实回退档")
+                    devices[physical]["selector_11"] = "S2=0; Y3 and Y0 are physically the same gain path."
+            if devices:
+                entries[sheet] = devices
+        results[key] = entries
+    return results

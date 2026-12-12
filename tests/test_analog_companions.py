@@ -1,5 +1,6 @@
 """Exercise gain changes by connectivity instead of replacing same-code devices."""
 
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from pathlib import Path
 import unittest
@@ -70,3 +71,33 @@ class AnalogueCompanionTests(unittest.TestCase):
         self.assertEqual(pairs, {frozenset(pair) for pair in [
             ("U10-35","C9-2"), ("U10-42","C9-1"), ("U20-35","C10-2"), ("U20-42","C10-1")]})
         self.assertNotIn(frozenset(("U10-42","C10-1")), pairs)
+
+
+    def test_prior_catalog_sentence_is_not_current_pga_or_cap_usage(self):
+        with TemporaryDirectory() as root:
+            f = Path(root)/"candidate.xml"
+            def fixture(y3):
+                f.write_text("""<export><components>
+                   <comp ref="U5"><fields><field name="LCSC Part">C3656802</field></fields></comp>
+                   <comp ref="C9"><fields><field name="LCSC Part">C116808</field></fields></comp>
+                   </components><nets><net name="GND"><node ref="U5" pin="9"/><node ref="C9" pin="2"/></net>
+                   <net name="REF25"><node ref="C9" pin="1"/></net>
+                   <net name="TAP1"><node ref="U5" pin="13"/>""" + ("""<node ref="U5" pin="12"/>""" if y3 else "") +
+                   """</net></nets></export>""", encoding="utf-8")
+            state = {
+                "block_records": {"s": {"references": {}},
+                                  "a": {"references": {"adc-1": {"C4": "C9"}}},
+                                  "f": {"references": {"pga-1": {"U5": "U5"}}}},
+                "materials": SimpleNamespace(parts={n: SimpleNamespace(matches_mpn=lambda mpn: bool(mpn))
+                                                   for n in ("C116808", c.MUX)}),
+                "schematic_design": {"materials": {"C116808": {"pin_mapping": "Pad 1 to VIN_24V"}}},
+            }
+            role = SimpleNamespace(block="s", analog_companions=SimpleNamespace(adc="a", frontend="f"))
+            fixture(True)
+            values = c.review_materials(state, role, f)
+            self.assertEqual(values["a"]["adc-1"]["C9"]["actual_pin_nets"], {"1": "REF25", "2": "GND"})
+            self.assertIn("physically the same", values["f"]["pga-1"]["U5"]["selector_11"])
+            self.assertIn("VIN_24V", state["schematic_design"]["materials"]["C116808"]["pin_mapping"])
+            fixture(False)
+            with self.assertRaises(DesignError):
+                c.review_materials(state, role, f)

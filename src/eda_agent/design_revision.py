@@ -671,6 +671,8 @@ def _apply(state, item, audit, folder):
                 "drawing", "library_pins", "part_evidence", "project_usage", "switch_pin_review", "flag_evidence")}
             if "companion_evidence" in rail_audit:
                 audit["coupled_branch"]["companion_evidence"] = rail_audit["companion_evidence"]
+                audit["coupled_branch"]["current_companion_part_evidence"] = rail_audit["companion_material_evidence"]
+                audit["coupled_branch"]["manufacturer_figure_witness"] = rail_audit["startup_figure"]
             audit["owner_evidence"] = material_usage.owner_evidence(candidate, issue["owners"])
             companion_owners = {key: SimpleNamespace(drawing=CompactDrawing.model_validate(drawing))
                                 for key, drawing in rail_audit.get("companion_drawings", {}).items()}

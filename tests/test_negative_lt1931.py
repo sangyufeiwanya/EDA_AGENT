@@ -114,6 +114,13 @@ class LT1931Tests(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(DesignError):
                 p.compare(self.old, after, "U3")
 
+    def test_startup_schematic_witness_distinguishes_css_and_output_cap_return(self):
+        proof = p.startup_figure()
+        self.assertTrue(proof["document"].endswith("#page=7"))
+        self.assertEqual(proof["figure_endpoints"]["CSS"], ["SHDN", "VOUT (negative output)"])
+        self.assertEqual(proof["figure_endpoints"]["C3"], ["VOUT (negative output)", "GND"])
+        self.assertNotIn("GND", proof["figure_endpoints"]["CSS"])
+
     def test_datasheet_bias_and_scope(self):
         calc = p.envelope()
         self.assertEqual(calc["profile"], "lt1931-4v")

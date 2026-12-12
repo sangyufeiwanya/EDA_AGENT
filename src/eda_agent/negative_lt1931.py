@@ -174,6 +174,24 @@ def verify_export(xml, refs, drawing, regulator, references):
     return {name: sorted(f"{ref}.{pin}" for ref, pin in pins) for name, pins in expected.items()}
 
 
+def startup_figure():
+    """Transcription of the drawn topology, not a graph result from this PCB."""
+    return {
+        "document": ADI + "#page=7", "page": 7, "figure": 7,
+        "drawing_label": "1931 F07",
+        "figure_endpoints": {
+            "RSS": ["VSS shutdown drive", "SHDN"], "CSS": ["SHDN", "VOUT (negative output)"],
+            "D2 optional": ["anode SHDN", "cathode VSS"], "C3": ["VOUT (negative output)", "GND"],
+        },
+        "visual_basis": "CSS's lower terminal has its own VOUT label below the plates. The long GND line "
+                        "connects C1, R2 and C3; it does not connect to CSS. Figure 7 uses capacitive "
+                        "feedback from the negative output to the shutdown ramp; Figure 9 is the example waveform.",
+        "circuit_scope": "The proposed CSS connection matches those terminals, with optional D2 omitted per p.8. "
+                         "A shared VIN/VSS ramp and independent windings are not the Fig.9 test conditions; "
+                         "startup, initial negative charge, damping and fast restart still need bench tests.",
+    }
+
+
 def envelope():
     """ADI 1931fa pp. 2–3: bias current flows OUT. Line spec is relative to the 3 V test point."""
     vin_lo, vin_hi = 4.8, 5.2
