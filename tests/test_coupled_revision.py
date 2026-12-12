@@ -110,7 +110,8 @@ class CoupledBindingTests(unittest.TestCase):
 class NativeCoupledReviewTests(unittest.TestCase):
     def test_both_reviews_use_the_final_supply_and_publish_only_three_pages(self):
         import json
-        from eda_agent import rail_revision
+        import subprocess
+        from eda_agent import agent_backends, rail_revision
         from test_joint_rail import combined_fixture
         from test_rail_revision import review as rail_review
 
@@ -135,7 +136,26 @@ class NativeCoupledReviewTests(unittest.TestCase):
             r.branches = [pair.Disposition(id=k, **passed) for k in data["prototype_review"]["branches"]]
             return r
 
-        with patch.object(rail_revision, "run_structured", side_effect=rail_review):
+        def exercise_transport(backend, prompt, response, **kwargs):
+            expected = rail_review(backend, prompt, response, **kwargs)
+            self.assertEqual(kwargs["cwd"], fixture.out)
+            for field in ("schema", "response_file", "log"):
+                self.assertTrue(kwargs[field].is_relative_to(kwargs["cwd"]))
+            # Use the real Qoder transport for schema, relative event paths and
+            # JSON envelope parsing, substituting only the external executable.
+            envelope = json.dumps({"type": "result", "subtype": "success",
+                                   "result": expected.model_dump(mode="json")}).encode()
+            qoder = agent_backends.QoderCLI(("fixture-qoder",), None, 5, 0, read_workspace=False)
+            invalid = {**kwargs, "cwd": fixture.out / ".temporary-candidate"}
+            with self.assertRaises(ValueError):
+                agent_backends.run_structured(qoder, prompt, response, **invalid)
+            with patch.object(agent_backends.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["fixture-qoder"], 0, envelope, b"")) as invoked:
+                actual = agent_backends.run_structured(qoder, prompt, response, **kwargs)
+            self.assertEqual(invoked.call_args.kwargs["cwd"], fixture.out)
+            return actual
+
+        with patch.object(rail_revision, "run_structured", side_effect=exercise_transport):
             result = fixture.run_revision(reviewer)
         self.assertFalse(result.get("status"), result.get("reason"))
         changed = {p.name for p, value in fixture.snapshot.items() if value != (fixture.out/p).read_bytes()}
