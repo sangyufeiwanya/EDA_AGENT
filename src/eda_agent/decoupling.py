@@ -3,7 +3,7 @@
 Count distinct, populated two-terminal bridges in the native netlist. This
 does not prove physical placement, high-frequency performance or battery design.
 """
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 import re
 
@@ -101,16 +101,32 @@ def inventory(xml, owners, profiles=PROFILES, capacitors=CERAMIC_100NF):
             "scope": "原理图物理端点与器件数量，非 PCB 布局或电气实测。"} if groups or errors else {}
 
 
+def component_owners(snapshot, project_name):
+    """Collapse distinct units of one same-sheet package, not duplicate physical refs."""
+    by_ref = defaultdict(list)
+    for page in snapshot.pages:
+        for placed in sexp.children(sexp.parse(snapshot.files[page.file].source), "symbol"):
+            if not (ref := instance_reference(placed, page, project_name)):
+                continue
+            fields = properties(placed)
+            lib_id = (sexp.child(placed, "lib_id") or [None, None])[1]
+            unit = (sexp.child(placed, "unit") or [None, 1])[1]
+            identity = (page.instance_path, page.file.as_posix(), lib_id, fields.get(LCSC_FIELD), fields.get("MPN"))
+            by_ref[ref].append((identity, unit))
+
+    owners = {}
+    for ref, rows in by_ref.items():
+        identities = {identity for identity, unit in rows}
+        units = {unit for identity, unit in rows}
+        if len(identities) == 1 and len(units) == len(rows):
+            (_, file, lib_id, code, _), = identities
+            if code and lib_id:
+                owners[ref] = file
+    return owners
+
+
 def export_report(state, netlist):
     if not {code for code, _ in PROFILES}.intersection(state["materials"].parts):
         return {}
-    project, snap = state["schematic_project"], state["snapshot"]
-    owners, seen = {}, Counter()
-    for page in snap.pages:
-        for placed in sexp.children(sexp.parse(snap.files[page.file].source), "symbol"):
-            if not properties(placed).get(LCSC_FIELD):
-                continue
-            if ref := instance_reference(placed, page, project.name):
-                owners[ref] = page.file.as_posix()
-                seen[ref] += 1
-    return inventory(load_netlist_xml(netlist), {ref: file for ref, file in owners.items() if seen[ref] == 1})
+    owners = component_owners(state["snapshot"], state["schematic_project"].name)
+    return inventory(load_netlist_xml(netlist), owners)
