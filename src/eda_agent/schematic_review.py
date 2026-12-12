@@ -201,6 +201,11 @@ Do not edit.
                    "checklist": [item.model_dump() for item in technical]}
         file = page.file.as_posix()
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
+        if revised := design.get("power_revision", {}).get(file):
+            context["current_power_revision"] = revised
+            context["scope_note"] = ("Check the two actual supply circuits together, using each local template's "
+                "references mapping. They supersede prior supply assumptions and component-usage examples. "
+                "Independently recheck their actual pins and ratings; pulse limits are not a certification claim.")
         if accessories := design.get("assembly_accessories", {}).get(file):
             context["assembly_accessories"] = accessories
         if compact := drawings.get(file):

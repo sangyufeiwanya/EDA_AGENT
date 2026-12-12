@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import assembly, feedback, material_usage, pin_contracts, sexp, sourcing, spi_clock, strap_repair
+from . import assembly, design_revision, feedback, material_usage, pin_contracts, sexp, sourcing, spi_clock, strap_repair
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -406,6 +406,8 @@ def request_interface_repair(state: State, block_id: str, record: dict, issue: I
 
 
 def resolve_block_materials(state: State) -> dict:
+    if state["block_records"].get(state["block_queue"][0], {}).get("design_revision"):
+        return design_revision.hold("resolve_block_materials")
     inputs, plan, block, record, attempt, folder = block_state(state, "materials")
     if record.get("pending_design_findings"):
         return save_block(state, block.id, record, action="drawing")
@@ -587,6 +589,20 @@ def resolve_block_materials(state: State) -> dict:
 def draw_function_block(state: State) -> dict:
     key = state["block_queue"][0]
     current = state["block_records"].get(key, {})
+    if current.get("pending_design_findings") and current.get("pending_design_revision"):
+        result, audit = design_revision.apply(state)
+        records = result["block_records"]
+        if not result.get("status"):
+            result.update(erc=None, schematic_review=None, revise_schematic=False,
+                          ai_summary="单路 24V 入口与降压两页已联合复核，继续处理原队列")
+        else:
+            result["ai_summary"] = result["reason"]
+            write_block_report(state["inputs"].output, state["block_plan"], records, key,
+                               state["schematic_design"]["materials"])
+        result["artifacts"] = {**unverified_artifacts(state["artifacts"]), "power_revision": audit}
+        return {**result, "block_action": next_block_action(records, result.get("block_queue", state["block_queue"]))}
+    if current.get("design_revision"):
+        return design_revision.hold("draw_function_block")
     if current.get("pending_design_findings"):
         # A material lookup or generic retry cannot settle a deferred cross-block design decision.
         reason = material_usage.design_hold(current)
@@ -883,6 +899,7 @@ def repair_block_interface(state: State) -> dict:
                 reason = f"unmatched: {', '.join(unmatched)}；共享网络缺少第二张图页，候选方案未应用"
                 raise DesignError(reason) from error
             raise
+        design_revision.guard_plan(state, revised)
         changed = {item.id for item in revised.blocks if item != original[item.id]}
         if not changed:
             raise DesignError("接口修订未变更任何功能块的范围或共享网络")
@@ -969,6 +986,8 @@ def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tu
 
 
 def edit_schematic_with_ai(state: State) -> dict:
+    if design_revision.locked(state):
+        return design_revision.hold("edit_schematic_with_ai")
     inputs, project, materials = state["inputs"], state["schematic_project"], state["materials"]
     attempt = state.get("edit_attempt", state.get("schematic_draft", 0)) + 1
     max_rounds = state["max_schematic_rounds"]
@@ -1106,6 +1125,8 @@ def _template_repairs(state: State, stage: str) -> dict:
 
 
 def review_schematic(state: State) -> dict:
+    if hold := design_revision.verify_seal(state, "review_schematic"):
+        return hold
     if repairs := _template_repairs(state, "review_schematic"):
         return repairs
     try:
@@ -1235,6 +1256,8 @@ def exported_port_findings(state: State, netlist: Path) -> list[tuple[str, str, 
 
 
 def verify_schematic(state: State) -> dict:
+    if hold := design_revision.verify_seal(state, "verify_schematic"):
+        return hold
     if repairs := _template_repairs(state, "verify_schematic"):
         return repairs
     inputs, kicad = state["inputs"], state["kicad"]

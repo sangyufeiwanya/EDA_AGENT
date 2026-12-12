@@ -56,6 +56,15 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 
 同条审查另有未解决的电气问题时，不能把候选料视为已批准。用 `defer_design: [{ref, from_lcsc, to_lcsc, mpn, owners, reason}]` **代替** `redraw`，其中 `owners` 是包含当前块的责任块 ID 列表，`reason` 说明还要核实的约束。工作流只改接线证据，保留已装器件与候选料的不同身份，并在 `pending_design_findings` 记录原审查、图纸摘要和相关端点。未决设计在绘图阶段暂停；普通重试不会重新选料、自动换型或判定合格。
 
+**跨页电源拓扑修订。** 对上述流程保留的唯一 24V 输入 / 5V 降压双页待审项，使用原任务、原后端、自主度 3、新建原理图模式，在 `needs_human_review` 暂停点向已认证的重试接口提交 `stage: "draw_function_block"` 和 `design_revision`。不能合并其他修复、换配置或提交自动执行脚本。字段如下：
+
+- `finding_sha256`：对完整的 `pending_design_findings[0]` 用上述规范 JSON 算摘要，不是其中原始缺件的摘要。两页须恰为 `VIN_24V` 的原责任页。
+- `owners`：两项，按原块 ID 分别填写 `{drawing_digest, drawing, materials}`。摘要取原记录；`drawing` 是完整的单页 `CompactDrawing`（模板位号）；`materials` 仅填新增的同型号证据格式。跨页共用的新料各填本页位号，技术证据必须一致。已核验物料直接复用。新料优先从公共缓存按原导入规则核验。
+- `rail` 为 `VIN_24V`；`producer` 和 `converter_vin` 各为 `["模板位号","脚号"]`。保留端子接线，通过保险、保险后局部网的对地双向 TVS 和串联防反二极管供电。降压页须直接接该受保护轨，就地去耦，无第二输入保护链。
+- `limits` 必须列出 `vin_max_v, tvs_standoff_v, tvs_clamp_v, pulse_a, waveform_us, converter_max_v, converter_abs_v`；除波形 `"8/20"` 或 `"10/1000"` 外均为正数，须核对同一脉冲下的数据。它们是待核验的设计假设，不是认证、温升或实测结论。
+
+只在新子工程中暂存两页。将原图、候选图分别用 KiCad 导出 XML 和 ERC，按所有图页的实体端点比对；其他页既有问题原样保留，最终全局 ERC 仍必须通过。只有通过完整引脚契约核验的指定器件才可沿用原有 Unspecified 告警规则。独立工程审核逐项确认旧问题后，才同时发布两页、记录 `reports/power-revision-*/audit.json` 并按原队列继续。拒绝时保留两张旧图和未决项，不回退到自由重绘。完整测试载荷见 `tests/test_design_revision.py`，其中模拟物料不可用于生产。
+
 可拆附件：自主度 3 新建任务在当前未绘制块物料核验失败后，也可单独使用经认证的重试接口提交以下安装关系。只接受已复核的附件与排针组合、完整的原候选位号，以及本块已核验的排针和终端电阻。程序还会检查供应商原始符号、非焊接标记及排针实际间距。普通器件、仅文字声称的附件或不匹配的料号不会放行。
 
 ```json
