@@ -21,6 +21,7 @@ from pydantic import Field, ValidationError
 from . import assembly, material_usage, pin_contracts, power_profiles, sexp, sourcing
 from .agent_backends import QoderCLI, run_structured
 from .compact_templates import validate_placement_constraints
+from .erc_witness import Witnesses
 from .kicad import KiCad
 from .material_usage import Digest, Ref, pending_digest
 from .materials import properties
@@ -232,7 +233,8 @@ def _parts(state, item, materials, plan, source, load):
     return evidence
 
 
-def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), advisory=None):
+def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), advisory=None, *,
+               project=None, exports=None):
     # A pre-existing defect on an unrelated sheet must not authorize a new
     # defect of the same type elsewhere. Use the full physical item identity.
     owned_paths = {p.instance_path for p in candidate.pages if p.file.as_posix() in owned}
@@ -244,21 +246,27 @@ def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), 
                     if uuid := sexp.child(entry, "uuid"):
                         affected.add(str(uuid[1]))
 
-    def findings(report):
+    def findings(report, index=None):
         rows = json.loads(report.read_text(encoding="utf-8-sig"))["sheets"]
         _require({s["uuid_path"].rstrip("/") for s in rows} == {p.instance_path for p in candidate.pages},
                  "ERC 图页清单与实际工程不一致")
         for sheet in rows:
             path = sheet["uuid_path"].rstrip("/")
             for hit in sheet["violations"]:
-                entries = sorted(hit.get("items", []), key=lambda i: json.dumps(i, sort_keys=True))
+                entries, relocated = (index.identity(path, hit, hit.get("items", [])) if index
+                                      else (hit.get("items", []), False))
+                entries = sorted(entries, key=lambda i: json.dumps(i, sort_keys=True))
                 detail = json.dumps({**hit, "items": entries}, sort_keys=True, ensure_ascii=False)
                 touched = path in owned_paths or any(i.get("uuid") in affected for i in entries)
-                yield (path, detail), touched, hit
+                yield (path, detail), touched and not relocated, hit
 
-    previous = Counter(key for key, _, _ in findings(before))
+    old = new = None
+    if exports:
+        old = Witnesses(original, candidate, owned, project, exports[0])
+        new = Witnesses(candidate, original, owned, project, exports[1])
+    previous = Counter(key for key, _, _ in findings(before, old))
     carried, errors = 0, []
-    for key, touched, hit in findings(after):
+    for key, touched, hit in findings(after, new):
         if (hit['severity'] == 'warning' and hit['type'] == 'pin_to_pin'
                 and 'unspecified' in hit.get('description', '').casefold()
                 and any(i.get('uuid') in profiled for i in hit.get('items', []))):
@@ -287,6 +295,7 @@ def _stage(state, item, plan, project, materials, records, tool, folder, audit):
     audit["baseline_erc"] = baseline.summary()
     shutil.copyfile(project.output / baseline.report, folder / "baseline-erc.json")
     baseline_xml = tool.export_netlist(project.output / project.primary, name="baseline")
+    shutil.copyfile(baseline_xml, folder / "baseline.xml")
     original_issues = exported_partition_findings(state, baseline_xml)
     _require(not original_issues, "原图导出端点不符：" + "；".join(i[1] for i in original_issues[:4]))
     snapshot = original
@@ -464,7 +473,8 @@ def _apply(state, item, audit, folder):
         owned = {f for key in item.owners for f in records[key]["sheets"]}
         profiled = power_profiles.unspecified_pins(snapshot, records[load], checked)
         carried = _check_erc(folder / "baseline-erc.json", folder / "erc.json", state["snapshot"], snapshot, owned,
-                             profiled, audit.setdefault("profiled_pin_warnings", []))
+                             profiled, audit.setdefault("profiled_pin_warnings", []),
+                             project=stage.name, exports=(folder / "baseline.xml", xml))
         audit["unchanged_off_scope_erc"] = carried
         if inputs.review_progress:
             inputs.review_progress(f"候选两页网表、ERC 核验通过，其他页保留 {carried} 项；提交独立工程审核")
