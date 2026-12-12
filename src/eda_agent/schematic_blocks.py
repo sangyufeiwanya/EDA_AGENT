@@ -18,6 +18,7 @@ from .schematic import blank_schematic, parse_schematic
 from .schematic_ai import DesignDecision, PartCandidate, Text
 from .schematic_drawing import CompactDrawing, DrawingRecord, render_drawing, symbol_pins
 from .schematic_project import SchematicProject, SchematicSnapshot
+from .sourcing import MaterialResolution, MissingMaterial
 from .spec import DesignError
 
 
@@ -210,7 +211,8 @@ class BlockInterfaceMismatch(DesignError):
 class MaterialReply(DrawingRecord):
     reuse: list[str]
     materials: list[PartCandidate]
-    missing: list[Text]
+    missing: list[MissingMaterial | Text]
+    resolutions: list[MaterialResolution] = Field(default_factory=list)
     interface_issue: InterfaceIssue | None = None
 
     @model_validator(mode="after")
@@ -342,11 +344,15 @@ def source_block(backend: AgentBackend, context: dict, folder: Path, output: Pat
             and re.search(r"connector|header|连接器|排针", scope)):
         known[BOOMELE_HEADER_CODE] = {"mpn": "2.54-2*16P", "datasheet": BOOMELE_HEADER_PDF,
                                     "checks": DATASHEET_FACTS[BOOMELE_HEADER_CODE]["checks"]}
+    context = dict(context)
+    known = {**context.pop("catalog_candidates", {}), **known}
     return block_call(
         backend, {**context, "known_catalog_parts": known}, MaterialReply, folder, output, f"materials-{attempt:02d}",
         """Source every distinct physical part needed for this block only, including bias, feedback, bypass,
 termination, protection, and connectors that the block scope requires. Reuse a verified C-number from the
-given evidence when it fits. Prefer applicable known_catalog_parts and use the cited datasheet to check ratings.
+given evidence when it fits. Before searching, check known_catalog_parts by exact MPN, suffix and package.
+These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
+local matches. Verify the manufacturer document and ratings; never use a storefront as a technical document.
 Device-specific local settings in the plan are provisional. When the data sheet differs, record its actual
 setting and why it meets the user's requirements and the shared interface. If verified physical parts cannot
 implement a shared connection on each required physical copy, return interface_issue with the affected network
@@ -356,8 +362,20 @@ For each other new orderable part, make one targeted LCSC lookup and one targete
 manufacturer document lookup. Use the manufacturer's own PDF or data sheet page, or the direct PDF linked
 by LCSC. The exact LCSC datasheet viewer /datasheet/C123.pdf is also accepted once the workflow verifies
 the same catalog number and extracts its manufacturer PDF. Group identical passives by value and package.
-If either lookup fails, report that part in missing
-and return the available verified results immediately. On retry, address only findings and requested items.
+If the storefront is JS-only or unavailable, do not repeat the failed search or bypass access controls.
+On retry use the supplied exact candidate and direct document first; otherwise try one different indexed
+official product source (for example, site:jlcpcb.com/partdetail with the exact MPN). Check the complete
+orderable suffix; do not infer a C-number from a search slug, adjacent part, or matching value alone.
+When only the C-number is unknown and all manufacturer evidence is complete, use lcsc_part="" so the program
+can try a unique local MPN match. Otherwise put each unresolved part once in missing as an object with mpn
+(empty only if unknown), kind and requirement (function, refs, exact ratings/package and missing evidence).
+On retry address pending_materials, findings and requested items only. Each pending id requires a newly
+verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
+return a resolutions entry with gap=id, lcsc_part and the evidence basis. For a new unpinned passive, look
+for an orderable part by function, nominal value, package, technology, tolerance, ratings, temperature
+behavior and derating before committing to a model. Never substitute a selected MPN or user-specified part.
+Do not change a divider ratio or invent evidence.
+If still unresolved, report the missing item instead of echoing the accepted parts.
 Previously accepted C-numbers remain available. Put only bare C-numbers in reuse, for example ["C123"].
 Use ratings for manufacturer specifications. Keep design quantities and placement decisions out of them.
 Return no drawing or KiCad edits.""",

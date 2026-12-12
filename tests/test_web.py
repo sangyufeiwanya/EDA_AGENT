@@ -248,6 +248,46 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("error", payload)
 
+    def test_retry_into_new_child_uses_the_saved_checkpoint_and_keeps_future_retries_inside(self):
+        root = Path(self.folder.name).resolve() / "OPT_CAP"
+        stage = "resolve_block_materials"
+
+        def checkpoint(job, inputs):
+            if job.retry_stage:
+                job.store.restore(job.id, job.retry_stage, inputs.output)
+            else:
+                inputs.output.mkdir()
+                (inputs.output / "first.kicad_sch").write_bytes(b"saved")
+            job.enter_stage(stage, {"inputs": inputs, "project_initialized": True})
+            job.apply_state({"status": "failed", "failed_stage": stage, "reason": "fixture"})
+
+        with patch.object(self.manager, "_runner", checkpoint):
+            old = self.manager.start(parse_run_request({"project": "OPT_CAP", "output": str(root), "task": "ADC"}))
+            self.assertTrue(old.completed.wait(5))
+            (root / "first.kicad_sch").write_bytes(b"changed after checkpoint")
+            (root / "old").mkdir()
+            endpoint = f"/api/runs/{old.id}/retry"
+            for target in ("", ".", "..", str(root), str(root.parent / "escape"), "old", "first.kicad_sch",
+                           "old/nested", "../escape", "bad:stream", "bad.", 123, ["run"]):
+                with self.subTest(target=target):
+                    status, error = self.request("POST", endpoint, {"stage": stage, "output": target})
+                    self.assertEqual(status, 400, error)
+            self.assertEqual(len(self.manager.list()), 1)
+
+            for name, target in (("run-01", "run-01"), ("run-02", str(root / "run-02"))):
+                status, child = self.request("POST", endpoint, {"stage": stage, "output": target})
+                self.assertEqual(status, 201, child)
+                self.assertEqual(child["parent_run"], old.id)
+                self.assertEqual(Path(child["output"]), root / name)
+                self.assertTrue(self.manager.get(child["id"]).completed.wait(5))
+                self.assertEqual((root / name / "first.kicad_sch").read_bytes(), b"saved")
+                self.assertEqual(list((root / name).iterdir()), [root / name / "first.kicad_sch"])
+            later = self.manager.retry(child["id"], stage)
+            self.assertTrue(later.completed.wait(5))
+            self.assertEqual(later.output, root / "run-02-retry")
+            self.assertEqual((later.output / "first.kicad_sch").read_bytes(), b"saved")
+            self.assertEqual((root / "first.kicad_sch").read_bytes(), b"changed after checkpoint")
+
     def test_run_lifecycle_and_file_access(self):
         output = Path(self.folder.name) / "demo-run"
         status, job = self.request("POST", "/api/runs", {

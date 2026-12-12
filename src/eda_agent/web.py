@@ -130,6 +130,28 @@ def _optional_path(payload: dict, key: str, *, kind: str, label: str) -> Path | 
     return path
 
 
+def _retry_output(previous: Path, output: str | Path | None) -> Path:
+    """The default stays beside the old project; explicit outputs are new direct children only."""
+    if output is None:
+        return Path(next_output_path(previous, "retry"))
+    if not isinstance(output, (str, Path)):
+        raise DesignError("重试输出目录必须是路径字符串")
+    path = Path(output)
+    # Check lexical containment first. Do not resolve an arbitrary remote share or follow
+    # a dangling final symlink. RunStore.restore creates the new directory exclusively.
+    if (not re.fullmatch(r"[\w-][\w.-]{0,79}", path.name) or path.name.endswith(".")
+            or path.is_reserved() or path.parent not in (Path("."), previous)):
+        raise DesignError("重试输出须为原工程下的新一级子目录，例如 run-01")
+    try:
+        root = previous.resolve(strict=True)
+        target = root / path.name
+        if not root.is_dir() or root != previous or target.is_symlink() or target.is_junction() or target.exists():
+            raise DesignError("重试输出目录已存在或原工程路径已改变")
+    except (ValueError, OSError, RuntimeError) as error:
+        raise DesignError("重试输出目录无效或不可访问") from error
+    return target
+
+
 def parse_run_request(payload: Any) -> RunRequest:
     if not isinstance(payload, dict):
         raise DesignError("请求必须是 JSON 对象")
@@ -701,7 +723,8 @@ class JobManager:
                 raise DesignError("action 必须是 pause 或 resume")
             return job
 
-    def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None) -> Job:
+    def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None,
+              output: str | Path | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -711,7 +734,7 @@ class JobManager:
                 raise DesignError("请在运行到达暂停点后重试阶段")
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
-            request = replace(previous.request, output=Path(next_output_path(previous.output, "retry")))
+            request = replace(previous.request, output=_retry_output(previous.output, output))
             if agent_config is not None:
                 read_config(agent_config)
                 request = replace(request, agent_config=agent_config)
@@ -941,7 +964,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                     if match[2] == "control":
                         updated = self.manager.control(job.id, _text(payload, "action"))
                     else:
-                        updated = self.manager.retry(job.id, _text(payload, "stage"),
+                        updated = self.manager.retry(job.id, _text(payload, "stage"), output=payload.get("output"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

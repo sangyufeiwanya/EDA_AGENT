@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import sexp
+from . import sexp, sourcing
 from .ads8588s import repair_serial_plan
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -356,7 +356,8 @@ def next_block_action(records: dict, queue: list[str]) -> str:
     if not queue:
         return "review"
     record = records.get(queue[0], {})
-    return "drawing" if record.get("codes") and not record.get("requested") else "materials"
+    return ("drawing" if record.get("codes") and not record.get("requested") and not record.get("pending_materials")
+            else "materials")
 
 
 def block_rounds(record: dict, phase: str) -> int:
@@ -402,6 +403,8 @@ def resolve_block_materials(state: State) -> dict:
                "port_contract": block_port_contract(plan, block),
                "verified_parts": evidence, "accepted_for_block": record.get("codes", []),
                "findings": record.get("materials_findings", []), "requested": record.get("requested", [])}
+    catalog = sourcing.catalog(materials)
+    context.update(sourcing.recovery_context(record, context, catalog))
     stage_backend = state["agent_backends"]["schematic_design"]
     codes = list(record.get("codes", []))
     accepted = set(codes)
@@ -409,21 +412,41 @@ def resolve_block_materials(state: State) -> dict:
     recheck = set(re.findall(r"\bC[0-9]+\b", " ".join(record.get("requested", [])), flags=re.ASCII))
     try:
         reply = source_block(stage_backend, context, folder, inputs.output, attempt)
-        problems = list(reply.missing)
+        problems = []
+        failed = []
         for candidate in reply.materials:
+            try:
+                candidate = sourcing.with_catalog_number(candidate, catalog)
+            except DesignError as error:
+                failed.append(sourcing.MissingMaterial(mpn=candidate.mpn, requirement=f"{', '.join(candidate.refs)} · {error}"))
+                continue
             if candidate.lcsc_part in accepted and candidate.lcsc_part not in recheck:
+                existing = materials.parts.get(candidate.lcsc_part)
+                if not existing or not existing.matches_mpn(candidate.mpn):
+                    failed.append(sourcing.MissingMaterial(mpn=candidate.mpn,
+                        requirement=f"{candidate.lcsc_part} 已核验的型号与回执 {candidate.mpn} 不一致"))
                 continue
             try:
                 part = PartEvidence.model_validate({**candidate.model_dump(),
                                                     "datasheet_url": resolve_lcsc_datasheet(candidate)})
             except ValidationError as error:
                 reason = error.errors(include_url=False, include_input=False, include_context=False)[0]["msg"]
-                problems.append(f"{', '.join(candidate.refs)} · {candidate.lcsc_part} · {reason}")
+                failed.append(sourcing.MissingMaterial(mpn=candidate.mpn,
+                    requirement=f"{', '.join(candidate.refs)} · {candidate.lcsc_part} · {reason}"))
                 continue
             try:
                 imported = materials.import_part(part.lcsc_part)
                 if not imported.matches_mpn(part.mpn):
-                    raise DesignError(f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}")
+                    # An unverified typo can be corrected from the same imported item. Never change
+                    # an MPN fixed by the user or an existing pending requirement.
+                    fixed = part.mpn.casefold() in (inputs.task or "").casefold() or sourcing.exact_codes(catalog, part.mpn)
+                    target = part.mpn if fixed else imported.mpn
+                    if not any(gap["mpn"].casefold() == part.mpn.casefold() for gap in context["pending_materials"]):
+                        failed.append(sourcing.MissingMaterial(mpn=target,
+                            requirement=f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}"))
+                    else:
+                        problems.append(f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}")
+                    continue
                 if part.lcsc_part == BOOMELE_HEADER_CODE:
                     part = part.model_copy(update={
                         "datasheet_url": BOOMELE_HEADER_PDF,
@@ -434,7 +457,7 @@ def resolve_block_materials(state: State) -> dict:
                 evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
                 codes.append(part.lcsc_part)
             except DesignError as error:
-                problems.append(f"{', '.join(part.refs)} · {error}")
+                failed.append(sourcing.MissingMaterial(mpn=part.mpn, requirement=f"{', '.join(part.refs)} · {error}"))
         for entry in reply.reuse:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
@@ -443,10 +466,12 @@ def resolve_block_materials(state: State) -> dict:
             elif all(code != candidate.lcsc_part for candidate in reply.materials):
                 problems.append(f"{code} 尚未通过来源核验")
         record["codes"] = list(dict.fromkeys(codes))
-        if record.get("awaiting_drawing_materials") and before != {code: evidence[code] for code in record["codes"]}:
+        fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
+        if record.get("awaiting_drawing_materials") and fresh:
             record["drawing_materials_updated"] = True
+        problems.extend(sourcing.reconcile_gaps(record, context, reply, catalog, materials, failed, fresh))
         if problems:
-            raise DesignError("；".join(problems))
+            raise DesignError("；".join(dict.fromkeys(problems)))
         if reply.interface_issue:
             return request_interface_repair(state, block.id, record, reply.interface_issue, schematic_design=design)
         if record.get("awaiting_drawing_materials"):

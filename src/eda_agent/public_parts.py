@@ -76,46 +76,79 @@ def publish(root: Path, code: str, full: bool, source: tuple[bytes, bytes], part
         pointer.replace(directory / ("full" if full else "schematic"))
 
 
+_INVALID_SNAPSHOT = (OSError, ValueError, KeyError, IndexError, TypeError, AssertionError,
+                     ExpectClosingBracket, ExpectNothing, DesignError)
+
+
+def _snapshot(directory: Path, capability: str, *, full: bool):
+    """Read and validate the same immutable snapshot for discovery and for import."""
+    code = directory.name
+    prefix = f"lcsc_{code}"
+    pointer = directory / capability
+    revision, checksum = pointer.read_text(encoding="ascii").split(":")
+    if not re.fullmatch("[0-9a-f]{32}", revision):
+        raise ValueError("invalid revision")
+    version = directory / revision
+    manifest = (version / "manifest.json").read_bytes()
+    if checksum != digest(manifest):
+        raise ValueError("manifest hash mismatch")
+    meta = json.loads(manifest)
+    if meta["code"] != code or meta["full"] is not (capability == "full"):
+        raise ValueError("wrong code or export capability")
+    footprint = asset_name(meta["footprint"])
+    if not footprint.endswith(".kicad_mod"):
+        raise ValueError("invalid footprint filename")
+    sym, fp = f"{prefix}.kicad_sym", f"{prefix}.pretty/{footprint}"
+    model_files = [f"{prefix}.3dshapes/{asset_name(n)}" for n in meta["models"]]
+    names = {sym, fp, "source/" + sym, "source/" + fp, *model_files}
+    if names != set(meta["files"]):
+        raise ValueError("incomplete manifest")
+    needed = names if full else names.difference(model_files)
+    files = {name: (version / name).read_bytes() for name in needed}
+    if any(digest(data) != meta["files"][name] for name, data in files.items()):
+        raise ValueError("file hash mismatch")
+    for path in ("", "source/"):
+        symbols = sexp.children(sexp.parse(files[path + sym].decode("utf-8-sig")), "symbol")
+        fields = [{p[1]: p[2] for p in sexp.children(s, "property")} for s in symbols]
+        fps = sexp.parse(files[path + fp].decode("utf-8-sig"))
+        if (len(fields) != 1 or fields[0].get("LCSC Part") != code
+            or fields[0].get("Footprint") != prefix + ":" + Path(footprint).stem
+            or {p[1]: p[2] for p in sexp.children(fps, "property")}.get("LCSC Part") != code):
+            raise ValueError("wrong native part identity")
+    return revision, sym, fp, model_files, files, fields[0]
+
+
+def catalog(root: Path) -> dict[str, str]:
+    """Exact MPN hints only; neither a directory nor a filename proves part identity."""
+    try:
+        folders = sorted(p for p in root.iterdir() if re.fullmatch(r"C[0-9]+", p.name))
+    except OSError:
+        return {}
+    result = {}
+    for folder in folders:
+        for capability in ("schematic", "full"):
+            try:
+                *_, fields = _snapshot(folder, capability, full=False)
+                # KiCad Value may be only a nominal value (e.g. 10k), not an orderable MPN.
+                mpn = fields.get("MPN")
+                if isinstance(mpn, str) and mpn.strip():
+                    result[folder.name] = mpn.strip()
+                    break
+            except _INVALID_SNAPSHOT:
+                continue
+    return result
+
+
 def restore(root: Path, code: str, full: bool, base: Path, transcript) -> bool:
     """Never trust directory names alone; copy only a complete, checked immutable snapshot."""
     directory = root / code
-    prefix = f"lcsc_{code}"
     for capability in (("full",) if full else ("schematic", "full")):
         pointer = directory / capability
         if not pointer.exists():
             continue
         try:
-            revision, checksum = pointer.read_text(encoding="ascii").split(":")
-            if not re.fullmatch("[0-9a-f]{32}", revision):
-                raise ValueError("invalid revision")
-            version = directory / revision
-            manifest = (version / "manifest.json").read_bytes()
-            if checksum != digest(manifest):
-                raise ValueError("manifest hash mismatch")
-            meta = json.loads(manifest)
-            if meta["code"] != code or meta["full"] is not (capability == "full"):
-                raise ValueError("wrong code or export capability")
-            footprint = asset_name(meta["footprint"])
-            if not footprint.endswith(".kicad_mod"):
-                raise ValueError("invalid footprint filename")
-            sym, fp = f"{prefix}.kicad_sym", f"{prefix}.pretty/{footprint}"
-            model_files = [f"{prefix}.3dshapes/{asset_name(n)}" for n in meta["models"]]
-            names = {sym, fp, "source/" + sym, "source/" + fp, *model_files}
-            if names != set(meta["files"]):
-                raise ValueError("incomplete manifest")
-            needed = names if full else names.difference(model_files)
-            files = {name: (version / name).read_bytes() for name in needed}
-            if any(digest(data) != meta["files"][name] for name, data in files.items()):
-                raise ValueError("file hash mismatch")
-            for path in ("", "source/"):
-                symbols = sexp.children(sexp.parse(files[path + sym].decode("utf-8-sig")), "symbol")
-                fields = [{p[1]: p[2] for p in sexp.children(s, "property")} for s in symbols]
-                fps = sexp.parse(files[path + fp].decode("utf-8-sig"))
-                if (len(fields) != 1 or fields[0].get("LCSC Part") != code
-                    or fields[0].get("Footprint") != prefix + ":" + Path(footprint).stem
-                    or {p[1]: p[2] for p in sexp.children(fps, "property")}.get("LCSC Part") != code):
-                    raise ValueError("wrong native part identity")
-        except (OSError, ValueError, KeyError, IndexError, TypeError, ExpectClosingBracket, ExpectNothing, DesignError) as err:
+            revision, sym, fp, model_files, files, _ = _snapshot(directory, capability, full=full)
+        except _INVALID_SNAPSHOT as err:
             transcript.write(f"\n[Rejected public library {code}/{capability}: {err}]\n".encode())
             continue
         for name in (sym, fp, *(model_files if full else [])):

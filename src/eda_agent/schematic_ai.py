@@ -2,10 +2,10 @@ import json
 import re
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from urllib.request import Request, urlopen
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
 
 from . import sexp
 from .agent_backends import AgentBackend, focused_backend, run_structured
@@ -56,15 +56,18 @@ class PartEvidence(PartCandidate):
 
     @field_validator("datasheet_url")
     @classmethod
-    def manufacturer_document(cls, value: str) -> str:
+    def manufacturer_document(cls, value: str, info: ValidationInfo) -> str:
         url = urlsplit(value)
         host = (url.hostname or "").rstrip(".")
         distributor = any(host == site or host.endswith(f".{site}")
-                          for site in ("lcsc.com", "szlcsc.com", "easyeda.com"))
+                          for site in ("lcsc.com", "szlcsc.com", "easyeda.com", "jlcpcb.com"))
         hosted_pdf = host in {"datasheet.lcsc.com", "atta.szlcsc.com"} and url.path.casefold().endswith(".pdf")
         if (url.scheme != "https" or "." not in host or not url.path.strip("/") or url.username is not None
                 or (distributor and not hosted_pdf)):
             raise ValueError("provide the manufacturer's technical document or its directly hosted PDF")
+        if hosted_pdf and any(key.casefold() == "productcode" and item != info.data.get("lcsc_part")
+                              for key, item in parse_qsl(url.query, keep_blank_values=True)):
+            raise ValueError("datasheet productCode does not match the LCSC part")
         return value
 
 

@@ -135,6 +135,13 @@ class MaterialLibrary:
         self.errors: dict[str, str] = {}
         self._import_locks = {}
         self._import_locks_guard = Lock()
+        self._catalog = None
+
+    def catalog(self) -> dict[str, str]:
+        if self._catalog is None:
+            self._catalog = public_parts.catalog(self.public_dir)
+        latest = {code: part.mpn for code, part in self.parts.items() if properties(part.symbol).get("MPN")}
+        return {**self._catalog, **latest}
 
     def import_part(self, code: str) -> ImportedPart:
         if not re.fullmatch(LCSC_PATTERN, code):
