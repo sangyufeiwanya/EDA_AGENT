@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from .materials import LCSC_PATTERN, MaterialLibrary, properties
-from .schematic_ai import PartCandidate, Text, check_document_url
+from .schematic_ai import PartCandidate, PartEvidence, Text, check_document_url
 from .schematic_drawing import DrawingRecord
 from .spec import DesignError
 
@@ -39,19 +39,50 @@ class MaterialSubstitution(DrawingRecord):
         return self
 
 
+class MaterialConfirmation(DrawingRecord):
+    """An exact missing order code with full evidence; not permission to change the part."""
+    block: str = Field(pattern=r"^[a-z][a-z0-9_]{0,24}$")
+    part: PartEvidence
+
+
+def _retry_gap(saved: dict, block: str, mpn: str) -> tuple[dict, dict]:
+    if (saved.get("status") != "failed" or saved.get("failed_stage") != "resolve_block_materials"
+            or saved.get("block_queue", [])[:1] != [block]):
+        raise DesignError("只能为当前物料核验失败的功能块补充证据或指定换型")
+    record = saved.get("block_records", {}).get(block, {})
+    gaps = [g for g in record.get("pending_materials", []) if g["mpn"].casefold() == mpn.casefold()]
+    if len(gaps) != 1 or record.get("sheets") or record.get("pending_confirmation"):
+        raise DesignError("须唯一匹配未保存功能块内尚未处理的缺件型号")
+    return record, gaps[0]
+
+
+def bind_confirmation(saved: dict, proposal: dict) -> None:
+    try:
+        confirmation = MaterialConfirmation.model_validate(proposal)
+    except ValidationError as error:
+        raise DesignError("补充物料证据无效：" + error.errors(include_url=False, include_input=False)[0]["msg"]) from error
+    part = confirmation.part
+    record, gap = _retry_gap(saved, confirmation.block, part.mpn)
+    check_substitution_claim(record, part)
+    if part.lcsc_part in record.get("codes", []) or part.lcsc_part in gap.get("already_accepted", []):
+        raise DesignError("不能用本块已验收的料号抵消缺件")
+    # Lock an explicit prior import (refs · C-number ...), not arbitrary numbers in the explanation.
+    previous = re.match(r"^([A-Za-z]+[1-9][0-9]*(?:, [A-Za-z]+[1-9][0-9]*)*) · (C[0-9]+) ", gap["requirement"])
+    if previous and (previous[2] != part.lcsc_part or set(previous[1].split(", ")) != set(part.refs)):
+        raise DesignError("补充证据须沿用原缺件的位号和立创料号")
+    record["pending_confirmation"] = {**confirmation.model_dump(mode="json"),
+                                      "original_requirement": gap["requirement"], "kind": gap["kind"]}
+
+
 def bind_substitution(saved: dict, proposal: dict, task: str) -> None:
     """Mutate only the copied, final material checkpoint of a failed child retry."""
     try:
         sub = MaterialSubstitution.model_validate(proposal)
     except ValidationError as error:
         raise DesignError("换型参数无效：" + error.errors(include_url=False, include_input=False)[0]["msg"]) from error
-    if (saved.get("status") != "failed" or saved.get("failed_stage") != "resolve_block_materials"
-            or saved.get("block_queue", [])[:1] != [sub.block]):
-        raise DesignError("只能为当前物料核验失败的功能块指定换型")
-    record = saved.get("block_records", {}).get(sub.block, {})
-    gaps = [g for g in record.get("pending_materials", []) if g["mpn"].casefold() == sub.from_mpn.casefold()]
-    if len(gaps) != 1 or record.get("sheets") or gaps[0].get("substitution"):
-        raise DesignError("换型须唯一匹配未保存功能块内尚未处理的缺件型号")
+    record, gap = _retry_gap(saved, sub.block, sub.from_mpn)
+    if gap.get("substitution"):
+        raise DesignError("不能再次修改已指定的换型")
 
     def compact(value: str) -> str:
         return re.sub(r"[^a-z0-9]", "", value.casefold())
@@ -63,9 +94,9 @@ def bind_substitution(saved: dict, proposal: dict, task: str) -> None:
             evidence.get(code, {}).get("mpn", "").casefold() == sub.from_mpn.casefold()
             for code in record.get("codes", []))):
         raise DesignError("缺料换型不能更改已核验物料或用已验收的其他器件抵消缺件")
-    data = {**sub.model_dump(), "original_requirement": gaps[0]["requirement"]}
+    data = {**sub.model_dump(), "original_requirement": gap["requirement"]}
     record.setdefault("material_substitutions", []).append(data)
-    gaps[0].update(mpn=sub.mpn, substitution=data, requirement=sub.basis)
+    gap.update(mpn=sub.mpn, substitution=data, requirement=sub.basis)
     # The old failure remains available in parent history. It describes a superseded
     # proposal, not a second part to source alongside the replacement.
     record["materials_findings"] = [f"{sub.from_mpn} 已撤回，改为核验 {sub.lcsc_part} {sub.mpn}：{sub.basis}",

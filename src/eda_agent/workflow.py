@@ -16,11 +16,11 @@ from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_boar
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
-from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary, instance_reference
+from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary, instance_reference, properties
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
-from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair, InterfaceRepairReply, RedrawOnly,
+from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair, InterfaceRepairReply, MaterialReply, RedrawOnly,
                                acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
                                draw_block, drawing_digest, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
@@ -412,8 +412,13 @@ def resolve_block_materials(state: State) -> dict:
     before = {code: evidence[code] for code in codes if code in evidence}
     recheck = set(re.findall(r"\bC[0-9]+\b", " ".join(record.get("requested", [])), flags=re.ASCII))
     recheck.update(g["substitution"]["lcsc_part"] for g in context["pending_materials"] if g.get("substitution"))
+    confirmation = record.pop("pending_confirmation", None)
     try:
-        reply = source_block(stage_backend, context, folder, inputs.output, attempt)
+        if confirmation:
+            # Use the normal evidence/import path once, without asking the agent to echo a known answer.
+            reply = MaterialReply(reuse=[], materials=[PartEvidence.model_validate(confirmation["part"])], missing=[])
+        else:
+            reply = source_block(stage_backend, context, folder, inputs.output, attempt)
         problems = []
         failed = []
         for candidate in reply.materials:
@@ -443,6 +448,11 @@ def resolve_block_materials(state: State) -> dict:
                 continue
             try:
                 imported = materials.import_part(part.lcsc_part)
+                if confirmation:
+                    prefix = {"resistor": "R", "capacitor": "C"}.get(confirmation["kind"])
+                    if (imported.code != part.lcsc_part or imported.mpn.casefold() != part.mpn.casefold()
+                            or (prefix and properties(imported.symbol).get("Reference") != prefix)):
+                        raise DesignError(f"补证的料号、型号或类型不一致：实际为 {imported.code} {imported.mpn}")
                 if not imported.matches_mpn(part.mpn):
                     # An unverified typo can be corrected from the same imported item. Never change
                     # an MPN fixed by the user or an existing pending requirement.
@@ -476,7 +486,28 @@ def resolve_block_materials(state: State) -> dict:
         fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
         if record.get("awaiting_drawing_materials") and fresh:
             record["drawing_materials_updated"] = True
-        problems.extend(sourcing.reconcile_gaps(record, context, reply, catalog, materials, failed, fresh))
+        if confirmation:
+            part = reply.materials[0]
+            if problems or failed or part.lcsc_part not in fresh:
+                reason = "；".join([*problems, *(gap.requirement for gap in failed)]) or "补证未通过物料核验"
+                record["materials_findings"] = [reason]
+                # An invalid explicit claim cannot be retried as a different part or silently discarded.
+                return save_block(state, block.id, record, action="materials", schematic_design=design,
+                                  status="failed", failed_stage="resolve_block_materials", reason=f"{block.id}：{reason}")
+            record["material_confirmations"] = [*record.get("material_confirmations", []),
+                                                {**confirmation, "attempt": attempt}]
+            # Discharge only the exact pending item bound at the retry boundary. In particular, an
+            # unrelated part already in the block must not clear another gap during this step.
+            pending = record["pending_materials"]
+            index = next(i for i, gap in enumerate(pending) if gap["mpn"].casefold() == part.mpn.casefold())
+            gap = pending[index]
+            record["pending_materials"] = pending[:index] + pending[index + 1:]
+            resolved = {gap["requirement"], f"缺件 {index + 1} 未收到对应的新增或修正物料证据：{gap['mpn']}"}
+            record["materials_findings"] = [msg for msg in context["findings"] if msg not in resolved]
+            if record["pending_materials"] or record["materials_findings"] or record.get("requested"):
+                return save_block(state, block.id, record, action="materials", schematic_design=design)
+        else:
+            problems.extend(sourcing.reconcile_gaps(record, context, reply, catalog, materials, failed, fresh))
         if problems:
             raise DesignError("；".join(dict.fromkeys(problems)))
         if reply.interface_issue:
@@ -524,7 +555,8 @@ def draw_function_block(state: State) -> dict:
                    "parts": block_library(materials, record["codes"]),
                    "part_evidence": {code: state["schematic_design"]["materials"][code] for code in record["codes"]},
                    "findings": record.get("drawing_findings", []),
-                   "material_substitutions": record.get("material_substitutions", [])}
+                   "material_substitutions": record.get("material_substitutions", []),
+                   "material_confirmations": record.get("material_confirmations", [])}
         if previous_reply and previous_reply.drawing:
             try:
                 prior = normalize_pin_edges(previous_reply.drawing, context["parts"], block.shared)
@@ -557,6 +589,10 @@ def draw_function_block(state: State) -> dict:
         for sub in record.get("material_substitutions", []):
             if not any(p.part == sub["lcsc_part"] for p in reply.drawing.placements):
                 raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")
+        for confirmation in record.get("material_confirmations", []):
+            part = confirmation["part"]
+            if not any(p.part == part["lcsc_part"] for p in reply.drawing.placements):
+                raise DesignError(f"功能块未使用已补证的物料 {part['lcsc_part']} {part['mpn']}")
         for net, ref, pin in record.get("redraw_ports", []):
             drawn = next((n for n in reply.drawing.nets if n.shared and n.name == net), None)
             if drawn is not None and (ref, pin) not in drawn.pins:

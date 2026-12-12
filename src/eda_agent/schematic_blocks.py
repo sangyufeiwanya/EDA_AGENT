@@ -401,7 +401,8 @@ Never combine ref and pin into a single string, repeat a pin, or put a net name 
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
 only one template. Use each material_substitutions entry's verified replacement for its specified function,
-not the superseded proposal. Respect actual pin polarity. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
+not the superseded proposal. For each material_confirmations entry, use its exact part.lcsc_part for the
+specified missing component, not an earlier alternative. Respect actual pin polarity. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
 one concrete net per copy. Confirm an actual local endpoint for each shared template using parts and scope;
 owner counts alone never justify dummy wires. If the declarations conflict, report interface_issue, not
 fabricated pins or label stubs. Place in A4 landscape; space components to leave

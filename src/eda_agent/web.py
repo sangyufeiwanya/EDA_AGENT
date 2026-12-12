@@ -17,6 +17,7 @@ import webbrowser
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -31,7 +32,7 @@ from .materials import pin_signature
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .schematic_ai import PartEvidence
 from .schematic_blocks import BlockPlan, acquisition_findings
-from .sourcing import bind_substitution
+from .sourcing import bind_confirmation, bind_substitution
 from .spec import BoardRules, DesignError, Point
 from .web_schematic import read_saved_schematic
 from .web_store import RunStore, history_owner
@@ -725,7 +726,8 @@ class JobManager:
             return job
 
     def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None,
-              output: str | Path | None = None, material_substitution: dict | None = None) -> Job:
+              output: str | Path | None = None, material_substitution: dict | None = None,
+              material_confirmation: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -736,10 +738,17 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
-            if material_substitution is not None and not (
+            if material_substitution is not None and material_confirmation is not None:
+                raise DesignError("不能同时提交换型和同型号补证")
+            prepare = None
+            if material_substitution is not None:
+                prepare = partial(bind_substitution, proposal=material_substitution, task=request.task or "")
+            elif material_confirmation is not None:
+                prepare = partial(bind_confirmation, proposal=material_confirmation)
+            if prepare is not None and not (
                     stage == previous.failed_stage == "resolve_block_materials" and previous.status == "failed"
                     and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
-                raise DesignError("仅支持自主度 3 新建工程在物料核验失败后显式指定换型")
+                raise DesignError("仅支持自主度 3 新建工程在物料核验失败后补充证据或指定换型")
             if agent_config is not None:
                 read_config(agent_config)
                 request = replace(request, agent_config=agent_config)
@@ -755,9 +764,7 @@ class JobManager:
                 )
                 self.store.copy_checkpoint(previous.id, job.id, stage,
                                           source_stage="summarize" if copy_final else None,
-                                          prepare=(lambda saved: bind_substitution(saved, material_substitution,
-                                                                                  request.task or ""))
-                                          if material_substitution is not None else None)
+                                          prepare=prepare)
             except Exception:
                 self.store.delete(job.id)
                 raise
@@ -974,6 +981,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                     else:
                         updated = self.manager.retry(job.id, _text(payload, "stage"), output=payload.get("output"),
                                                      material_substitution=payload.get("material_substitution"),
+                                                     material_confirmation=payload.get("material_confirmation"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)
