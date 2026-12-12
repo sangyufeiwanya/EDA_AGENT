@@ -14,6 +14,7 @@ from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_find
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
 from .compact_templates import expanded_template_error, recover_template_context, validate_placement_constraints
+from .erc_reconcile import reconcile as reconcile_erc
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
@@ -1140,7 +1141,20 @@ def review_schematic(state: State) -> dict:
         state = {**state, **replay}
         write_block_report(state["inputs"].output, state["block_plan"], state["block_records"], None,
                            state["schematic_design"]["materials"])
-    return {**replay, **_review_current_schematic(state)}
+    update = _erc_metadata(state, "review_schematic")
+    if update.get("status"):
+        return {**replay, **update}
+    return {**replay, **update, **_review_current_schematic({**state, **update})}
+
+
+def _erc_metadata(state: State, stage: str) -> dict:
+    try:
+        update = reconcile_erc(state)
+    except (DesignError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        return {"status": "needs_human_review", "failed_stage": stage, "reason": f"ERC 元数据核验终止：{error}"}
+    if update:
+        update["artifacts"] = unverified_artifacts(update["artifacts"])
+    return update
 
 
 def _review_current_schematic(state: State) -> dict:
@@ -1260,6 +1274,8 @@ def verify_schematic(state: State) -> dict:
         return hold
     if repairs := _template_repairs(state, "verify_schematic"):
         return repairs
+    if update := _erc_metadata(state, "verify_schematic"):
+        return update if update.get("status") else {**update, "review_retry": True}
     inputs, kicad = state["inputs"], state["kicad"]
     artifacts = state["artifacts"].copy()
     path = inputs.output / artifacts["schematic"]
