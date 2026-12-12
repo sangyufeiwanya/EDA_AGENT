@@ -20,6 +20,7 @@ from xml.etree.ElementTree import ParseError
 
 from pydantic import Field, StrictBool, ValidationError
 
+from . import analog_companions as analog
 from . import assembly, material_usage, pin_contracts, power_boundary, power_budget, power_profiles, sexp, sourcing
 from .agent_backends import QoderCLI, run_structured
 from .compact_templates import validate_placement_constraints
@@ -63,6 +64,7 @@ class CoupledBranch(Owner):
     finding_sha256: Digest
     candidate_digest: Digest
     prototype_only: StrictBool
+    analog_companions: analog.CompanionBinding | None = None
 
 
 class Revision(DrawingRecord):
@@ -370,24 +372,27 @@ def _stage(state, item, plan, project, materials, records, tool, folder, audit):
         snapshot, refs = commit_block(project, snapshot, plan, block, drawing, materials,
                                       previous_refs=old["references"])
         _require(snapshot.pages == original.pages and list(refs) == old["sheets"], "责任页路径或实例发生变更")
-        name, = refs
-        refs[name] = {p.ref: refs[name][p.ref] for p in drawing.placements}
+        refs = {name: {p.ref: aliases[p.ref] for p in drawing.placements} for name, aliases in refs.items()}
+        assigned = [r for aliases in refs.values() for r in aliases.values()]
+        _require(len(refs) == block.copies and len(assigned) == len(set(assigned)),
+                 "模板副本数量或物理位号不唯一")
         attempt = max(old.get("drawing_attempt", 0), old.get("drawing_response", 0)) + 1
         summary = getattr(item, "summary", "受保护的单路 24V 电源入口及 5V 降压联合修订")
         record = records[block.id] = {**old, "drawing_attempt": attempt, "drawing_response": attempt,
             "references": refs, "renderer_revision": RENDERER_REVISION, "summary": summary,
             "codes": list(dict.fromkeys([*old.get("codes", []), *(p.part for p in drawing.placements)])),
             "drawing_digest": drawing_digest(drawing),
-            "sheet_digests": {name: sha256(snapshot.files[Path(name)].source.encode()).hexdigest()}}
+            "sheet_digests": {name: sha256(snapshot.files[Path(name)].source.encode()).hexdigest() for name in refs}}
         report = drawing_report(project.output, block, record)
         report.parent.mkdir(parents=True, exist_ok=True)
         reply = BlockReply(drawing=drawing, missing_materials=[], summary=summary)
         report.write_text(reply.model_dump_json(indent=2), encoding="utf-8")
-        page = next(p for p in snapshot.pages if p.file.as_posix() == name)
-        rows = materials.audit(snapshot.files[page.file], page, project.name)
-        _require({r["ref"]: r.get("lcsc_part") for r in rows if r["verdict"] == "pass"}
-                 == {refs[name][p.ref]: p.part for p in drawing.placements}
-                 and len(rows) == len(drawing.placements), f"{name} 实际器件、封装或来源核验不通过")
+        for name, aliases in refs.items():
+            page = next(p for p in snapshot.pages if p.file.as_posix() == name)
+            rows = materials.audit(snapshot.files[page.file], page, project.name)
+            _require(Counter((r["ref"], r.get("lcsc_part")) for r in rows if r["verdict"] == "pass")
+                     == Counter((aliases[p.ref], p.part) for p in drawing.placements)
+                     and len(rows) == len(drawing.placements), f"{name} 实际器件、单元、封装或来源核验不通过")
     project.write_schematic(project.primary, original.files[project.primary])
     snapshot = project.snapshot()
     _require(snapshot.pages == original.pages, "原始工程的页结构已改变")
@@ -474,7 +479,11 @@ results exist. A schematic verdict is not permission to release hardware or to o
 """
         if item.regulated_branch:
             data["coupled_branch"] = audit["coupled_branch"]
-            prompt = prompt.replace("two-page design", "three-page design").replace("both supplied drawings", "all three supplied drawings")
+            if item.regulated_branch.analog_companions:
+                prompt = prompt.replace("two-page design", "coupled power and analog design").replace(
+                    "both supplied drawings", "the supplied power and analog drawings")
+            else:
+                prompt = prompt.replace("two-page design", "three-page design").replace("both supplied drawings", "all three supplied drawings")
             prompt += """This is a single atomic upstream/downstream candidate; use the final regulated branch
 and final netlist, not the archived failed branch's topology or currents. Independently re-evaluate the
 new branch and recompute its 5 V contribution. Do not mark a real deficiency or missing schematic
@@ -658,9 +667,14 @@ def _apply(state, item, audit, folder):
             rail_circuit = rail_audit["review_input"]
             audit["coupled_branch"]["circuit"] = {k: rail_circuit[k] for k in (
                 "drawing", "library_pins", "part_evidence", "project_usage", "switch_pin_review", "flag_evidence")}
+            if "companion_evidence" in rail_audit:
+                audit["coupled_branch"]["companion_evidence"] = rail_audit["companion_evidence"]
             audit["owner_evidence"] = material_usage.owner_evidence(candidate, issue["owners"])
-            publication = SimpleNamespace(owners={**item.owners, branch.block: proposal})
-            owned |= set(records[branch.block]["sheets"])
+            companion_owners = {key: SimpleNamespace(drawing=CompactDrawing.model_validate(drawing))
+                                for key, drawing in rail_audit.get("companion_drawings", {}).items()}
+            publication = SimpleNamespace(owners={**item.owners, branch.block: proposal, **companion_owners})
+            for key in publication.owners.keys() - item.owners.keys():
+                owned |= set(records[key]["sheets"])
             if inputs.review_progress:
                 inputs.review_progress("上下游候选图已完成负轨独立审核，正在复核同一份工程的供电与负载")
         review = _review(state, item, issue, candidate, evidence, audit, folder)
