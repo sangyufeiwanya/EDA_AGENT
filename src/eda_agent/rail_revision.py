@@ -423,10 +423,15 @@ def _stage_verified(state, item, audit, folder, plan, block, issue, regulator, b
                 owned_sheets.add(name)
                 retained.update(str(uuid[1]) for sy in sexp.children(sexp.parse(snap.files[Path(name)].source), "symbol")
                                 for p in sexp.children(sy, "pin") if (uuid := sexp.child(p, "uuid")))
+        qualified = power_profiles.unspecified_pins(snap, row, regulator)
+        pairs = set()
+        if companions:
+            more, pairs = analog.warning_witnesses(candidate, item, audit["companion_evidence"])
+            qualified |= more
         audit["unchanged_erc"] = pair._check_erc(
             folder / "baseline-erc.json", folder / "erc.json", state["snapshot"], snap, owned_sheets,
-            power_profiles.unspecified_pins(snap, row, regulator), audit.setdefault("profiled_pin_warnings", []),
-            project=stage.name, exports=(folder / "baseline.xml", xml), retained_pins=retained)
+            qualified, audit.setdefault("profiled_pin_warnings", []), project=stage.name,
+            exports=(folder / "baseline.xml", xml), retained_pins=retained, verified_warning_pairs=pairs)
         audit["owner_evidence"] = material_usage.owner_evidence(candidate, issue["owners"])
         if inputs.review_progress:
             inputs.review_progress("模拟负轨候选已核对实体接线和 ERC，正在复审稳压、摆幅与负载余量")

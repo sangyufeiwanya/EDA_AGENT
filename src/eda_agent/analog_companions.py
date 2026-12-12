@@ -1,6 +1,7 @@
 """Prepare tightly scoped excitation/range changes for a proven shared-rail deficit."""
 
 from copy import deepcopy
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import Field
@@ -181,7 +182,7 @@ def verify_export(candidate, item, scope, xml):
     ref_contacts = nets.get("REF25", set())
     adc = [(r, p) for r, p in ref_contacts if codes.get(r) == ADC]
     driver = [(r, p) for r, p in ref_contacts if codes.get(r) == REFERENCE]
-    require(len(adc) == 2 and all(p == "42" and pins[r, "34"] == pins[r, "43"] == pins[r, "46"] == "GND"
+    require(len(adc) == 2 and all(p == "42" and all(pins[r, g] == "GND" for g in ("34", "35", "43", "46"))
                                     and pins[r, "44"] == pins[r, "45"] for r, p in adc)
             and len({pins[r, "44"] for r, _ in adc}) == 2
             and len(driver) == 1 and driver[0][1] == "6"
@@ -195,3 +196,38 @@ def verify_export(candidate, item, scope, xml):
             "references": ["https://www.ti.com/lit/ds/symlink/ads8588s.pdf#page=31",
                            "https://www.ti.com/lit/ds/symlink/ref50.pdf#page=26",
                            "https://www.ti.com/lit/ds/symlink/opa2192.pdf#page=8"]}
+
+
+def warning_witnesses(candidate, item, evidence):
+    """Associate the narrow REF25/ERC advisories with verified physical pad UUIDs."""
+    from . import sexp
+    from .materials import properties
+
+    records, snapshot = candidate["block_records"], candidate["snapshot"]
+
+    def pad_ids(file):
+        source = snapshot.files[Path(file)].source
+        result = {}
+        for sym in sexp.children(sexp.parse(source), "symbol"):
+            ref = properties(sym).get("Reference")
+            for pin in sexp.children(sym, "pin"):
+                key = str(pin[1])
+                if uid := sexp.child(pin, "uuid"):
+                    result[ref, key] = str(uid[1])
+        return result
+
+    driver, = evidence["adc_ref_driver"]
+    source, = records[item.block]["sheets"]
+    driver_ids = pad_ids(source)
+    # Reference IC source and return are manufacturer-verified and the complete
+    # REF25 network has a sole source and two role-checked consumers.
+    profiled = {driver_ids[driver], driver_ids[driver[0], "4"]}
+    pairs = set()
+    for file in records[item.analog_companions.adc]["sheets"]:
+        ids = pad_ids(file)
+        adc, = [ref for ref, _ in evidence["adc_ref_consumers"] if (ref, "35") in ids]
+        cap, = [ref for ref, _ in evidence["adc_ref_caps"] if (ref, "2") in ids]
+        # Only the added reference dielectric's return versus the verified ADC
+        # analog ground: no other unspecified pin on this device is exempted.
+        pairs.add(frozenset((ids[adc, "35"], ids[cap, "2"])))
+    return profiled, pairs

@@ -289,7 +289,7 @@ def _parts(state, item, materials, plan, source, load):
 
 
 def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), advisory=None, *,
-               project=None, exports=None, retained_pins=frozenset()):
+               project=None, exports=None, retained_pins=frozenset(), verified_warning_pairs=frozenset()):
     # A pre-existing defect on an unrelated sheet must not authorize a new
     # defect of the same type elsewhere. Use the full physical item identity.
     owned_paths = {p.instance_path for p in candidate.pages if p.file.as_posix() in owned}
@@ -328,15 +328,17 @@ def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), 
             pins = affected & {i.get("uuid") for i in hit.get("items", [])}
             if pins and pins <= retained_pins:
                 touched = False
+        witness = frozenset(i.get("uuid") for i in hit.get("items", []))
         if (hit['severity'] == 'warning' and hit['type'] == 'pin_to_pin'
                 and 'unspecified' in hit.get('description', '').casefold()
-                and any(i.get('uuid') in profiled for i in hit.get('items', []))):
+                and (bool(witness & profiled) or (len(witness) == 2 and witness in verified_warning_pairs))):
             # Same non-blocking category as KiCad.check, narrowed to the proven actual pins.
             if advisory is not None:
                 advisory.append(hit)
             continue
         if touched or not previous[key]:
-            errors.append(f"{hit['type']}: {hit.get('description', '')}")
+            endpoints = " / ".join(str(i.get("description", "")) for i in hit.get("items", [])[:2])
+            errors.append(f"{hit['type']}: {hit.get('description', '')}" + (f" [{endpoints}]" if endpoints else ""))
         else:
             previous[key] -= 1
             carried += 1

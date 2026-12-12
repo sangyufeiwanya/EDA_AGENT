@@ -408,6 +408,29 @@ class RevisionTests(unittest.TestCase):
             with self.assertRaisesRegex(DesignError, "ERC"):
                 repair._check_erc(old, new, snap, snap, owned)
 
+    def test_erc_warning_witness_only_on_exact_qualified_endpoint_pair(self):
+        snap = self.state["snapshot"]
+        paths = [{"uuid_path": p.instance_path, "violations": []} for p in snap.pages]
+        old, new = self.root / "before-physical.json", self.root / "after-physical.json"
+        old.write_text(json.dumps({"sheets": paths}))
+        witness = {frozenset(("adc-ground", "reference-cap-ground"))}
+        allowed = {"type": "pin_to_pin", "severity": "warning", "description": "Unspecified and Passive",
+                   "items": [{"uuid": "adc-ground"}, {"uuid": "reference-cap-ground"}]}
+        owned = {snap.pages[-1].file.as_posix()}
+        paths[-1]["violations"] = [allowed]
+        new.write_text(json.dumps({"sheets": paths}))
+        logged = []
+        repair._check_erc(old, new, snap, snap, owned, advisory=logged, verified_warning_pairs=witness)
+        self.assertEqual(logged, [allowed])
+        for variant in ({**allowed, "severity": "error"},
+                        {**allowed, "items": [{"uuid": "adc-ground"}, {"uuid": "incorrect-pin"}]},
+                        {**allowed, "type": "power_pin_not_driven"}):
+            paths[-1]["violations"] = [variant]
+            new.write_text(json.dumps({"sheets": paths}))
+            with self.assertRaisesRegex(DesignError, "ERC"):
+                repair._check_erc(old, new, snap, snap, owned, verified_warning_pairs=witness)
+
+
     def test_web_retry_after_restart_scoped_to_current_hold_and_original_queue(self):
         path = self.root / "history.sqlite3"
         m = JobManager(history_path=path)
