@@ -410,8 +410,16 @@ string number from parts[part].pins. Examples of syntax only: {"name":"BUS","sha
 {"name":"LOCAL","shared":false,"pins":[["U1","2"],["R1","1"],["C1","1"]]}, "no_connects":[["U1","4"]].
 Never combine ref and pin into a single string, repeat a pin, or put a net name inside pins. Do not invent C-numbers,
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
-and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
-only one template. Each material_accessories entry is a verified removable assembly item: never place its
+and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder.
+For block.copies > 1 return ONE physical template for block.channels_per_copy channels, not the whole board.
+The program creates and annotates every copy. For port_contract.expanded_names_in_copy_order, emit the
+literal KEYS as shared net names. The VALUES are output examples only, never a list to wire together.
+For example, if "IN{ch1}" maps to ["IN1","IN9"], return a single shared "IN{ch1}" with the actual
+pin of this one template, not IN1 or IN9. Do not duplicate a package for another copy. A repeated
+block may still require multiple physical packages within one template. When template_repair is present,
+the expanded_attempt is rejected. Use previous_drawing only as a draft for the current findings;
+base_attempt is not an electrical approval. Do not re-create the expanded circuit.
+Each material_accessories entry is a verified removable assembly item: never place its
 ref or order code on the PCB, never permanently short the removable positions. In each mount keep the exact
 header and resistor refs. Wire the header's pin 1 to line1, pin 3 to line3 and pin 2 only to one end of
 the specified 120-ohm resistor, whose other end goes to pin 3. Use each material_substitutions entry's verified replacement for its specified function,

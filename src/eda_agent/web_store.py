@@ -174,9 +174,12 @@ class RunStore:
                 (run_id, version))]
 
     def copy_checkpoint(self, source: str, target: str, stage: str, *, source_stage: str | None = None,
-                        prepare: Callable[[dict], None] | None = None) -> None:
+                        prepare: Callable[[dict], None] | None = None,
+                        required_file: tuple[str, str] | None = None) -> None:
         def write() -> None:
             state, manifest = self._checkpoint(source, source_stage or stage)
+            if required_file and manifest.get(required_file[0]) != required_file[1]:
+                raise DesignError("所选草稿与原检查点的文件摘要不符")
             if prepare:
                 prepare(state)
             for digest in set(manifest.values()):

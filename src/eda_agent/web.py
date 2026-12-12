@@ -36,6 +36,7 @@ from .schematic_blocks import BlockPlan, acquisition_findings
 from .schematic_replay import legacy_blocks
 from .sourcing import bind_confirmation, bind_substitution
 from .spec import BoardRules, DesignError, Point
+from .strap_repair import StrapRepair, bind_repair
 from .web_schematic import read_saved_schematic
 from .web_store import RunStore, history_owner
 from .workflow import RunInputs, State, build_handoff, build_workflow, default_run_output, is_blank_project, next_output_path
@@ -732,7 +733,8 @@ class JobManager:
 
     def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None,
               output: str | Path | None = None, material_substitution: dict | None = None,
-              material_confirmation: dict | None = None, material_accessory: dict | None = None) -> Job:
+              material_confirmation: dict | None = None, material_accessory: dict | None = None,
+              strap_repair: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -743,8 +745,9 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
-            if sum(item is not None for item in (material_substitution, material_confirmation, material_accessory)) > 1:
-                raise DesignError("换型、同型号补证和非焊接附件只能提交一项")
+            options = (material_substitution, material_confirmation, material_accessory, strap_repair)
+            if sum(item is not None for item in options) > 1:
+                raise DesignError("换型、同型号补证、非焊接附件和固定模式修复只能提交一项")
             prepare = None
             if material_substitution is not None:
                 prepare = partial(bind_substitution, proposal=material_substitution, task=request.task or "")
@@ -756,6 +759,17 @@ class JobManager:
                     stage == previous.failed_stage == "resolve_block_materials" and previous.status == "failed"
                     and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
                 raise DesignError("仅支持自主度 3 新建工程在物料核验失败后补充证据或指定换型")
+            required_file = None
+            if strap_repair is not None:
+                if not (stage == previous.failed_stage == "draw_function_block" and previous.status == "failed"
+                        and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
+                    raise DesignError("仅允许在自主度 3 新建工程的绘制失败检查点恢复固定模式")
+                try:
+                    proposal = StrapRepair.model_validate(strap_repair)
+                except ValidationError as error:
+                    raise DesignError("固定模式修复参数无效：" + error.errors(include_input=False)[0]["msg"]) from error
+                prepare = partial(bind_repair, proposal=proposal, task=request.task or "")
+                required_file = (proposal.source, proposal.sha256)
             if agent_config is not None:
                 read_config(agent_config)
                 request = replace(request, agent_config=agent_config)
@@ -771,7 +785,7 @@ class JobManager:
                 )
                 self.store.copy_checkpoint(previous.id, job.id, stage,
                                           source_stage="summarize" if copy_final else None,
-                                          prepare=prepare)
+                                          prepare=prepare, required_file=required_file)
             except Exception:
                 self.store.delete(job.id)
                 raise
@@ -990,6 +1004,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                                                      material_substitution=payload.get("material_substitution"),
                                                      material_confirmation=payload.get("material_confirmation"),
                                                      material_accessory=payload.get("material_accessory"),
+                                                     strap_repair=payload.get("strap_repair"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

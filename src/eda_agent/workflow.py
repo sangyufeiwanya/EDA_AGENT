@@ -9,10 +9,11 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import assembly, feedback, pin_contracts, sexp, sourcing
+from . import assembly, feedback, pin_contracts, sexp, sourcing, strap_repair
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
+from .compact_templates import expanded_template_error, recover_template_context, validate_placement_constraints
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
@@ -567,6 +568,7 @@ def draw_function_block(state: State) -> dict:
     design = pin_contracts.reviewed_design(state["schematic_design"], materials)
     previous_reply = None
     guard = record.get("feedback_guard", {})
+    strap = record.pop("pending_strap_repair", None)
     if previous := guard.get("response") or record.get("drawing_response"):
         try:
             reply_path = folder / f"drawing-{previous:02d}.json"
@@ -595,14 +597,21 @@ def draw_function_block(state: State) -> dict:
                    "material_confirmations": record.get("material_confirmations", [])}
         if guard and guard["finding"] not in context["findings"]:
             context["findings"] = [guard["finding"], *context["findings"]]
-        if previous_reply and previous_reply.drawing:
+        if not guard and previous_reply and previous_reply.drawing:
+            recover_template_context(context, folder, block, record, previous_reply, materials)
+        if previous_reply and previous_reply.drawing and "template_repair" not in context:
             try:
                 prior = normalize_pin_edges(previous_reply.drawing, context["parts"], block.shared)
                 context["previous_drawing"] = prior.model_dump(mode="json")
             except DesignError:
                 pass  # Preserve the finding, not an ambiguous failed draft as an example to copy.
-        reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
-        if reply.drawing is not None:
+        if strap:
+            reply, audit = strap_repair.recover(state, plan, block, record, strap, context)
+            if inputs.review_progress:
+                inputs.review_progress(reply.summary)
+        else:
+            reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
+        if reply.drawing is not None and not strap:
             record["drawing_response"] = attempt
         if guard and (reply.interface_issue or reply.missing_materials):
             raise DesignError("档位修复仅调整已核实的现有电阻支路，不改共享接口或物料。")
@@ -627,6 +636,8 @@ def draw_function_block(state: State) -> dict:
             raise DesignError("功能块缺少绘图回执")
         if extra := {p.part for p in reply.drawing.placements} - set(record["codes"]):
             raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
+        if problem := expanded_template_error(block, context["port_contract"], reply.drawing):
+            raise DesignError(problem)
         canonical = normalize_pin_edges(reply.drawing, context["parts"], block.shared)
         if canonical is not reply.drawing:
             reply = reply.model_copy(update={"drawing": canonical})
@@ -637,29 +648,27 @@ def draw_function_block(state: State) -> dict:
         assembly.validate_drawing(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
             raise DesignError("；".join(findings))
+        strap_repair.validate_retained_profile(record, block, reply.drawing, materials)
         feedback.validate_drawing(record, reply.drawing, materials)
-        for ref, code in record.get("pin_repair_parts", {}).items():
-            if not any(p.ref == ref and p.part == code for p in reply.drawing.placements):
-                raise DesignError(f"引脚修复须保留原器件 {ref} {code}，不得删除、换型或更换位号")
-        for sub in record.get("material_substitutions", []):
-            if not any(p.part == sub["lcsc_part"] for p in reply.drawing.placements):
-                raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")
-        for confirmation in record.get("material_confirmations", []):
-            part = confirmation["part"]
-            placed = {p.ref for p in reply.drawing.placements if p.part == part["lcsc_part"]}
-            required = confirmation.get("minimum_placements", 1)
-            if len(placed) < required:
-                raise DesignError(f"功能块未使用已补证的全部物料 {part['lcsc_part']} {part['mpn']}："
-                                  f"每份模板至少需 {required} 个独立位号，实际 {len(placed)} 个")
+        validate_placement_constraints(record, reply.drawing)
         for net, ref, pin in record.get("redraw_ports", []):
             drawn = next((n for n in reply.drawing.nets if n.shared and n.name == net), None)
             if drawn is not None and (ref, pin) not in drawn.pins:
                 raise DesignError(f"{net} 须连接修订确认的真实端点 {ref}.{pin}，不能仅添标签或换接其他引脚。")
+
+        def preflight(candidate, refs):
+            strap_repair.verify_recovery(state, block, reply, audit, candidate, refs)
+
         try:
             snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
-                                                previous_refs=record.get("references"))
+                                                previous_refs=record.get("references"),
+                                                before_write=preflight if strap else None)
         except StubConflict as conflict:
+            if strap:
+                raise  # A selected historical draft does not authorize unrelated movement.
             reply, snapshot, references = recover_clearance(state, plan, block, reply, record, conflict)
+        if strap:
+            record.update(drawing_response=attempt, strap_repairs=[audit])
         write_library_tables(state, snapshot)
     except AgentUnavailable:
         raise
@@ -687,6 +696,11 @@ def draw_function_block(state: State) -> dict:
         issue = InterfaceIssue(reason=str(error), networks=error.networks)
         return {**updates, **request_interface_repair(state, block.id, record, issue, draft_mismatch=mismatch)}
     except DesignError as error:
+        if strap:
+            # Never fall through to an unrelated agent redraw after a rejected explicit operation.
+            record["drawing_findings"] = [str(error)]
+            return save_block(state, block.id, record, action="drawing", status="failed",
+                              failed_stage="draw_function_block", reason=f"{block.id}：{error}")
         return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
     queue = state["block_queue"][1:]
     record.pop("redraw_ports", None)

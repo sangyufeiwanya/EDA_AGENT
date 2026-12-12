@@ -88,7 +88,7 @@ def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: 
     raise DesignError(f"{conflict} 在原位周围 {_RADIUS * _GRID:g} mm 内无安全空位，未更改图页。")
 
 
-def _check_pages(tool: KiCad, snapshot: SchematicSnapshot, references: dict, block: Block,
+def verify_candidate_pages(tool: KiCad, snapshot: SchematicSnapshot, references: dict, block: Block,
                  drawing: CompactDrawing, report: dict):
     """Verify each exact candidate page, isolated from stale or incomplete neighboring blocks."""
     with TemporaryDirectory(prefix=".placement-", dir=tool.output) as root:
@@ -100,7 +100,7 @@ def _check_pages(tool: KiCad, snapshot: SchematicSnapshot, references: dict, blo
             xml = load_netlist_xml(trial.export_netlist(page, name=f"check-{copy + 1}"))
             issues = partition_findings({file: physical}, xml)
             if issues:
-                raise DesignError(f"{file} 避让后的真实网表未通过：" + "；".join(msg for _, msg, _ in issues[:5]))
+                raise DesignError(f"{file} 候选图页真实网表未通过：" + "；".join(msg for _, msg, _ in issues[:5]))
             report["verified_sheets"].append(file)
 
 
@@ -118,7 +118,7 @@ def recover_clearance(state: dict, plan: BlockPlan, block: Block, reply: BlockRe
     conflict = first
 
     def check(snapshot, refs):
-        _check_pages(tool, snapshot, refs, block, reply.drawing, report)
+        verify_candidate_pages(tool, snapshot, refs, block, reply.drawing, report)
         path = drawing_report(inputs.output, block, {**record, "normalized_placements": attempt})
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(reply.model_dump_json(indent=2), encoding="utf-8")
