@@ -1,6 +1,7 @@
 """Exercise gain changes by connectivity instead of replacing same-code devices."""
 
 from types import SimpleNamespace
+from pathlib import Path
 import unittest
 from eda_agent import analog_companions as c
 from eda_agent.schematic_drawing import CompactDrawing
@@ -47,3 +48,25 @@ class AnalogueCompanionTests(unittest.TestCase):
         d.nets[0].name = "ADC1_CS"
         with self.assertRaises(DesignError):
             c.confirm_saved_interface(b, d)
+
+
+    def test_warning_witness_is_both_ends_of_each_cap_on_its_own_copy(self):
+        def page(devices):
+            return SimpleNamespace(source="(kicad_sch "+
+                " ".join('(symbol (property "Reference" "' + ref + '") ' +
+                         " ".join('(pin "' + pin + '" (uuid "' + ref + '-' + pin + '"))' for pin in pins) + ')'
+                         for ref, pins in devices.items()) + ")")
+
+        files = {Path("s"): page({"U2": ["4", "6"]}),
+                 Path("a"): page({"U10": ["35", "42"], "C9": ["1", "2"]}),
+                 Path("b"): page({"U20": ["35", "42"], "C10": ["1", "2"]})}
+        candidate = {"snapshot": SimpleNamespace(files=files),
+                     "block_records": {"source": {"sheets": ["s"]}, "adc": {"sheets": ["a", "b"]}}}
+        item = SimpleNamespace(block="source", analog_companions=SimpleNamespace(adc="adc"))
+        proof = {"adc_ref_driver": [("U2","6")], "adc_ref_consumers": [("U10","42"),("U20","42")],
+                 "adc_ref_caps": [("C9", "1"),("C10", "1")]}
+        actual, pairs = c.warning_witnesses(candidate, item, proof)
+        self.assertEqual(actual, {"U2-4","U2-6"})
+        self.assertEqual(pairs, {frozenset(pair) for pair in [
+            ("U10-35","C9-2"), ("U10-42","C9-1"), ("U20-35","C10-2"), ("U20-42","C10-1")]})
+        self.assertNotIn(frozenset(("U10-42","C10-1")), pairs)

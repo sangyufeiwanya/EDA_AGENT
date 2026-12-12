@@ -227,7 +227,8 @@ def warning_witnesses(candidate, item, evidence):
         ids = pad_ids(file)
         adc, = [ref for ref, _ in evidence["adc_ref_consumers"] if (ref, "35") in ids]
         cap, = [ref for ref, _ in evidence["adc_ref_caps"] if (ref, "2") in ids]
-        # Only the added reference dielectric's return versus the verified ADC
-        # analog ground: no other unspecified pin on this device is exempted.
-        pairs.add(frozenset((ids[adc, "35"], ids[cap, "2"])))
+        # Both ends of the same verified bypass: ADC REFIN and analog ground.
+        # ERC may choose either representative connection. No other pad
+        # combinations on the device or capacitor inherit these witnesses.
+        pairs.update(frozenset((ids[adc, a], ids[cap, c])) for a, c in (("35", "2"), ("42", "1")))
     return profiled, pairs
