@@ -20,6 +20,7 @@ from eda_agent.kicad import write_project
 from eda_agent.materials import MaterialLibrary
 from eda_agent.schematic_blocks import Block, BlockReply, commit_block, drawing_digest
 from eda_agent.spec import DesignError
+from eda_agent.scoped_evidence import scope_drawn_parts
 from eda_agent.web import Job, JobManager, create_server, parse_run_request
 
 
@@ -72,10 +73,45 @@ def review(backend, prompt, cls, **kwargs):
     payload = json.loads(prompt[prompt.index('{"task":'):])
     passed = {"verdict": "pass", "evidence": "fixture"}
     return cls(input_path=passed, surge_and_ratings=passed, buck_and_support=passed,
+               **({"load_and_capacity": passed} if "schematic_budget" in payload else {}),
                prior_findings=[dict(id=k, **passed) for k in payload["prior_findings"]])
 
 
 class ReviewScopeTests(unittest.TestCase):
+    def test_legacy_bypass_usage_is_not_a_bootstrap_rating_or_connection(self):
+        code = "C14663"
+        original = dict(lcsc_part=code, refs=["C3"], mpn="CC0603KRX7R9BB104",
+            datasheet_url="https://datasheet.lcsc.com/datasheet/pdf/23ccee80ee542e7cf156a772bb589942.pdf?productCode=C14663",
+            pin_mapping="Pad 1 to VIN_24V rail, Pad 2 to GND; local high-frequency bypass at the protection chain output",
+            ratings="MLCC: 100nF +/-10%, 50V, X7R, 0603 (1608 metric), YAGEO; 50V rating sufficient because SMBJ26A clamps VIN_24V to 42.1V max",
+            package_and_pads="SMD 0603 (1608 metric), 2 pads")
+        pins = [dict(name=n, number=n, type="passive") for n in ("1", "2")]
+        owner = {"part_evidence": {code: original}, "library_pins": {code: {"mpn": original["mpn"], "pins": pins}}}
+        drawing = repair.CompactDrawing.model_validate(draw({"C4": code, "C5": code},
+            {"BOOT": "C4.1", "SW": "C4.2", "+5V": "C5.1", "GND": "C5.2"}))
+        prior = deepcopy(owner)
+        scope_drawn_parts(owner, "part_evidence", drawing, references={"C4": "C31", "C5": "C32"})
+        current = owner["part_evidence"][code]
+        self.assertEqual(original, prior["part_evidence"][code])
+        self.assertEqual(current["refs"], ["C4", "C5"])
+        self.assertEqual(current["ratings"], original["ratings"].split(";")[0])
+        self.assertNotIn("VIN_24V", current["pin_mapping"])
+        for key in ("mpn", "datasheet_url", "package_and_pads", "lcsc_part"):
+            self.assertEqual(current[key], original[key])
+        self.assertEqual(owner["project_usage"]["C4"]["physical_ref"], "C31")
+        self.assertEqual(owner["project_usage"]["C4"]["pins"], {"1": "BOOT", "2": "SW"})
+        self.assertEqual(owner["project_usage"]["C5"]["pins"], {"1": "+5V", "2": "GND"})
+        # A new, potentially conflicting manufacturer statement is not an old example.
+        different = deepcopy(prior)
+        different["part_evidence"][code]["ratings"] += "; unknown lower rating"
+        different["part_evidence"][code]["pin_mapping"] += "; unknown polarity"
+        scope_drawn_parts(different, "part_evidence", drawing)
+        self.assertIn("unknown lower rating", different["part_evidence"][code]["ratings"])
+        self.assertIn("unknown polarity", different["part_evidence"][code]["pin_mapping"])
+        owner["project_usage"]["C4"]["pins"]["1"] = "GND"
+        with self.assertRaises(DesignError):
+            scope_drawn_parts(owner, "part_evidence", drawing)
+
     def test_fuse_description_is_part_specific_and_never_overrides_the_original_task(self):
         drawing = SimpleNamespace(placements=[SimpleNamespace(ref="F1", part="C44669")])
         parts = {"C44669": SimpleNamespace(mpn="0452001.MRL")}
@@ -157,6 +193,11 @@ class RevisionTests(unittest.TestCase):
             return workflow.draw_function_block(self.state)
 
     def use_profile(self):
+        basis = {"basis": "fixture", "sources": ["https://example.org/fixture.pdf"]}
+        self.proposal["schematic_assumptions"] = dict(operating_case="fixture", vin_min_v=21.6,
+            input_drop_v=1, efficiency_floor=0.8, source_available_a=1.0, vout_max_v=5.2,
+            buck_output_budget_a=1, load_budget=[dict(blocks=[OTHER], current_ma=670, **basis)],
+            support_basis=[basis])
         owner = self.proposal["owners"][SOURCE]
         owner["drawing"]["placements"][2]["part"] = SMBJ
         owner["materials"][0] = evidence(SMBJ, ["D2"])
@@ -173,11 +214,60 @@ class RevisionTests(unittest.TestCase):
 
     def test_verified_pin_profile_with_native_unspecified_erc_warnings(self):
         self.use_profile()
-        result = self.run_revision()
+        old = self.state["schematic_design"]["materials"][fixture.JACK]
+        old.update(datasheet_url="https://datasheet.lcsc.com/datasheet/pdf/774f77501d8e260538e3ee59c3ecee93.pdf?productCode=C395868",
+                   ratings="300V/16A; CAN bus signal levels are far below these limits",
+                   package_and_pads="5.08mm pitch, 1x2P, H=14.1mm above board, 3 instances in this block")
+        def inspect(backend, prompt, cls, **kwargs):
+            data = json.loads(prompt[prompt.index('{"task":'):])
+            self.assertIn("CAN1_H", data["prior_findings"]["requested"])
+            supply = data["circuits"][SOURCE]
+            self.assertNotIn("CAN", json.dumps(supply["part_evidence"]))
+            jack = supply["part_evidence"][fixture.JACK]
+            self.assertIn("H=14.1mm", jack["package_and_pads"])
+            self.assertNotIn("instances", jack["package_and_pads"])
+            self.assertEqual(jack["ratings"], "300V/16A")
+            self.assertEqual(supply["project_usage"]["J1"]["pins"], {"1": "VIN_J1", "2": RETURN})
+            self.assertEqual(data["circuits"][BUCK]["project_usage"]["U1"]["no_connects"], ["6"])
+            calc = data["schematic_budget"]["derived"]
+            self.assertEqual(calc["remaining_5v_ma"], 330)
+            self.assertAlmostEqual(calc["source_at_budget_a"], 5.2 / (0.8 * 20.6))
+            self.assertEqual(data["schematic_budget"]["downstream"][OTHER]["packages_in_all_copies"][LOAD], ["LOAD", 1])
+            return review(backend, prompt, cls, **kwargs)
+        result = self.run_revision(inspect)
         self.assertFalse(result.get("status"), result.get("reason"))
         audit = json.loads((self.out / result["artifacts"]["power_revision"]).read_text(encoding="utf-8"))
         self.assertGreater(len(audit["profiled_pin_warnings"]), 0)
         self.assertEqual(len(audit["profiled_pin_warnings"]), audit["erc"]["warnings"])
+
+        self.assertEqual(audit["original_part_evidence"][SOURCE][fixture.JACK], old)
+        self.assertIn("CAN", result["schematic_design"]["materials"][fixture.JACK]["ratings"])
+        for data in result["schematic_design"]["power_revision"].values():
+            self.assertEqual(data["schematic_budget"], audit["schematic_budget"])
+
+    def test_load_budget_rejects_incomplete_and_unverified(self):
+        self.use_profile()
+        for change in (lambda a: a.update(source_available_a=0.31), lambda a: a.update(vin_min_v=25),
+                       lambda a: a.update(input_drop_v=20), lambda a: a.update(efficiency_floor=1.0),
+                       lambda a: a.update(buck_output_budget_a=2.01), lambda a: a.update(support_basis=[]),
+                       lambda a: a.update(approved=True), lambda a: a["load_budget"][0].update(current_ma=1000),
+                       lambda a: a["load_budget"][0].update(blocks=[SOURCE]),
+                       lambda a: a["load_budget"][0].update(blocks=[OTHER, "invented"]),
+                       lambda a: a["load_budget"][0].update(sources=["file:///fixture"])):
+            claim = deepcopy(self.proposal)
+            change(claim["schematic_assumptions"])
+            with self.assertRaises(DesignError):
+                repair.bind_revision(self.state, claim, TASK)
+        self.proposal["schematic_assumptions"]["load_budget"][0]["sources"] = [
+            "https://datasheet.lcsc.com/datasheet/pdf/e6935943fc6b1bbf350a1a0f3e90dc4a.pdf?productCode=C6186#page=3"]
+        def unresolved(*args, **kwargs):
+            answer = review(*args, **kwargs)
+            answer.load_and_capacity = repair.Check(verdict="unresolved", evidence="missing thermal evidence")
+            return answer
+        result = self.run_revision(unresolved)
+        self.assertEqual(result["status"], "needs_human_review")
+        self.assertIn("missing thermal evidence", result["reason"])
+        self.assertEqual(self.snapshot, {p: (self.out/p).read_bytes() for p in self.snapshot})
 
     def test_stage(self):
         result = self.run_revision()

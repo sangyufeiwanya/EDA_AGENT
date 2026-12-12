@@ -12,6 +12,7 @@ from .pin_contracts import CONTRACTS, check_drawing, check_export, finding
 from .schematic_drawing import CompactDrawing
 from .schematic_blocks import block_library
 from .schematic_project import SchematicProject, SchematicSnapshot
+from .scoped_evidence import scope_drawn_parts
 from .spec import AgentUnavailable, DesignError
 
 
@@ -205,11 +206,15 @@ Do not edit.
             context["current_power_revision"] = revised
             context["scope_note"] = ("Check the two actual supply circuits together, using each local template's "
                 "references mapping. They supersede prior supply assumptions and component-usage examples. "
-                "Independently recheck their actual pins and ratings; pulse limits are not a certification claim.")
+                "Independently check physical ratings and provisional schematic load estimates against the actual "
+                "task and current downstream loads. They are not a claim of bench or certification results.")
         if accessories := design.get("assembly_accessories", {}).get(file):
             context["assembly_accessories"] = accessories
         if compact := drawings.get(file):
             context.update(drawing=compact, library_pins=block_library(materials, list(evidence)))
+            if evidence:
+                accepted = CompactDrawing.model_validate({k: compact[k] for k in CompactDrawing.model_fields if k in compact})
+                scope_drawn_parts(context, "manufacturer_evidence", accepted, originals=material_evidence)
         else:
             context["schematic"] = drawing.source
         if (original := source_sheets.get(file)) and original != drawing.source:

@@ -18,7 +18,7 @@ from xml.etree.ElementTree import ParseError
 
 from pydantic import Field, ValidationError
 
-from . import assembly, material_usage, pin_contracts, power_profiles, sexp, sourcing
+from . import assembly, material_usage, pin_contracts, power_budget, power_profiles, sexp, sourcing
 from .agent_backends import QoderCLI, run_structured
 from .compact_templates import validate_placement_constraints
 from .erc_witness import Witnesses
@@ -31,6 +31,7 @@ from .schematic_blocks import (BlockPlan, BlockReply, accepted_drawing, block_li
                                drawing_digest, drawing_report, shared_sheet_owners, write_block_report)
 from .schematic_drawing import CompactDrawing, DrawingRecord, symbol_pins
 from .schematic_replay import RENDERER_REVISION
+from .scoped_evidence import scope_drawn_parts
 from .spec import DesignError
 
 
@@ -60,6 +61,7 @@ class Revision(DrawingRecord):
     producer: Endpoint
     converter_vin: Endpoint
     limits: Limits
+    schematic_assumptions: power_budget.SchematicAssumptions | None = None
     owners: dict[str, Owner] = Field(min_length=2, max_length=2)
 
 
@@ -77,6 +79,10 @@ class EngineeringReview(DrawingRecord):
     surge_and_ratings: Check
     buck_and_support: Check
     prior_findings: list[Disposition]
+
+
+class BudgetReview(EngineeringReview):
+    load_and_capacity: Check
 
 
 def _require(condition, message):
@@ -137,6 +143,7 @@ def _scope(state, item, task):
     _require(24 <= v.vin_max_v <= v.tvs_standoff_v < v.tvs_clamp_v < v.converter_max_v < v.converter_abs_v,
              "24V 工作上限、TVS 反向工作电压、指定脉冲钳位、降压工作及绝对最大额定值未留裕量")
     _check_path(item, source, load, issue, usage)
+    power_budget.calculate(item, plan)
     return plan, source, load, issue
 
 
@@ -346,6 +353,9 @@ def _review(state, item, issue, candidate, evidence, audit, folder):
     previous = {"pending": issue["reason"], "requested": issue["requested"]}
     data = {"task": inputs.task, "rail": item.rail, "producer": item.producer, "converter_vin": item.converter_vin,
             "assumed_limits": item.limits.model_dump(), "prior_findings": previous, "circuits": {}}
+    if "schematic_budget" in audit:
+        data["schematic_budget"] = audit["schematic_budget"]
+    archive = audit["original_part_evidence"] = {}
     for key, owner in item.owners.items():
         before = state["block_records"][key]
         for field in ("requested", "materials_findings", "drawing_findings"):
@@ -357,8 +367,12 @@ def _review(state, item, issue, candidate, evidence, audit, folder):
                    "library_pins": block_library(candidate["materials"], used),
                    "part_evidence": scoped,
                    "physical": audit["owner_evidence"][key]}
+        archive[key] = {code: evidence[code] for code in used}
         material_usage.project_context(circuit, "part_evidence", before.get("material_usages"))
+        refs, = audit["owner_evidence"][key]["references"].values()
+        scope_drawn_parts(circuit, "part_evidence", owner.drawing, references=refs, originals=evidence)
         data["circuits"][key] = circuit
+    audit["review_circuits"] = data["circuits"]
     audit["prior_findings"] = previous
     data["design_scope"] = audit["design_scope"]
     data["profiled_pin_warnings"] = len(audit["profiled_pin_warnings"])
@@ -371,15 +385,36 @@ after the fuse, series diode polarity and reverse voltage, input capacitance, ph
 Check maximum normal input, stand-off, specified pulse/current clamp, all exposed components' ratings and
 converter recommended operating range separately from absolute maximum. The pulse is a design assumption,
 not IEC certification. Check controller pinout including exposed pad, support network, feedback, operating
-mode, load margin and output. Independently dispose of every prior_findings ID exactly once. Prior prose may
+mode, load margin and output. Each circuit uses local drawing refs. project_usage maps each local ref to
+its actual annotated physical_ref and physical pin nets/NCs. It is not proof of suitability. Recheck voltage
+across both terminals (e.g. BOOT to SW rather than SW to GND), polarity and all ratings in this use.
+Independently dispose of every prior_findings ID exactly once. Prior prose may
 be wrong or obsolete after replacement. Give concrete evidence for each disposition. Return unresolved on
 missing or contradictory evidence. No edits, scripts, alternative proposals or additional instructions.\n"""
-    review = run_structured(backend, prompt + json.dumps(data, ensure_ascii=False), EngineeringReview,
+    response = EngineeringReview
+    if "schematic_budget" in data:
+        response = BudgetReview
+        prompt += """This is a prototype schematic review under explicit provisional assumptions, not release
+qualification. In load_and_capacity recompute the +5V equivalent current at the stated operating case.
+Check every downstream package group and copy, simultaneous loads, conversion/ground currents, branch
+limits, efficiency, source and thermal plausibility and remaining headroom. Distinguish ratings, typical
+curves, estimates and guaranteed limits. Use the actual task and proposed budget; do not silently substitute
+an IC's full-rated current as a system requirement. In buck_and_support verify the actual feedback range,
+frequency, LC and effective capacitance rationale against manufacturer guidance. Identify what still needs
+bench validation separately; no lab results are supplied. A schematic pass requires defensible paper
+sizing, not a claim of measured stability, transient, thermal or surge compliance. Missing, inconsistent
+or insufficient design evidence, unsupported assumptions and unsatisfied user requirements are unresolved.
+"""
+    review = run_structured(backend, prompt + json.dumps(data, ensure_ascii=False), response,
         cwd=inputs.output, schema=folder / "schema.json", response_file=folder / "review.json", log=folder / "review.log",
         role="You are an independent electrical reviewer. Only evaluate evidence. Do not change any files.")
     audit["review"] = review.model_dump(mode="json")
     _require(sorted(entry.id for entry in review.prior_findings) == sorted(previous), "独立审核未逐项、唯一回应原发现")
-    for check in [review.input_path, review.surge_and_ratings, review.buck_and_support, *review.prior_findings]:
+    checks = [review.input_path, review.surge_and_ratings, review.buck_and_support, *review.prior_findings]
+    if response is BudgetReview:
+        _require(isinstance(review, BudgetReview), "缺少原理图负载与供电余量复核")
+        checks.append(review.load_and_capacity)
+    for check in checks:
         _require(check.verdict == "pass", f"电源工程审核仍有未决项：{check.evidence}")
 
 
@@ -478,6 +513,9 @@ def _apply(state, item, audit, folder):
         audit["unchanged_off_scope_erc"] = carried
         if inputs.review_progress:
             inputs.review_progress(f"候选两页网表、ERC 核验通过，其他页保留 {carried} 项；提交独立工程审核")
+        if budget := power_budget.calculate(item, plan):
+            budget["downstream"] = power_budget.downstream_inventory(candidate, item, plan)
+            audit["schematic_budget"] = budget
         _review(state, item, issue, candidate, evidence, audit, folder)
         for key in item.owners:
             record = records[key]
@@ -495,6 +533,8 @@ def _apply(state, item, audit, folder):
                    "converter_vin": item.converter_vin, "rail": item.rail,
                    "circuits": {key: {"drawing": owner.drawing.model_dump(mode="json"),
                        "references": records[key]["references"]} for key, owner in item.owners.items()}}
+        if "schematic_budget" in audit:
+            context["schematic_budget"] = audit["schematic_budget"]
         candidate["schematic_design"]["power_revision"] = {file: context for file in owned}
         _publish(state, candidate, item, plan)
         audit["status"] = "reviewed"

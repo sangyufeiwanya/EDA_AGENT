@@ -62,6 +62,9 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 - `owners`：两项，按原块 ID 分别填写 `{drawing_digest, drawing, materials}`。摘要取原记录；`drawing` 是完整的单页 `CompactDrawing`（模板位号）；`materials` 仅填新增的同型号证据格式。跨页共用的新料各填本页位号，技术证据必须一致。已核验物料直接复用。新料优先从公共缓存按原导入规则核验。
 - `rail` 为 `VIN_24V`；`producer` 和 `converter_vin` 各为 `["模板位号","脚号"]`。保留端子接线，通过保险、保险后局部网的对地双向 TVS 和串联防反二极管供电。降压页须直接接该受保护轨，就地去耦，无第二输入保护链。
 - `limits` 必须列出 `vin_max_v, tvs_standoff_v, tvs_clamp_v, pulse_a, waveform_us, converter_max_v, converter_abs_v`；除波形 `"8/20"` 或 `"10/1000"` 外均为正数，须核对同一脉冲下的数据。它们是待核验的设计假设，不是认证、温升或实测结论。
+- `schematic_assumptions` 为原理图样机工况（LMR38020 必填）：`operating_case`、输入下限 `vin_min_v`、路径压降 `input_drop_v`、效率下限 `efficiency_floor`（0 到 1 之间）、外部连续供电能力 `source_available_a`、输出电压上限 `vout_max_v`、输出预算 `buck_output_budget_a`。分组 `load_budget: [{blocks, current_ma, basis, sources}]` 要覆盖 +5V 下游，`current_ma` 是该组全部副本、损耗折算到 +5V 的合计；`support_basis: [{basis, sources}]` 说明选型、降额、有效容量及环路等依据。每组附说明和 HTTPS 技术文档数组。独立复核会对照实际器件和副本计数检查估算；原理图通过不等于实板热、环路、瞬态或保护验证通过。
+
+审核按本页实际引脚、位号及未连接标识生成项目用途，不从复用料的旧用途推断接线。联合复核另存原始物料证据和全部旧问题；仅将已确认的旧接法示例与器件固有参数分开，不改公共库或其他工程。
 
 只在新子工程中暂存两页。将原图、候选图分别用 KiCad 导出 XML 和 ERC，按所有图页的实体端点比对；其他页既有问题原样保留，最终全局 ERC 仍必须通过。只有通过完整引脚契约核验的指定器件才可沿用原有 Unspecified 告警规则。独立工程审核逐项确认旧问题后，才同时发布两页、记录 `reports/power-revision-*/audit.json` 并按原队列继续。拒绝时保留两张旧图和未决项，不回退到自由重绘。完整测试载荷见 `tests/test_design_revision.py`，其中模拟物料不可用于生产。
 
