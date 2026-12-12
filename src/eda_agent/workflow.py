@@ -9,7 +9,8 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import assembly, design_revision, feedback, material_usage, pin_contracts, sexp, sourcing, spi_clock, strap_repair
+from . import (assembly, design_revision, feedback, material_usage, pin_contracts, rail_revision, sexp,
+               sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -409,6 +410,8 @@ def request_interface_repair(state: State, block_id: str, record: dict, issue: I
 def resolve_block_materials(state: State) -> dict:
     if state["block_records"].get(state["block_queue"][0], {}).get("pending_branch_findings"):
         return design_revision.hold("draw_function_block", "供电支路设计问题不能通过普通补料解决")
+    if state["block_records"].get(state["block_queue"][0], {}).get("rail_revision"):
+        return rail_revision.hold("resolve_block_materials")
     if state["block_records"].get(state["block_queue"][0], {}).get("design_revision"):
         return design_revision.hold("resolve_block_materials")
     inputs, plan, block, record, attempt, folder = block_state(state, "materials")
@@ -592,6 +595,21 @@ def resolve_block_materials(state: State) -> dict:
 def draw_function_block(state: State) -> dict:
     key = state["block_queue"][0]
     current = state["block_records"].get(key, {})
+    if current.get("pending_rail_revision"):
+        result, audit = rail_revision.apply(state)
+        records = result["block_records"]
+        if result.get("status"):
+            result["ai_summary"] = result["reason"]
+            write_block_report(state["inputs"].output, state["block_plan"], records, key,
+                               state["schematic_design"]["materials"])
+        else:
+            result.update(erc=None, schematic_review=None, revise_schematic=False,
+                          ai_summary=rail_revision.SUMMARY)
+        result["artifacts"] = {**unverified_artifacts(state["artifacts"]), "rail_revision": audit}
+        action = "drawing" if result.get("status") else next_block_action(records, result["block_queue"])
+        return {**result, "block_action": action}
+    if current.get("rail_revision"):
+        return rail_revision.hold("draw_function_block")
     if current.get("pending_design_findings") and current.get("pending_design_revision"):
         result, audit = design_revision.apply(state)
         records = result["block_records"]
@@ -909,6 +927,7 @@ def repair_block_interface(state: State) -> dict:
                 raise DesignError(reason) from error
             raise
         design_revision.guard_plan(state, revised)
+        rail_revision.guard_plan(state, revised)
         changed = {item.id for item in revised.blocks if item != original[item.id]}
         if not changed:
             raise DesignError("接口修订未变更任何功能块的范围或共享网络")
@@ -1134,6 +1153,8 @@ def _template_repairs(state: State, stage: str) -> dict:
 
 
 def review_schematic(state: State) -> dict:
+    if hold := rail_revision.verify_seal(state, "review_schematic"):
+        return hold
     if hold := design_revision.verify_seal(state, "review_schematic"):
         return hold
     if repairs := _template_repairs(state, "review_schematic"):
@@ -1278,6 +1299,8 @@ def exported_port_findings(state: State, netlist: Path) -> list[tuple[str, str, 
 
 
 def verify_schematic(state: State) -> dict:
+    if hold := rail_revision.verify_seal(state, "verify_schematic"):
+        return hold
     if hold := design_revision.verify_seal(state, "verify_schematic"):
         return hold
     if repairs := _template_repairs(state, "verify_schematic"):

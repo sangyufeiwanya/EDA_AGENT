@@ -30,6 +30,7 @@ from .agent_backends import read_config
 from .agent_stream import redact_log
 from .assembly import bind_accessory
 from .design_revision import bind_revision
+from .rail_revision import bind_rail_revision
 from .materials import pin_signature
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .schematic_ai import PartEvidence
@@ -737,7 +738,7 @@ class JobManager:
               output: str | Path | None = None, material_substitution: dict | None = None,
               material_confirmation: dict | None = None, material_accessory: dict | None = None,
               strap_repair: dict | None = None, material_usage: dict | None = None,
-              design_revision: dict | None = None) -> Job:
+              design_revision: dict | None = None, rail_revision: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -748,9 +749,10 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
-            options = (material_substitution, material_confirmation, material_accessory, strap_repair, material_usage, design_revision)
+            options = (material_substitution, material_confirmation, material_accessory, strap_repair,
+                       material_usage, design_revision, rail_revision)
             if sum(item is not None for item in options) > 1:
-                raise DesignError("换型、同型号补证、非焊接附件、固定模式修复、图页接线补证和双页修订只能提交一项")
+                raise DesignError("换型、补证、附件、固定模式修复、双页修订和负轨修订只能提交一项")
             prepare = None
             if material_substitution is not None:
                 prepare = partial(bind_substitution, proposal=material_substitution, task=request.task or "")
@@ -765,13 +767,15 @@ class JobManager:
                     and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
                 raise DesignError("仅支持自主度 3 新建工程在物料核验失败后补充证据或指定换型")
             required_file = None
-            if design_revision is not None:
+            if design_revision is not None or rail_revision is not None:
                 if not (stage == previous.failed_stage == "draw_function_block"
                         and previous.status == "needs_human_review" and request.mode == "new"
                         and request.autonomy == 3 and request.schematic_only and agent_config is None
                         and "summarize" in previous.retry_stages):
-                    raise DesignError("仅允许在原理图双页设计暂停点使用原配置提交联合修订")
-                prepare = partial(bind_revision, proposal=design_revision, task=request.task or "")
+                    raise DesignError("仅允许在原理图电源设计暂停点使用原配置提交修订")
+                prepare = (partial(bind_rail_revision, proposal=rail_revision, task=request.task or "")
+                           if rail_revision is not None else partial(bind_revision, proposal=design_revision,
+                                                                     task=request.task or ""))
             if strap_repair is not None:
                 if not (stage == previous.failed_stage == "draw_function_block" and previous.status == "failed"
                         and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
@@ -1018,6 +1022,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                                                      material_accessory=payload.get("material_accessory"),
                                                      material_usage=payload.get("material_usage"),
                                                      design_revision=payload.get("design_revision"),
+                                                     rail_revision=payload.get("rail_revision"),
                                                      strap_repair=payload.get("strap_repair"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))

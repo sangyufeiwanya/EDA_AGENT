@@ -1,22 +1,24 @@
-"""Authenticated, draft-only repair of an already deferred 24 V input / 5 V buck pair.
+"""Authenticated, draft-only repair of an already deferred supply design.
 
-The two drawings are a single proposal. No text from an old finding is parsed as
-an edit, and neither an agent acknowledgement nor an ERC pass can approve it alone.
+The upstream pair and any explicitly bound downstream branch are one transaction.
+Neither an agent acknowledgement nor an ERC pass alone can approve the proposal.
 """
 
 import json
 import re
 import shutil
 from collections import Counter
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Annotated, Literal
 from xml.etree.ElementTree import ParseError
 
-from pydantic import Field, ValidationError
+from pydantic import Field, StrictBool, ValidationError
 
 from . import assembly, material_usage, pin_contracts, power_boundary, power_budget, power_profiles, sexp, sourcing
 from .agent_backends import QoderCLI, run_structured
@@ -55,6 +57,14 @@ class Owner(DrawingRecord):
     materials: list[PartEvidence] = Field(default_factory=list, max_length=64)
 
 
+class CoupledBranch(Owner):
+    block: str = Field(pattern=r"^[a-z][a-z0-9_]{0,24}$")
+    profile: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,40}$")
+    finding_sha256: Digest
+    candidate_digest: Digest
+    prototype_only: StrictBool
+
+
 class Revision(DrawingRecord):
     finding_sha256: Digest
     rail: Literal["VIN_24V"]
@@ -63,6 +73,7 @@ class Revision(DrawingRecord):
     limits: Limits
     schematic_assumptions: power_budget.SchematicAssumptions | None = None
     owners: dict[str, Owner] = Field(min_length=2, max_length=2)
+    regulated_branch: CoupledBranch | None = None
 
 
 class Check(DrawingRecord):
@@ -100,6 +111,14 @@ class PrototypeReview(DrawingRecord):
     branches: list[Disposition]
     prior_findings: list[Disposition]
     validation_items: list[ValidationItem]
+
+
+class CoupledDisposition(Disposition):
+    pending_validation: Literal["pulse_coordination"] | None = None
+
+
+class CoupledPrototypeReview(PrototypeReview):
+    prior_findings: list[CoupledDisposition]
 
 
 def _require(condition, message):
@@ -162,6 +181,15 @@ def _scope(state, item, task):
     _check_path(item, source, load, issue, usage)
     power_budget.calculate(item, plan)
     power_boundary.check_scope(task, item.schematic_assumptions)
+    if branch := item.regulated_branch:
+        from .rail_revision import RailRevision
+        RailRevision.model_validate(branch.model_dump(mode="json"))
+        _require(item.schematic_assumptions and item.schematic_assumptions.prototype and branch.prototype_only
+                 and branch.finding_sha256 == item.finding_sha256
+                 and branch.block in blocks and branch.block not in item.owners
+                 and records[branch.block]["drawing_digest"] == branch.drawing_digest
+                 and drawing_digest(branch.drawing) == branch.candidate_digest,
+                 "联合修订仅允许原样机暂停点中身份、范围和内容绑定完整的下游支路")
     return plan, source, load, issue
 
 
@@ -259,7 +287,7 @@ def _parts(state, item, materials, plan, source, load):
 
 
 def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), advisory=None, *,
-               project=None, exports=None):
+               project=None, exports=None, retained_pins=frozenset()):
     # A pre-existing defect on an unrelated sheet must not authorize a new
     # defect of the same type elsewhere. Use the full physical item identity.
     owned_paths = {p.instance_path for p in candidate.pages if p.file.as_posix() in owned}
@@ -292,6 +320,12 @@ def _check_erc(before, after, original, candidate, owned, profiled=frozenset(), 
     previous = Counter(key for key, _, _ in findings(before, old))
     carried, errors = 0, []
     for key, touched, hit in findings(after, new):
+        if (touched and retained_pins and previous[key] and hit["severity"] == "warning"
+                and hit["type"] == "pin_to_pin" and "unspecified" in hit.get("description", "").casefold()):
+            # Require the complete prior fingerprint AND stable untouched physical pins on this page.
+            pins = affected & {i.get("uuid") for i in hit.get("items", [])}
+            if pins and pins <= retained_pins:
+                touched = False
         if (hit['severity'] == 'warning' and hit['type'] == 'pin_to_pin'
                 and 'unspecified' in hit.get('description', '').casefold()
                 and any(i.get('uuid') in profiled for i in hit.get('items', []))):
@@ -415,7 +449,7 @@ be wrong or obsolete after replacement. Give concrete evidence for each disposit
 missing or contradictory evidence. No edits, scripts, alternative proposals or additional instructions.\n"""
     response = EngineeringReview
     if "prototype_review" in data:
-        response = PrototypeReview
+        response = CoupledPrototypeReview if item.regulated_branch else PrototypeReview
         prompt += """This is an explicitly bounded, schematic-only prototype. Review each scope separately.
 normal_input: verify ordinary DC operation, plausible current, reverse protection and component limits.
 clamp_voltage_screen: verify the TVS datasheet reference point, working and breakdown voltages, exposed
@@ -438,6 +472,18 @@ validation_items: give a concrete measurement, acceptance criterion and failure 
 validation_required, including startup/light load and surge coordination. No board tests or qualification
 results exist. A schematic verdict is not permission to release hardware or to omit a real design issue.
 """
+        if item.regulated_branch:
+            data["coupled_branch"] = audit["coupled_branch"]
+            prompt = prompt.replace("two-page design", "three-page design").replace("both supplied drawings", "all three supplied drawings")
+            prompt += """This is a single atomic upstream/downstream candidate; use the final regulated branch
+and final netlist, not the archived failed branch's topology or currents. Independently re-evaluate the
+new branch and recompute its 5 V contribution. Do not mark a real deficiency or missing schematic
+evidence as pending validation. For original finding id 'pending' only, if its original schematic
+contradiction is now resolved and the only remaining issue is physical surge-current coordination
+under unstated field conditions, keep verdict unresolved, report what changed and what remains,
+and set pending_validation to 'pulse_coordination'. This is never hardware approval; all other
+unresolved findings remain blocking. A pass may not claim any unperformed physical validation.
+"""
     elif "schematic_budget" in data:
         response = BudgetReview
         prompt += """This is a prototype schematic review under explicit provisional assumptions, not release
@@ -456,10 +502,14 @@ or insufficient design evidence, unsupported assumptions and unsatisfied user re
         role="You are an independent electrical reviewer. Only evaluate evidence. Do not change any files.")
     audit["review"] = review.model_dump(mode="json")
     _require(sorted(entry.id for entry in review.prior_findings) == sorted(previous), "独立审核未逐项、唯一回应原发现")
-    if response is PrototypeReview:
+    if issubclass(response, PrototypeReview):
         _require(isinstance(review, PrototypeReview), "缺少样机原理图独立复核")
         checks = [review.normal_input, review.clamp_voltage_screen, review.buck_and_support,
-                  review.upstream_capacity, *review.prior_findings]
+                  review.upstream_capacity]
+        if response is CoupledPrototypeReview:
+            checks.extend(_coupled_dispositions(review, audit))
+        else:
+            checks.extend(review.prior_findings)
     else:
         checks = [review.input_path, review.surge_and_ratings, review.buck_and_support, *review.prior_findings]
     if response is BudgetReview:
@@ -468,6 +518,23 @@ or insufficient design evidence, unsupported assumptions and unsatisfied user re
     for check in checks:
         _require(check.verdict == "pass", f"电源工程审核仍有未决项：{check.evidence}")
     return review
+
+
+def _coupled_dispositions(review, audit):
+    """Only a separately tracked, explicitly unqualified physical test can remain open."""
+    checks, carried = [], []
+    for check in review.prior_findings:
+        if check.pending_validation:
+            keys = [v.id for v in review.validation_items]
+            _require(check.id == "pending" and check.verdict == "unresolved"
+                     and keys.count(check.pending_validation) == 1 and review.clamp_voltage_screen.verdict == "pass"
+                     and review.normal_input.verdict == "pass" and review.buck_and_support.verdict == "pass",
+                     "只有已消除原理图矛盾且有唯一实板验收的浪涌配合可以保留为未决，不能代替设计复核")
+            carried.append(check.model_dump(mode="json"))
+        else:
+            checks.append(check)
+    audit["unqualified_prior_findings"] = carried
+    return checks
 
 
 def _publish(state, candidate, item, plan):
@@ -542,7 +609,8 @@ def _apply(state, item, audit, folder):
     audit["design_scope"] = power_profiles.scope_notes(item.owners[source].drawing, materials.parts, inputs.task,
                                                        reference_only=bool(prototype))
     records = dict(state["block_records"])
-    with TemporaryDirectory(prefix=".power-", dir=inputs.output) as directory:
+    with ExitStack() as temporary:
+        directory = temporary.enter_context(TemporaryDirectory(prefix=".power-", dir=inputs.output))
         stage = replace(original, output=Path(directory))
         tool = KiCad(state["kicad"].executable, stage.output, state["kicad"].library_root)
         snapshot = _stage(state, item, plan, stage, materials, records, tool, folder, audit)
@@ -568,14 +636,38 @@ def _apply(state, item, audit, folder):
                              project=stage.name, exports=(folder / "baseline.xml", xml))
         audit["unchanged_off_scope_erc"] = carried
         if inputs.review_progress:
-            inputs.review_progress(f"候选两页网表、ERC 核验通过，其他页保留 {carried} 项；提交独立工程审核")
+            next_step = "继续验证耦合负轨" if item.regulated_branch else "提交独立工程审核"
+            inputs.review_progress(f"候选两页网表、ERC 核验通过，其他页保留 {carried} 项；{next_step}")
         if budget := power_budget.calculate(item, plan):
             budget["downstream"] = power_budget.downstream_inventory(candidate, item, plan)
             audit["schematic_budget"] = budget
         if prototype:
             audit["prototype_review"] = power_boundary.evaluate(candidate, item, xml)
+        rail_audit = None
+        publication = item
+        if branch := item.regulated_branch:
+            from .rail_revision import RailRevision, prepare_regulated
+            proposal = RailRevision.model_validate(branch.model_dump(mode="json"))
+            candidate, rail_audit = temporary.enter_context(
+                prepare_regulated(state, candidate, item, plan, audit, proposal, folder))
+            records = candidate["block_records"]
+            evidence = candidate["schematic_design"]["materials"]
+            audit["prototype_review"] = rail_audit["prototype_review"]
+            audit["schematic_budget"] = rail_audit["schematic_budget"]
+            audit["coupled_branch"] = {k: rail_audit[k] for k in ("report", "netlist_sha256", "review", "calculation")}
+            rail_circuit = rail_audit["review_input"]
+            audit["coupled_branch"]["circuit"] = {k: rail_circuit[k] for k in (
+                "drawing", "library_pins", "part_evidence", "project_usage", "switch_pin_review", "flag_evidence")}
+            audit["owner_evidence"] = material_usage.owner_evidence(candidate, issue["owners"])
+            publication = SimpleNamespace(owners={**item.owners, branch.block: proposal})
+            owned |= set(records[branch.block]["sheets"])
+            if inputs.review_progress:
+                inputs.review_progress("上下游候选图已完成负轨独立审核，正在复核同一份工程的供电与负载")
         review = _review(state, item, issue, candidate, evidence, audit, folder)
         pending = power_boundary.record(candidate, item, plan, audit, review) if prototype else []
+        if rail_audit is not None:
+            _require(not pending, "联合修订还有未决分支，不能发布任何责任页")
+            audit["power_validation"]["unqualified_prior_findings"] = audit["unqualified_prior_findings"]
         for key in item.owners:
             record = records[key]
             record.pop("pending_design_findings", None)
@@ -583,15 +675,14 @@ def _apply(state, item, audit, folder):
             record.update(status="saved", requested=[], materials_findings=[], drawing_findings=[],
                           design_revision={"status": "reviewed", "finding": issue, "audit": audit["report"],
                                            "owner_evidence": audit["owner_evidence"]})
-        candidate["block_queue"] = [key for key in state["block_queue"] if key not in item.owners]
+        candidate["block_queue"] = [key for key in state["block_queue"] if key not in publication.owners]
         records[source]["design_revision_attempt"] = audit["attempt"]
-        # The original planning record remains unchanged. Only the two owners
-        # receive this later circuit and its provisional operating assumptions.
+        # Keep the original plan unchanged. Only revised owners get the new draft and its prototype bounds.
         context = {"design_scope": audit["design_scope"], "assumptions": item.limits.model_dump(),
                    "producer": item.producer,
                    "converter_vin": item.converter_vin, "rail": item.rail,
                    "circuits": {key: {"drawing": owner.drawing.model_dump(mode="json"),
-                       "references": records[key]["references"]} for key, owner in item.owners.items()}}
+                       "references": records[key]["references"]} for key, owner in publication.owners.items()}}
         if "schematic_budget" in audit:
             context["schematic_budget"] = audit["schematic_budget"]
         hold_result = {}
@@ -599,7 +690,20 @@ def _apply(state, item, audit, folder):
             context["prototype_review"] = audit["prototype_review"]
             hold_result = power_boundary.stage_hold(candidate, audit, pending)
         candidate["schematic_design"]["power_revision"] = {file: context for file in owned}
-        _publish(state, candidate, item, plan)
+        if rail_audit is not None:
+            from .rail_revision import verify_seal as verify_rail_seal
+            release = candidate["schematic_design"]["power_validation"]
+            release.update(rail_revision=rail_audit["report"], regulated_rail=rail_audit["calculation"])
+            rail_seal = records[branch.block]["rail_revision"]
+            branch_context = audit["prototype_review"]["branches"][rail_seal["finding"]["ref"]]
+            candidate["schematic_design"]["regulated_rail"] = {
+                f: {**branch_context, "audit": rail_audit["report"], "release_status": "blocked"}
+                for key in rail_seal["owner_evidence"] for f in records[key]["sheets"]}
+            if error := verify_seal(candidate, "draw_function_block") or verify_rail_seal(candidate, "draw_function_block"):
+                raise DesignError(error["reason"])
+        _publish(state, candidate, publication, plan)
+        if rail_audit is not None:
+            rail_audit["status"] = "prototype_reviewed"
         audit["status"] = "upstream_reviewed_branch_pending" if pending else "reviewed"
         return {**hold_result, **{k: candidate[k] for k in ("block_records", "block_queue", "snapshot",
                                                             "library", "materials", "schematic_design")}}
@@ -623,7 +727,8 @@ def apply(state):
         result = _apply(state, item, audit, folder)
         return result, audit["report"]
     except (DesignError, OSError, ParseError, KeyError, ValueError, IndexError, TypeError, StopIteration) as error:
-        reason = f"电源双页修订未通过，未替换原图：{error}"
+        label = "耦合供电修订" if claim.get("regulated_branch") else "电源双页修订"
+        reason = f"{label}未通过，未替换原图：{error}"
         audit["reason"] = reason
         record["design_revision_rejection"] = audit["report"]
         return {"status": "needs_human_review", "failed_stage": "draw_function_block", "reason": reason,

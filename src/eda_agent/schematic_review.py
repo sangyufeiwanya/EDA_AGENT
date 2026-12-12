@@ -204,10 +204,15 @@ Do not edit.
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):
             context["current_power_revision"] = revised
-            context["scope_note"] = ("Check the two actual supply circuits together, using each local template's "
+            context["scope_note"] = ("Check all current supply circuits together, using each local template's "
                 "references mapping. They supersede prior supply assumptions and component-usage examples. "
                 "Independently check physical ratings and provisional schematic load estimates against the actual "
                 "task and current downstream loads. They are not a claim of bench or certification results.")
+        if regulated := design.get("regulated_rail", {}).get(file):
+            context["current_negative_rail"] = regulated
+            context["rail_scope"] = ("Use the actual regulated rail and physical loads instead of superseded charge "
+                "pump estimates. Keep checking the circuit independently. PWM accuracy is not a DCM guarantee; "
+                "verify startup, full-scale swing, instantaneous supply spans and ripple on the prototype.")
         if validation := design.get("power_validation"):
             context["pending_board_validation"] = validation
             context["prototype_boundary"] = ("Hardware release is blocked. Keep actual circuit deficiencies or unmet "
