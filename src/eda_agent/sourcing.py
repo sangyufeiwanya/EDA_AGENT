@@ -4,6 +4,7 @@ import re
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, ValidationError, model_validator
+from sexpdata import ExpectClosingBracket, ExpectNothing
 
 from .materials import LCSC_PATTERN, MaterialLibrary, properties
 from .schematic_ai import PartCandidate, PartEvidence, Text, check_document_url
@@ -348,3 +349,46 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
                   if not isinstance(item, FailedCandidate) or item.requirement not in observed)
     record["pending_materials"] = outstanding
     return errors
+
+
+def verified_drawing_reuse(context: dict, reused: set[str], materials: MaterialLibrary) -> PartEvidence | None:
+    """Recognize a single request for an exact, already-approved type, never a substitute."""
+    requested = context["requested"]
+    if len(requested) != 1 or context["pending_materials"]:
+        return None
+    text = requested[0]
+    tokens = re.findall(r"(?<![a-z0-9])C[0-9]+", text, re.I | re.ASCII)
+    if len(tokens) != 1 or not mentions(text, tokens[0]):
+        return None
+    code = tokens[0]
+    if code not in reused or code not in context["accepted_for_block"]:
+        return None
+    # Do not treat a code used for comparison, re-verification or a mixed request as authorization.
+    if re.search(r"[;；\n+]|\b(?:and|or|plus|replace|instead|wrong|incompatible|mismatch|recheck|different)\b"
+                 r"|另需|还需|以及|替换|不符|不适用|更正|复核|重查", text, re.I):
+        return None
+    imported = materials.parts.get(code)
+    try:
+        evidence = PartEvidence.model_validate(context["verified_parts"].get(code))
+    except ValidationError:
+        return None
+    if (not imported or imported.code != code or evidence.lcsc_part != code
+            or not imported.matches_mpn(evidence.mpn)):
+        return None
+
+    # Refuse contradictory explicit passive values/packages rather than infer equivalence.
+    def specs(value: str) -> set[str]:
+        value = value.replace("µ", "u").replace("μ", "u").replace("Ω", "ohm")
+        return {re.sub(r"\s+", "", item).casefold() for item in re.findall(
+            r"(?<![a-z0-9.])(?:[0-9]+(?:\.[0-9]+)?\s*(?:[pnum]?F|[kM]?ohms?|V)|"
+            r"0201|0402|0603|0805|1206|1210|1812|X7R|X5R|C0G|NP0)(?![a-z0-9])", value, re.I)}
+
+    if not specs(text) <= specs(evidence.ratings + " " + evidence.package_and_pads):
+        return None
+    # Reuse the same symbol/pin/footprint audit as delivery. No importer or supplier calls.
+    try:
+        materials.verify_part(imported, imported.symbol_id, imported.footprint_id,
+                              imported.symbol, properties(imported.symbol))
+    except (OSError, ValueError, IndexError, TypeError, AssertionError, ExpectClosingBracket, ExpectNothing, DesignError):
+        return None
+    return evidence

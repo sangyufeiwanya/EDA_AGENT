@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from copy import deepcopy
+from itertools import combinations
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -89,10 +90,64 @@ def symbol_pins(part: ImportedPart) -> list[dict]:
     return pins
 
 
+_Pin = tuple[str, str]
+_Point = tuple[float, float]
+_SCH_UNITS_PER_MM = 10_000
+
+
+def _sch_units(value: float) -> int:
+    """KiCad resolves symbol offsets in schematic units before placing a pin."""
+    scaled = value * _SCH_UNITS_PER_MM
+    return int(scaled + (0.5 if scaled >= 0 else -0.5))
+
+
+def _stub_ends(anchors: dict[_Pin, tuple[_Point, _Point]], drawing: CompactDrawing,
+               reference_labels: dict[str, str]) -> dict[_Pin, _Point]:
+    """Route on the serialized, rotated pin geometry, not nominal symbol centres."""
+    owners = {pin: net.name for net in drawing.nets for pin in net.pins}
+    # NC pins reserve a point, not a common net. Connected pins reserve their
+    # entire orthogonal segment, including the label and optional power flag.
+    steps = {pin: 4 if pin in owners else 0 for pin in anchors}
+
+    def describe(pin: _Pin) -> str:
+        ref, number = pin
+        return f"{reference_labels.get(ref, ref)}.{number}（{owners.get(pin, '未连接')}，坐标 {anchors[pin][0]} mm）"
+
+    while True:
+        ends, bounds = {}, {}
+        for pin, ((x, y), (dx, dy)) in anchors.items():
+            length = 1.27 * steps[pin]
+            ends[pin] = (sexp.mm(x + dx * length), sexp.mm(y + dy * length))
+            sx, sy, ex, ey = map(_sch_units, (x, y, *ends[pin]))
+            # KiCad 10 can merge contacts one schematic unit apart.
+            bounds[pin] = (min(sx, ex), min(sy, ey), max(sx, ex) + 1, max(sy, ey) + 1)
+
+        # Closed boxes are exact for axis-aligned segments, including collinear
+        # overlaps, T contacts and coincident endpoints. Shortening both sides
+        # together is order-independent and can only remove intersections.
+        shorten = set()
+        for (a, (x1, y1, x2, y2)), (b, (u1, v1, u2, v2)) in combinations(bounds.items(), 2):
+            if x2 < u1 or u2 < x1 or y2 < v1 or v2 < y1:
+                continue
+            if a in owners and owners[a] == owners.get(b):
+                continue
+            if steps[a] <= 1 and steps[b] <= 1:
+                raise DesignError(f"无法安全布置引线：{describe(a)} 与 {describe(b)} 冲突。"
+                                  "引线最短 1.27 mm，未连接引脚也必须独立。"
+                                  "请移动或旋转器件，保留原网络和未连接标记。")
+            shorten.update(pin for pin in (a, b) if steps[pin] > 1)
+        if not shorten:
+            return ends
+        for pin in shorten:
+            steps[pin] -= 1
+
+
 def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, materials: MaterialLibrary,
                    *, instance: str | None = None, reference_labels: dict[str, str] | None = None) -> Schematic:
     tree = sexp.parse(schematic.source)
-    if any(sexp.children(tree, kind) for kind in ("symbol", "wire", "label", "global_label", "junction", "sheet")):
+    electrical = ("symbol", "wire", "label", "global_label", "hierarchical_label", "junction", "sheet",
+                  "bus", "bus_entry", "no_connect")
+    if any(sexp.children(tree, kind) for kind in electrical):
         raise DesignError("结构化绘图只用于尚未放置器件或接线的单张原理图")
 
     node, token, mm = sexp.node, sexp.Symbol, sexp.mm
@@ -139,9 +194,9 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
         vertical = set()
         for pin in pins:
             number = pin["number"]
-            dx, dy = symbol_to_sheet(pin["x"], pin["y"], rotation)
+            dx, dy = symbol_to_sheet(_sch_units(pin["x"]), _sch_units(pin["y"]), rotation)
             ix, iy = symbol_to_sheet(*inward[pin["angle"]], rotation)
-            anchor = ((mm(x + dx), mm(y + dy)), (-ix, -iy))
+            anchor = ((mm(x + dx / _SCH_UNITS_PER_MM), mm(y + dy / _SCH_UNITS_PER_MM)), (-ix, -iy))
             if (ref, number) in anchors:
                 raise DesignError(f"{designator}.{number} 在多个图元中重复显示，请使用只显示一次的库单元")
             anchors[ref, number] = anchor
@@ -198,12 +253,13 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
         definition[1] = "power:PWR_FLAG"
         sexp.child(tree, "lib_symbols").append(definition)
 
+    ends = _stub_ends(anchors, drawing, reference_labels)
     for net in drawing.nets:
         if not net.shared and len(net.pins) < 2 and net.name not in flags:
             raise DesignError(f"局部网络 {net.name} 至少需要两个引脚，跨块网络请标记 shared")
         for ref, pin in net.pins:
             (x, y), (dx, dy) = anchors[ref, pin]
-            end = (mm(x + 5.08 * dx), mm(y + 5.08 * dy))
+            end = ends[ref, pin]
             tree.append(node("wire", node("pts", node("xy", x, y), node("xy", *end)),
                              node("stroke", node("width", 0), node("type", token("default"))),
                              node("uuid", sexp.uid(project, schematic.root_id, ref, pin, "wire"))))

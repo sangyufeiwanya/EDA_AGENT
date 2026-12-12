@@ -32,6 +32,7 @@ from .materials import pin_signature
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .schematic_ai import PartEvidence
 from .schematic_blocks import BlockPlan, acquisition_findings
+from .schematic_replay import legacy_blocks
 from .sourcing import bind_confirmation, bind_substitution
 from .spec import BoardRules, DesignError, Point
 from .web_schematic import read_saved_schematic
@@ -639,6 +640,9 @@ def run_workflow_job(job: Job, inputs: RunInputs) -> None:
                     evidence[code] = checked.model_copy(update={"mpn": part.mpn}).model_dump(mode="json")
             state["schematic_design"] = {"materials": evidence}
             stage = "plan_schematic_blocks"
+        if stage in {"verify_schematic", "preview_schematic", "gate_schematic"} and legacy_blocks(state):
+            stage = "review_schematic"
+            job.add_event("旧图页需要重新核对引脚和实际网表，将保留草稿并从逐页审核继续")
         job.add_event(f"从阶段重试 · {STAGE_LABELS[stage]}")
     workflow = build_workflow(stage)
     state = workflow.invoke(state)

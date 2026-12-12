@@ -9,14 +9,15 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import sexp, sourcing
-from .ads8588s import repair_serial_plan
+from . import pin_contracts, sexp, sourcing
+from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
 from .kicad import KiCad, find_tools, write_project
 from .layout import Placement, place
 from .library import Library
 from .materials import BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, MaterialLibrary, instance_reference, properties
+from .net_partition import exported_partition_findings
 from .routing import STRATEGIES, route
 from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
@@ -27,6 +28,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
 from .schematic_drawing import normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
+from .schematic_replay import RENDERER_REVISION, replay_geometry
 from .schematic_review import REVIEW_REPORT, review_project
 from .spec import AgentError, AgentUnavailable, BoardDesign, BoardRules, DesignError, Point
 
@@ -276,7 +278,7 @@ def edit_repair_fallback(state: State, updates: dict, reason: str, findings: lis
 def unverified_artifacts(artifacts: dict) -> dict:
     return {key: value for key, value in artifacts.items()
             if key not in {"erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews",
-                           "visual_review", "board", "drc_report"}}
+                           "visual_review", "board", "drc_report", "net_partition"}}
 
 
 def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
@@ -347,7 +349,11 @@ def block_state(state: State, phase: str):
 def save_block(state: State, block_id: str, record: dict, *, action: str, **updates) -> dict:
     records = {**state["block_records"], block_id: record}
     queue = updates.get("block_queue", state["block_queue"])
-    evidence = updates.get("schematic_design", state["schematic_design"])["materials"]
+    design = updates.get("schematic_design", state["schematic_design"])
+    checked = pin_contracts.reviewed_design(design, state["materials"], state["inputs"].review_progress)
+    if checked is not design:
+        updates["schematic_design"] = checked
+    evidence = checked["materials"]
     plan = updates.get("block_plan", state["block_plan"])
     write_block_report(state["inputs"].output, plan, records, queue[0] if queue else None, evidence)
     return {"block_records": records, "block_action": action, **updates}
@@ -474,17 +480,25 @@ def resolve_block_materials(state: State) -> dict:
                 codes.append(part.lcsc_part)
             except DesignError as error:
                 failed.append(sourcing.candidate_failure(part, str(error)))
+        reused = set()
         for entry in reply.reuse:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
             if code in evidence and code in materials.parts:
+                reused.add(code)
                 codes.append(code)
             elif all(code != candidate.lcsc_part for candidate in reply.materials):
                 problems.append(f"{code} 尚未通过来源核验")
         record["codes"] = list(dict.fromkeys(codes))
         fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
         if record.get("awaiting_drawing_materials") and fresh:
-            record["drawing_materials_updated"] = True
+            # Reusing an unrelated project part is not evidence for an explicitly requested missing code.
+            missing_codes = {item.strip() for item in context["requested"] if re.fullmatch(r"C[0-9]+", item.strip())}
+            missing_codes.difference_update(record["codes"])
+            if missing_codes:
+                problems.append("补查仍缺少指定料号：" + ", ".join(sorted(missing_codes)))
+            else:
+                record["drawing_materials_updated"] = True
         if confirmation:
             part = reply.materials[0]
             if problems or failed or part.lcsc_part not in fresh:
@@ -504,7 +518,20 @@ def resolve_block_materials(state: State) -> dict:
             return request_interface_repair(state, block.id, record, reply.interface_issue, schematic_design=design)
         if record.get("awaiting_drawing_materials"):
             if not record.pop("drawing_materials_updated", False):
-                raise DesignError(f"补查回执未提供新增或修正的物料证据：{', '.join(record['requested'])}")
+                existing = sourcing.verified_drawing_reuse(context, reused, materials)
+                if not existing:
+                    raise DesignError(f"补查回执未提供新增或修正的物料证据：{', '.join(record['requested'])}")
+                # A part type is not a count. Send a concrete correction without renewing either budget.
+                request = record["requested"][0]
+                record["drawing_reuse"] = {"lcsc_part": existing.lcsc_part, "request": request}
+                record.pop("awaiting_drawing_materials")
+                record.update(status="ready", requested=[], materials_findings=[])
+                explanation = (f"{existing.lcsc_part}（{existing.mpn}）已在本块 parts 和 part_evidence 中核验。"
+                               f"原补查：{request}。同一料号可以多次放置，每个实体用独立位号。仅画一份模板，"
+                               f"按本份实际引脚需求放置，程序会展开 {block.copies} 份；不要把全板数量重复到每份。"
+                               "若确实不匹配，请明确指出缺少的规格及与已验收物料的差异。")
+                return retry_block(state, block.id, record, "drawing", explanation, schematic_design=design)
+            record.pop("drawing_reuse", None)
             used = record.get("drawing_attempt", 0)
             record["drawing_revision_start"] = max(record.get("drawing_revision_start", 0),
                                                     used - state["max_schematic_rounds"] + 1)
@@ -521,6 +548,7 @@ def draw_function_block(state: State) -> dict:
     inputs, plan, block, record, attempt, folder = block_state(state, "drawing")
     record["drawing_attempt"] = attempt
     project, materials = state["schematic_project"], state["materials"]
+    design = pin_contracts.reviewed_design(state["schematic_design"], materials)
     previous_reply = None
     if previous := record.get("drawing_response"):
         try:
@@ -543,7 +571,7 @@ def draw_function_block(state: State) -> dict:
         context = {"task": inputs.task, "interface": plan.interface, "block": block.model_dump(mode="json"),
                    "port_contract": block_port_contract(plan, block),
                    "parts": block_library(materials, record["codes"]),
-                   "part_evidence": {code: state["schematic_design"]["materials"][code] for code in record["codes"]},
+                   "part_evidence": {code: design["materials"][code] for code in record["codes"]},
                    "findings": record.get("drawing_findings", []),
                    "material_substitutions": record.get("material_substitutions", []),
                    "material_confirmations": record.get("material_confirmations", [])}
@@ -559,6 +587,14 @@ def draw_function_block(state: State) -> dict:
         if reply.interface_issue:
             return {**updates, **request_interface_repair(state, block.id, record, reply.interface_issue)}
         if reply.missing_materials:
+            prior_reuse = record.get("drawing_reuse")
+            if prior_reuse and reply.missing_materials == [prior_reuse["request"]]:
+                reason = (f"绘图重复索要已核验的 {prior_reuse['lcsc_part']}，已说明可按模板重复放置。"
+                          "请核对实际所需位号和引脚，或明确指出规格差异。")
+                record["drawing_findings"] = [reason, prior_reuse["request"]]
+                return {**updates, **save_block(state, block.id, record, action="drawing",
+                    status="failed" if inputs.autonomy == 3 else "needs_human_review",
+                    failed_stage="draw_function_block", reason=f"{block.id}：{reason}")}
             record["requested"] = reply.missing_materials
             record["awaiting_drawing_materials"] = True
             if block_rounds(record, "materials") >= state["max_schematic_rounds"]:
@@ -576,6 +612,11 @@ def draw_function_block(state: State) -> dict:
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
+        if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
+            raise DesignError("；".join(findings))
+        for ref, code in record.get("pin_repair_parts", {}).items():
+            if not any(p.ref == ref and p.part == code for p in reply.drawing.placements):
+                raise DesignError(f"引脚修复须保留原器件 {ref} {code}，不得删除、换型或更换位号")
         for sub in record.get("material_substitutions", []):
             if not any(p.part == sub["lcsc_part"] for p in reply.drawing.placements):
                 raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")
@@ -622,7 +663,9 @@ def draw_function_block(state: State) -> dict:
         return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
     queue = state["block_queue"][1:]
     record.pop("redraw_ports", None)
-    record.update(status="saved", sheets=list(references), references=references,
+    record.pop("pin_repair_parts", None)
+    record.pop("drawing_reuse", None)
+    record.update(status="saved", sheets=list(references), references=references, renderer_revision=RENDERER_REVISION,
                   drawing_digest=drawing_digest(reply.drawing),
                   sheet_digests={file: sha256(snapshot.files[Path(file)].source.encode("utf-8")).hexdigest()
                                 for file in references}, summary=reply.summary, drawing_findings=[])
@@ -793,7 +836,8 @@ def repair_block_interface(state: State) -> dict:
             "erc": None, "schematic_review": None, "artifacts": unverified_artifacts(state.get("artifacts", {}))}
 
 
-def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tuple[str, str, bool]]) -> dict:
+def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tuple[str, str, bool]],
+                        *, pin_drawings: dict | None = None) -> dict:
     records = {key: dict(value) for key, value in state["block_records"].items()}
     owners = {file: key for key, record in records.items() for file in record.get("sheets", [])}
     affected = set()
@@ -818,6 +862,11 @@ def repair_saved_blocks(state: State, stage: str, reason: str, findings: list[tu
                   if placed != ref and placed in selected]
         if labels:
             message += f"（草稿位号 {', '.join(labels)}）"
+        if pin_drawings and file in pin_drawings:
+            inverse = {placed: ref for ref, placed in record["references"][file].items()}
+            record["pin_repair_parts"] = {inverse[p["ref"]]: p["part"] for p in pin_drawings[file]["placements"]
+                                          if p["part"] in pin_contracts.CONTRACTS}
+            message += "；仅纠正接错的引脚，保留所有原器件、位号、布局及无关连线。"
         record["drawing_findings"] = list(dict.fromkeys([*record.get("drawing_findings", []), message]))
         if material:
             record["requested"] = list(dict.fromkeys([*record.get("requested", []), message]))
@@ -932,8 +981,46 @@ def edit_schematic_with_ai(state: State) -> dict:
     return result
 
 
+def _adc_template_repairs(state: State, stage: str) -> dict:
+    if "block_plan" not in state or not state.get("block_records"):
+        return {}
+    plan = BlockPlan.model_validate(state["block_plan"])
+    inputs = state["inputs"]
+    drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"])
+    repairs = saved_ads8588s_findings(plan, state["block_records"], drawings, state["materials"])
+    if not repairs:
+        return {}
+    reason = "ADS8588S 采集模板违反器件数量、量程或独立物理端点约束"
+    if inputs.review_progress:
+        inputs.review_progress(reason + "；只将受影响的功能块送回绘图。")
+    return repair_saved_blocks(state, stage, reason, repairs)
+
+
 def review_schematic(state: State) -> dict:
+    if adc_repairs := _adc_template_repairs(state, "review_schematic"):
+        return adc_repairs
+    try:
+        replay = replay_geometry(state)
+    except DesignError as error:
+        return {"failed_stage": "review_schematic", "reason": str(error),
+                "status": "failed" if state["inputs"].autonomy == 3 else "needs_human_review"}
+    if replay:
+        if "snapshot" in replay:
+            replay["artifacts"] = unverified_artifacts(state["artifacts"])
+        state = {**state, **replay}
+        write_block_report(state["inputs"].output, state["block_plan"], state["block_records"], None,
+                           state["schematic_design"]["materials"])
+    return {**replay, **_review_current_schematic(state)}
+
+
+def _review_current_schematic(state: State) -> dict:
     inputs, artifacts = state["inputs"], {**state["artifacts"], "schematic_review": REVIEW_REPORT}
+    previous = state.get("schematic_design", {})
+    design = pin_contracts.reviewed_design(previous, state["materials"], inputs.review_progress)
+    if design is not previous:
+        state = {**state, "schematic_design": design}
+        if "block_plan" in state:
+            write_block_report(inputs.output, state["block_plan"], state["block_records"], None, design["materials"])
     templates = {file: key for key, block in state.get("block_records", {}).items()
                  for file in block.get("sheets", [])}
     drawings = (review_block_drawings(inputs.output, BlockPlan.model_validate(state["block_plan"]),
@@ -951,6 +1038,8 @@ def review_schematic(state: State) -> dict:
     summary = {key: value for key, value in report.items() if key != "results"}
     result = {"schematic_review": summary, "artifacts": artifacts, "review_attempt": attempt,
               "review_retry": False, "review_retries": 0}
+    if design is not previous:
+        result["schematic_design"] = design
     if reason := report.get("error"):
         if report.get("error_type") == "AgentUnavailable":
             return {**result, "status": "error", "failed_stage": "review_schematic", "reason": reason}
@@ -962,12 +1051,23 @@ def review_schematic(state: State) -> dict:
         return {**result, "review_retry": True, "review_retries": state.get("review_retries", 0) + 1}
     blockers = [item for item in report["results"] if item["verdict"] in {"unresolved", "error"}]
     if blockers:
+        # Correct a proven draft mistake locally first. A renderer-only short may
+        # propagate across many pages; never ask the agent to redesign all of them.
+        if wrong := [item for item in blockers if item.get("pin_origin") == "drawing"]:
+            blockers = wrong
+        elif any(item.get("pin_origin") == "render" for item in blockers):
+            return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                    "failed_stage": "review_schematic", "reason": f"草稿与 KiCad 实际引脚连接不符，见 {REVIEW_REPORT}"}
         findings = [f"第 {item['number']} 页 · {item['check_title']} · {item['finding']}" for item in blockers]
         if "block_plan" in state:
             repairs = [(item.get("file", ""), finding, item["check_id"] in {"component_sources", "component_values"})
                        for item, finding in zip(blockers, findings, strict=True) if not item.get("template_page")]
             reason = f"逐页审核发现 {len(blockers)} 项问题，见 {REVIEW_REPORT}"
-            updated = repair_saved_blocks(state, "review_schematic", reason, repairs)
+            updated = repair_saved_blocks(state, "review_schematic", reason, repairs,
+                                          pin_drawings=drawings if wrong else None)
+            if wrong:
+                # Do not escalate a narrow pin correction to a whole-project rewrite.
+                return {**result, **updated}
             return {**result, **edit_repair_fallback(state, updated, reason, findings,
                                                      stage="review_schematic")}
         result.update(schematic_feedback(state, f"逐页审核发现 {len(blockers)} 项问题，见 {REVIEW_REPORT}",
@@ -1024,6 +1124,8 @@ def exported_port_findings(state: State, netlist: Path) -> list[tuple[str, str, 
 
 
 def verify_schematic(state: State) -> dict:
+    if adc_repairs := _adc_template_repairs(state, "verify_schematic"):
+        return adc_repairs
     inputs, kicad = state["inputs"], state["kicad"]
     artifacts = state["artifacts"].copy()
     path = inputs.output / artifacts["schematic"]
@@ -1047,6 +1149,18 @@ def verify_schematic(state: State) -> dict:
         return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
                                                 stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
+    checks = pin_contracts.check_export(state["schematic_project"], state["snapshot"], state["materials"], netlist)
+    if invalid := [pin_contracts.finding(check) for check in checks.values() if check["errors"]]:
+        # A resumed verify stage may predate the reviewed pin tables. Do not
+        # promote its artifacts or treat an ERC pass as proof of this topology.
+        return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                "failed_stage": "verify_schematic", "reason": "导出网表引脚校核未通过：" + "；".join(invalid)}
+    if "block_plan" in state and (divergences := exported_partition_findings(state, netlist)):
+        report = "reports/schematic-net-partition.json"
+        (inputs.output / report).write_text(json.dumps(divergences, ensure_ascii=False, indent=2), encoding="utf-8")
+        artifacts["net_partition"] = report
+        return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                "failed_stage": "verify_schematic", "reason": f"导出网表与已核验的物理端点不符：{divergences[0][1]}，见 {report}"}
     if "block_plan" in state and (findings := exported_port_findings(state, netlist)):
         reason = "导出网表与已接受的功能块接口不符"
         updated = repair_saved_blocks(state, "verify_schematic", reason, findings)

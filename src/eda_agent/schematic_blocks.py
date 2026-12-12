@@ -14,6 +14,7 @@ from . import sexp
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import (BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, HGSEMI_OPA2322_CODE, HGSEMI_OPA2322_PDF,
                         VERIFIED_PINOUTS, MaterialLibrary, properties)
+from .pin_contracts import CONTRACTS, validate_drawing
 from .schematic import blank_schematic, parse_schematic
 from .schematic_ai import DesignDecision, PartCandidate, Text
 from .schematic_drawing import CompactDrawing, DrawingRecord, render_drawing, symbol_pins
@@ -382,6 +383,8 @@ stated application. Return a complete materials entry using the exact supplied d
 conflict as missing. Do not change a divider ratio or invent evidence.
 If still unresolved, report the missing item instead of echoing the accepted parts.
 Previously accepted C-numbers remain available. Put only bare C-numbers in reuse, for example ["C123"].
+For additional instances of one already accepted part, put its exact C-number in reuse only if its verified
+ratings and package satisfy the whole request. Otherwise report the specific outstanding need in missing.
 Use ratings for manufacturer specifications. Keep design quantities and placement decisions out of them.
 Return no drawing or KiCad edits.""",
         research=True,
@@ -392,8 +395,13 @@ def draw_block(backend: AgentBackend, context: dict, folder: Path, output: Path,
     return block_call(
         backend, context, BlockReply, folder, output, f"drawing-{attempt:02d}",
         """Draw this one template using the supplied verified parts and physical pin numbers. Use numeric KiCad
-designators such as J1, U1 and R1 in placements, nets and no_connects. Names from the block description such
-as J_PWR describe function only. Place all required_units for each physical package, one placement per unit
+designators such as J1, U1 and R1 in placements, nets and no_connects. Each parts[code].pin_contract
+is a reviewed manufacturer table. Use its physical numbers over conflicting free text or a prior draft.
+Use distinct nets for distinct supply, ground, output and flying terminals. Keep valid neighboring connections
+unchanged when correcting a pin mapping. Names such as J_PWR describe function only. The parts list gives
+orderable types, not quantity limits: use the same C-number with separate physical references as often as
+needed in ONE template. Prior evidence refs are not placement limits. Place all required_units for each
+physical package, one placement per unit
 with the same reference. Terminate unused units according to the manufacturer's requirements. Provide every
 pin once in a net or explicit no_connects. Both nets[].pins and no_connects are flat lists of [ref, pin]
 pairs: one pair per physical endpoint, not an edge between two endpoints. Use the exact placed ref and the
@@ -458,6 +466,8 @@ def block_library(materials: MaterialLibrary, codes: list[str]) -> dict:
         pins = symbol_pins(part)
         required_units = sorted({pin["unit"] for pin in pins if pin["unit"] and pin["style"] <= 1}) or [1]
         result[code] = {"mpn": part.mpn, "pins": pins, "required_units": required_units}
+        if (contract := CONTRACTS.get(code)) and part.mpn.casefold() == contract.mpn.casefold():
+            result[code]["pin_contract"] = {"source": contract.source, "mapping": contract.mapping()}
         if code in DATASHEET_FACTS:
             result[code]["datasheet_facts"] = DATASHEET_FACTS[code]
     return result
@@ -483,21 +493,25 @@ def drawing_digest(drawing: CompactDrawing) -> str:
     return sha256(drawing.model_dump_json().encode("utf-8")).hexdigest()
 
 
+def accepted_drawing(output: Path, block: Block, record: dict) -> CompactDrawing | None:
+    if not record.get("drawing_digest"):
+        return None
+    attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
+    suffix = ".canonical.json" if record.get("normalized_pin_edges") == attempt else ".json"
+    report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
+    try:
+        drawing = BlockReply.model_validate_json(report.read_text(encoding="utf-8-sig")).drawing
+    except (OSError, ValueError):
+        return None
+    return drawing if drawing is not None and drawing_digest(drawing) == record["drawing_digest"] else None
+
+
 def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot: SchematicSnapshot) -> dict:
     """Cached AI drawings are evidence only for the exact source pages last rendered from them."""
     drawings = {}
     for block in plan.blocks:
         record = records.get(block.id, {})
-        if not record.get("drawing_digest"):
-            continue  # Checkpoints from older versions: review the actual KiCad source.
-        attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
-        suffix = ".canonical.json" if record.get("normalized_pin_edges") == attempt else ".json"
-        report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
-        try:
-            drawing = BlockReply.model_validate_json(report.read_text(encoding="utf-8")).drawing
-        except (OSError, ValueError):
-            continue
-        if drawing is not None and drawing_digest(drawing) == record["drawing_digest"]:
+        if drawing := accepted_drawing(output, block, record):
             for copy, file in enumerate(record["sheets"]):
                 source = snapshot.files.get(Path(file))
                 if not source or sha256(source.source.encode("utf-8")).hexdigest() != record.get("sheet_digests", {}).get(file):
@@ -515,6 +529,7 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
     expected = set(block.shared)
     if shared != expected:
         raise BlockInterfaceMismatch(block.id, expected - shared, shared - expected)
+    validate_drawing(drawing, materials)
     root = sexp.parse(snapshot.files[project.primary].source)
     uid = snapshot.files[project.primary].root_id
     node, token = sexp.node, sexp.Symbol
@@ -556,6 +571,8 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
             refs[placement.ref] = f"{prefix}{existing[prefix]}"
         references[file.as_posix()] = refs
         renamed = instantiated_drawing(drawing, block, copy, refs)
+        if any(before.name != after.name for before, after in zip(drawing.nets, renamed.nets, strict=True)):
+            validate_drawing(renamed, materials)
         sheet_id = sexp.uid(project.name, "block", file.as_posix())
         number = page_base + copy
         title = block.title if block.copies == 1 else f"{block.title} {copy + 1}"

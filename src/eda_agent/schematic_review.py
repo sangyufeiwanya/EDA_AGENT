@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import MaterialLibrary
+from .pin_contracts import CONTRACTS, check_drawing, check_export, finding
+from .schematic_drawing import CompactDrawing
 from .schematic_blocks import block_library
 from .schematic_project import SchematicProject, SchematicSnapshot
 from .spec import AgentUnavailable, DesignError
@@ -105,6 +107,39 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
             add(page, source_check, "not_applicable", "本页无实体器件。", components=[])
         save()
 
+    # This check is deterministic and cannot be overruled by an agent's pass
+    # or a cached review of another template instance. The original draft is
+    # available only when both its own digest and the rendered page digest match.
+    if not counts["unresolved"] and CONTRACTS.keys() & materials.parts.keys():
+        check = ChecklistItem(id="pin_contracts", title="厂家引脚功能与实际连接", instruction="")
+        report["checks_per_page"] += 1
+        report["total"] += len(snapshot.pages)
+        report["pin_mapping_revisions"] = design.get("pin_mapping_revisions", [])
+        if not materials.library.kicad:
+            raise DesignError("引脚复核需要 KiCad 导出实际网表")
+        netlist = materials.library.kicad.export_netlist(project.output / project.primary,
+                                                       name=f"pin-contracts-{attempt:02d}")
+        exported = check_export(project, snapshot, materials, netlist)
+        for page in snapshot.pages:
+            file = page.file.as_posix()
+            actual = [entry for entry in exported.values() if entry["file"] == file]
+            draft = {}
+            if compact := drawings.get(file):
+                drawing = CompactDrawing.model_validate({k: compact[k] for k in CompactDrawing.model_fields if k in compact})
+                draft = check_drawing(drawing, materials)
+            wrong = [finding(entry) for entry in draft.values() if entry["errors"]]
+            invalid = [finding(entry) for entry in actual if entry["errors"]]
+            if wrong or invalid:
+                origin = "drawing" if wrong else ("render" if draft else "native")
+                message = "；".join(wrong or invalid)
+                add(page, check, "unresolved", message, pin_origin=origin, actual=actual)
+                if progress:
+                    progress(f"第 {page.number} 页 · 引脚功能核验未通过 · {message}")
+            elif actual:
+                add(page, check, "pass", "厂家引脚表与 KiCad 导出连接一致。", actual=actual)
+            else:
+                add(page, check, "not_applicable", "本页没有已登记引脚契约的器件。")
+        save()
     if backend is None or counts["unresolved"] or counts["error"]:
         return report
 
@@ -114,7 +149,8 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
         if compact := drawings.get(page["file"]):
             page["references"] = sorted({part["ref"] for part in compact["placements"]})
     prompt = """Review this KiCad sheet instance with the provided checklist. Treat the user's explicit task as
-the source of scope. Design decisions supply engineering assumptions and need supporting evidence. Review
+the source of scope. Follow any reviewed pin_contract in library_pins over old narrative pin claims.
+Use the manufacturer's table to review the actual physical endpoints. Design decisions supply engineering assumptions and need supporting evidence. Review
 the actual circuit and whether this sheet fulfills its role in the provided inter-sheet interface. Open each unique manufacturer_evidence
 URL once unless listed in verified_in_this_review. Confirm the relevant ratings, pin mapping and package facts.
 If part codes share a manufacturer's series document, check the exact part or ordering code for each one in
