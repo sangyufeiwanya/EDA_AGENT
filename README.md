@@ -50,6 +50,23 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 
 同型号补证：自主度 3 的新建任务在物料核验失败后，可向 `POST /api/runs/{id}/retry` 提交 `stage: "resolve_block_materials"` 和 `material_confirmation: {block, part}`，其中 `part` 包含 `refs, lcsc_part, mpn, datasheet_url, ratings, pin_mapping, package_and_pads`。仅针对当前未绘制块中唯一匹配的完整型号，不能同时换型。程序在重试子工程中重新核对文档、导入符号和封装、比对实际料号及型号，并在 `material_confirmations` 记录来源。只有该缺件解决且无其他待核验项时才直接进入绘图，绘图仍须使用该器件。补证资料的技术内容须事先核实。
 
+可拆附件：自主度 3 新建任务在当前未绘制块物料核验失败后，也可单独使用经认证的重试接口提交以下安装关系。只接受已复核的附件与排针组合、完整的原候选位号，以及本块已核验的排针和终端电阻。程序还会检查供应商原始符号、非焊接标记及排针实际间距。普通器件、仅文字声称的附件或不匹配的料号不会放行。
+
+```json
+{
+  "stage": "resolve_block_materials",
+  "material_accessory": {
+    "block": "can_conn", "lcsc_part": "C5305", "mpn": "2.54",
+    "mounts": [
+      {"ref":"SH1","header":"JP1","resistor":"RT1","line1":"CAN1_H","line3":"CAN1_L"},
+      {"ref":"SH2","header":"JP2","resistor":"RT2","line1":"CAN2_H","line3":"CAN2_L"}
+    ]
+  }
+}
+```
+
+当前安装方案为 [C5305 可拆短路帽](https://www.lcsc.com/product-detail/C5305.html) 配 [C49257 三针排针](https://www.lcsc.com/product-detail/C49257.html) 和 [C114640 终端电阻](https://www.lcsc.com/product-detail/C114640.html)。短路帽不进 KiCad 原理图或 PCB；原始占位封装仅为核查证据。图纸保留排针、跨接 2–3 脚的 120 Ω 电阻和两条独立总线。另见 `reports/assembly-accessories.json` 的附件清单、实际安装位号及装配说明；仅按总线末端位置决定是否插接 1–2 脚。
+
 自主度 3 的新建任务因物料核验失败时，可在原有 Web 重试接口 `POST /api/runs/{id}/retry` 的请求体中同时传入 `stage: "resolve_block_materials"` 和 `material_substitution` 对象。后者须给出当前未绘制块的 `block`、缺件原型号 `from_mpn`、拟用新型号 `mpn`、`lcsc_part`、厂家文档 `datasheet_url` 及比较参数和适用性依据 `basis`。仅限已经核对过的明确换型提案，不允许更改任务中指定的原型号、沿用旧器件的资料或把不同型号当作别名。换型只记录在本次重试子工程的 `material_substitutions`；原任务、原检查点、其他块和公共目录映射不变。新器件仍需提交完整证据、实际导入并在该块绘图时使用。该功能不自动判定两个型号电气等效。
 
 来源审核逐位号核对全部实体器件，包括 DNP、测试点和沿用器件。每个器件的符号、封装和 `LCSC Part` 字段来自同一立创料号。开发任务逐料号记录厂家型号、额定参数、引脚和封装尺寸证据。来源或技术审核留有阻断项时，工作流先处理当前草图。审核通过后，执行 ERC 和网表导出，再生成 PDF、逐页 SVG 与视觉检查报告。需要 PCB 时，后续执行布局布线、DRC 和原理图一致性检查。

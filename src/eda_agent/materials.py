@@ -105,6 +105,17 @@ def properties(tree: list) -> dict[str, str]:
     return {field[1]: field[2] for field in sexp.children(tree, "property") if len(field) >= 3}
 
 
+def non_soldered_labels(footprint: list) -> set[str]:
+    """Exact user labels only. Legacy EasyEDA splits the unquoted English text into two atoms."""
+    labels = set()
+    for item in sexp.children(footprint, "fp_text"):
+        if len(item) >= 3 and str(item[1]) == "user":
+            text = " ".join(str(token) for token in item[2:] if not isinstance(token, list))
+            if text in {"非PCB焊接件", "Non-soldered components"}:
+                labels.add(text)
+    return labels
+
+
 def _portable_symbol_name(symbol: list, code: str) -> str | None:
     """Rename an unportable supplier key in the parsed copy, never its part properties or files."""
     name = symbol[1]
@@ -336,6 +347,8 @@ class MaterialLibrary:
         mpn = fields.get("MPN") or fields.get("Value")
         if nickname != base.name or properties(footprint).get(LCSC_FIELD) != code or not mpn:
             raise DesignError("导出符号、封装或型号与料号不一致")
+        if non_soldered_labels(footprint):
+            raise DesignError("供应商明确标注为非焊接附件，不能把占位图形作为 PCB 焊盘导入；请核实附件及安装件")
         footprint = self.library.read_footprint(footprint_path)
         raw_source = None if native else (symbol_path.read_bytes(), footprint_path.read_bytes())
         models = public_parts.export_shapes(base) if not native and self.include_3d else {}

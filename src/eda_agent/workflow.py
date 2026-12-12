@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import pin_contracts, sexp, sourcing
+from . import assembly, pin_contracts, sexp, sourcing
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -355,6 +355,9 @@ def save_block(state: State, block_id: str, record: dict, *, action: str, **upda
         updates["schematic_design"] = checked
     evidence = checked["materials"]
     plan = updates.get("block_plan", state["block_plan"])
+    if record.get("material_accessories") and record.get("sheets"):
+        updates["artifacts"] = {**updates.get("artifacts", state.get("artifacts", {})),
+                                **assembly.write_bom(state["inputs"].output, records)}
     write_block_report(state["inputs"].output, plan, records, queue[0] if queue else None, evidence)
     return {"block_records": records, "block_action": action, **updates}
 
@@ -410,6 +413,8 @@ def resolve_block_materials(state: State) -> dict:
                "port_contract": block_port_contract(plan, block),
                "verified_parts": evidence, "accepted_for_block": record.get("codes", []),
                "findings": record.get("materials_findings", []), "requested": record.get("requested", [])}
+    if record.get("material_accessories"):
+        context["material_accessories"] = record["material_accessories"]
     catalog = sourcing.catalog(materials)
     context.update(sourcing.recovery_context(record, context, catalog))
     stage_backend = state["agent_backends"]["schematic_design"]
@@ -418,6 +423,16 @@ def resolve_block_materials(state: State) -> dict:
     before = {code: evidence[code] for code in codes if code in evidence}
     recheck = set(re.findall(r"\bC[0-9]+\b", " ".join(record.get("requested", [])), flags=re.ASCII))
     recheck.update(g["substitution"]["lcsc_part"] for g in context["pending_materials"] if g.get("substitution"))
+    if claim := record.pop("pending_accessory", None):
+        try:
+            assembly.complete_accessory(record, context, claim, materials, attempt)
+        except DesignError as error:
+            return save_block(state, block.id, record, action="materials", status="failed",
+                              failed_stage="resolve_block_materials", reason=f"{block.id}：{error}")
+        if record["pending_materials"] or record["materials_findings"] or record.get("requested"):
+            return save_block(state, block.id, record, action="materials")
+        record.update(status="ready", requested=[])
+        return save_block(state, block.id, record, action="drawing")
     confirmation = record.pop("pending_confirmation", None)
     try:
         if confirmation:
@@ -573,6 +588,7 @@ def draw_function_block(state: State) -> dict:
                    "parts": block_library(materials, record["codes"]),
                    "part_evidence": {code: design["materials"][code] for code in record["codes"]},
                    "findings": record.get("drawing_findings", []),
+                   "material_accessories": record.get("material_accessories", []),
                    "material_substitutions": record.get("material_substitutions", []),
                    "material_confirmations": record.get("material_confirmations", [])}
         if previous_reply and previous_reply.drawing:
@@ -612,6 +628,7 @@ def draw_function_block(state: State) -> dict:
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
+        assembly.validate_drawing(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
             raise DesignError("；".join(findings))
         for ref, code in record.get("pin_repair_parts", {}).items():
@@ -1029,7 +1046,8 @@ def _review_current_schematic(state: State) -> dict:
     attempt = state.get("review_attempt", 0) + 1
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
-        design=state.get("schematic_design", {}), source_sheets=state.get("source_sheets", {}),
+        design={**design, "assembly_accessories": assembly.assembly_bom(state.get("block_records", {}))},
+        source_sheets=state.get("source_sheets", {}),
         materials=state["materials"],
         backend=state.get("agent_backends", {}).get("schematic_review"),
         progress=inputs.review_progress, attempt=attempt, templates=templates,
@@ -1337,6 +1355,7 @@ def summarize(state: State) -> dict:
     if any(backend != common_backend for backend in stage_backends.values()):
         common_backend = None
     artifacts = (state.get("artifacts") or {}).copy()
+    artifacts.update(assembly.write_bom(inputs.output, state.get("block_records", {})))
     if attempts := state.get("attempts"):
         if drc := attempts[-1].get("drc"):
             artifacts["drc_report"] = drc["report"]

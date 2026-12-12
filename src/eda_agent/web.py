@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from .agent_backends import read_config
 from .agent_stream import redact_log
+from .assembly import bind_accessory
 from .materials import pin_signature
 from .run_runtime import RunInterrupted, RunRuntime, current_batch_stop
 from .schematic_ai import PartEvidence
@@ -731,7 +732,7 @@ class JobManager:
 
     def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None,
               output: str | Path | None = None, material_substitution: dict | None = None,
-              material_confirmation: dict | None = None) -> Job:
+              material_confirmation: dict | None = None, material_accessory: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -742,13 +743,15 @@ class JobManager:
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
-            if material_substitution is not None and material_confirmation is not None:
-                raise DesignError("不能同时提交换型和同型号补证")
+            if sum(item is not None for item in (material_substitution, material_confirmation, material_accessory)) > 1:
+                raise DesignError("换型、同型号补证和非焊接附件只能提交一项")
             prepare = None
             if material_substitution is not None:
                 prepare = partial(bind_substitution, proposal=material_substitution, task=request.task or "")
             elif material_confirmation is not None:
                 prepare = partial(bind_confirmation, proposal=material_confirmation, task=request.task or "")
+            elif material_accessory is not None:
+                prepare = partial(bind_accessory, proposal=material_accessory, task=request.task or "")
             if prepare is not None and not (
                     stage == previous.failed_stage == "resolve_block_materials" and previous.status == "failed"
                     and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):
@@ -986,6 +989,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                         updated = self.manager.retry(job.id, _text(payload, "stage"), output=payload.get("output"),
                                                      material_substitution=payload.get("material_substitution"),
                                                      material_confirmation=payload.get("material_confirmation"),
+                                                     material_accessory=payload.get("material_accessory"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

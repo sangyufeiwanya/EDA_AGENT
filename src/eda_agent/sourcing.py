@@ -197,14 +197,18 @@ def complete_confirmation(record: dict, context: dict, confirmation: dict, attem
             resolved.update([gap["requirement"], f"缺件 {index} 未收到对应的新增或修正物料证据：{gap['mpn']}"])
         else:
             remaining.append(gap)
+    clear_findings(record, context, resolved)
+    record["pending_materials"] = remaining
+    record["material_confirmations"] = [*record.get("material_confirmations", []),
+                                        {**confirmation, "attempt": attempt}]
+
+
+def clear_findings(record: dict, context: dict, resolved: set[str]) -> None:
     # One checkpoint finding may join several diagnostics. Match complete emitted messages
     # only, including requirements which themselves contain Chinese semicolons.
     tokens = "|".join(re.escape(s) for s in sorted(resolved, key=len, reverse=True))
     cleared = re.compile(rf"(?:^|；)(?:{tokens})(?=；|$)")
     record["materials_findings"] = [left for msg in context["findings"] if (left := cleared.sub("", msg).strip("；"))]
-    record["pending_materials"] = remaining
-    record["material_confirmations"] = [*record.get("material_confirmations", []),
-                                        {**confirmation, "attempt": attempt}]
 
 
 class MaterialResolution(DrawingRecord):

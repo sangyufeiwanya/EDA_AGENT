@@ -196,6 +196,8 @@ Do not edit.
                    "manufacturer_evidence": evidence, "verified_in_this_review": sorted(checked_sources & evidence.keys()),
                    "checklist": [item.model_dump() for item in technical]}
         file = page.file.as_posix()
+        if accessories := design.get("assembly_accessories", {}).get(file):
+            context["assembly_accessories"] = accessories
         if compact := drawings.get(file):
             context.update(drawing=compact, library_pins=block_library(materials, list(evidence)))
         else:

@@ -351,7 +351,8 @@ def source_block(backend: AgentBackend, context: dict, folder: Path, output: Pat
         backend, {**context, "known_catalog_parts": known}, MaterialReply, folder, output, f"materials-{attempt:02d}",
         """Source every distinct physical part needed for this block only, including bias, feedback, bypass,
 termination, protection, and connectors that the block scope requires. Reuse a verified C-number from the
-given evidence when it fits. Before searching, check known_catalog_parts by exact MPN, suffix and package.
+given evidence when it fits. Supplied material_accessories are verified loose assembly items; do not
+re-source them as board-mounted components. Before searching, check known_catalog_parts by exact MPN, suffix and package.
 These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
 local matches. Verify the manufacturer document and ratings; never use a storefront as a technical document.
 Device-specific local settings in the plan are provisional. When the data sheet differs, record its actual
@@ -410,7 +411,10 @@ string number from parts[part].pins. Examples of syntax only: {"name":"BUS","sha
 Never combine ref and pin into a single string, repeat a pin, or put a net name inside pins. Do not invent C-numbers,
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
-only one template. Use each material_substitutions entry's verified replacement for its specified function,
+only one template. Each material_accessories entry is a verified removable assembly item: never place its
+ref or order code on the PCB, never permanently short the removable positions. In each mount keep the exact
+header and resistor refs. Wire the header's pin 1 to line1, pin 3 to line3 and pin 2 only to one end of
+the specified 120-ohm resistor, whose other end goes to pin 3. Use each material_substitutions entry's verified replacement for its specified function,
 not the superseded proposal. For each material_confirmations entry, use its exact part.lcsc_part for the
 specified missing component, not an earlier alternative. Its minimum_placements is the number of distinct
 physical parts required by the verified slot in ONE template, before copy expansion and reference renumbering.
