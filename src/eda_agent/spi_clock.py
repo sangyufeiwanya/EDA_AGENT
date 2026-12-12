@@ -21,6 +21,7 @@ _ADCS = {"C575544": "ADS8588SIPMR", "C1543171": "ADS8588SIPM"}
 # ST DS8626 Rev 12 Tables 8, 9. PI1/PI2 are NOT bonded on the LQFP100.
 _SCK1, _SCK2 = {"30": "PA5", "89": "PB3"}, {"52": "PB13", "47": "PB10"}
 _MISO = ({"31", "90"}, {"53", "17"})
+_MOSI2 = {"54", "18"}
 _SOURCES = ["https://www.st.com/resource/en/datasheet/stm32f407ve.pdf#page=54",
             "https://www.st.com/resource/en/reference_manual/rm0090-stm32f407-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=887",
             "https://www.ti.com/lit/ds/symlink/ads8588s.pdf#page=37"]
@@ -37,7 +38,7 @@ def _verified(part, code, mpn, count):
     return pins == pads == Counter(map(str, range(1, count + 1)))
 
 
-def _declared(plan, scope, clock, data):
+def _declared(plan, scope, clock, data, spi2_pin="MISO"):
     # Explicit positive assignments to the actual two DOUT nets are necessary,
     # not sufficient. Do not treat an AF list or a software reader as a contract.
     agreement = "；".join([scope, plan.interface, *(d.decision for d in plan.decisions)])
@@ -46,15 +47,15 @@ def _declared(plan, scope, clock, data):
         return False
     clauses = re.split(r"[。；;，,\n]", scope)
     if any(re.search(r"GPIO|软件|模拟|可选|不用|不使用|备选", row, re.I)
-           and re.search(r"DOUT|MISO|SPI[12]", row, re.I) for row in clauses):
+           and re.search(r"DOUT|M[IO]SO|MOSI|SPI[12]", row, re.I) for row in clauses):
         return False
     if not re.search(rf"(?<!\w){re.escape(clock)}(?!\w)", scope, re.ASCII):
         return False
-    return all(re.search(rf"(?<!\w)SPI{i}[_ ]MISO\s*(?:收|接收|接|←|<-|:|：|receives?)\s*"
-                         rf"{re.escape(name)}(?!\w)", scope, re.ASCII | re.I) for i, name in enumerate(data, 1))
+    return all(re.search(rf"(?<!\w)SPI{i}[_ ]{role}\s*(?:收|接收|接|←|<-|:|：|receives?)\s*"
+                         rf"{re.escape(name)}(?!\w)", scope, re.ASCII | re.I) for i, (name, role) in enumerate(zip(data, ("MISO", spi2_pin), strict=True), 1))
 
 
-def _inspect(plan, records, materials, parts, groups, nc):
+def _inspect(plan, records, materials, parts, groups, nc, *, exported=False):
     """Group identity, not equal labels, determines connectivity. NC requires explicit evidence."""
     mcus = [r for r, code in parts.items() if code == _MCU[0]]
     adcs = [r for r, code in parts.items() if code in _ADCS]
@@ -91,16 +92,28 @@ def _inspect(plan, records, materials, parts, groups, nc):
     data = {}
     for adc in adcs:
         key = nets[adc, "24"]
-        for i, candidates in enumerate(_MISO, 1):
+        for i, candidates in enumerate((_MISO[0], _MISO[1] | _MOSI2), 1):
             for p in candidates:
                 if groups[key] == {(adc, "24"), (mcu, p)} and key[1] in block.shared:
                     data[i] = {"adc": adc, "pin": p, "net": key[1]}
-    if len(data) != 2 or not _declared(plan, block.scope, sck[1], [data[i]["net"] for i in (1, 2)]):
+    if len(data) != 2:
+        return {}
+    data_nets = [data[i]["net"] for i in (1, 2)]
+    spi2_pin = "MOSI" if data[2]["pin"] in _MOSI2 else "MISO"
+    matched = _declared(plan, block.scope, sck[1], data_nets, spi2_pin)
+    # A drafted former MISO assignment is not evidence for automatic edits. The
+    # native audit may report the actual alternative, with plan drift explicit.
+    if not matched and not (exported and spi2_pin == "MOSI" and _declared(plan, block.scope, sck[1], data_nets)):
         return {}
     available = [p for p in _SCK2 if (mcu, p) in nc]
+    advisory = _FIRMWARE if spi2_pin == "MISO" else (
+        "SPI1 为唯一时钟源；SPI2 为标准从机，SCK 与 MOSI 都是输入，MISO 不接 ADC2。"
+        "须另验 NSS 选通、与片选的帧同步及有效采样边沿。"
+        + (" 原计划 MISO 叙述已过时，以实际 MOSI 端点更新固件说明。" if not matched else ""))
     return dict(block=block.id, file=file, mcu=mcu, template_ref=local, clock=sck[1],
                 source=source[0], receivers=receive, available=available, miso=data,
-                advisory=_FIRMWARE, sources=_SOURCES)
+                spi2_input=spi2_pin, plan_matches_data_input=matched,
+                advisory=advisory, sources=_SOURCES)
 
 
 def _digest(drawing, ref, allowed):
@@ -152,7 +165,7 @@ def saved_contract(plan, records, drawings, materials):
     if not allowed:
         return {"blocked": f"{result['mcu']} 的 PB10、PB13 都未接 {clock}，且均已占用，不能自动改接 SPI2_SCK。"}
     options = " 或 ".join(f"{ref}.{p} ({_SCK2[p]})" for p in allowed)
-    message = (f"按原模板位号：两片 ADC 的时钟 {clock} 仅接 {ref}.{result['source']}，SPI2_MISO 有数据却无同步时钟。"
+    message = (f"按原模板位号：两片 ADC 的时钟 {clock} 仅接 {ref}.{result['source']}，SPI2_{result['spi2_input']} 有数据却无同步时钟。"
                f"仅将 {options} 中的一只从 NC 移到已有 {clock}，作为 SPI2 从机时钟输入，优先第一项。"
                "保留 SPI1 唯一时钟驱动、其余 NC、CAN、NSS、片选、数据及所有无关端点，不新增器件或网络。"
                "ST DS8626 Rev 12 表 8、9；RM0090 §28.3.4。")
@@ -177,4 +190,4 @@ def export_report(state: dict, netlist: Path):
         else:
             groups[index, net.get("name")] = endpoints
     return _inspect(BlockPlan.model_validate(state["block_plan"]), state["block_records"], materials,
-                    parts, groups, nc)
+                    parts, groups, nc, exported=True)

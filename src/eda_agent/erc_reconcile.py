@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import replace
 from hashlib import sha256
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -270,7 +271,7 @@ def _review_symbol(state, materials, stage, actions, audit, report):
     symbol, = sexp.children(lib, "symbol")
     _require(symbol == part.symbol, "工程库 MCU 与导入记录不符")
     _set_roles(symbol, pins, "power_out")
-    file = Path("libraries/reviewed") / raw.name
+    file = Path("libraries/reviewed") / Path(report).stem / raw.name
     target = stage / file
     target.parent.mkdir(parents=True, exist_ok=True)
     sexp.write(target, lib)
@@ -352,6 +353,20 @@ def _validate(state, tool, path, name):
     return sha256(xml.read_bytes()).hexdigest()
 
 
+def _next_audit(output, snapshot, approved):
+    """Use physical generation evidence; even identical replays never replace history."""
+    proof = {"changes": approved, "source_digests": {
+        file.as_posix(): sha256(sheet.source.encode("utf-8")).hexdigest()
+        for file, sheet in snapshot.files.items()}}
+    fingerprint = sha256(json.dumps(proof, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    for attempt in count(1):
+        stem = f"erc-reconciliation-{fingerprint}" + (f"-{attempt:02d}" if attempt > 1 else "")
+        candidate = Path("reports") / f"{stem}.json"
+        path = output / candidate
+        if not path.exists() and not path.is_symlink():
+            return candidate.as_posix(), proof["source_digests"]
+
+
 def _stage(state, stage, plan, actions):
     original, output = state["snapshot"], state["inputs"].output
     tool = KiCad(state["kicad"].executable, stage.output, state["kicad"].library_root)
@@ -370,7 +385,7 @@ def _stage(state, stage, plan, actions):
                  baseline_xml=_validate(state, tool, path, "before"),
                  note="仅证实引脚角色和直流路径；不等同于负载、稳压环路或去耦达标。"
                       "DS8626 表16 每个 VCAP 需 2.2 µF、ESR < 2 Ω；图21 VDDA/VREF+ 去耦为 100 nF 加 1 µF。")
-    report = f"reports/erc-reconciliation-{sha256(json.dumps(approved, sort_keys=True).encode()).hexdigest()[:12]}.json"
+    report, audit["source_digests"] = _next_audit(output, original, approved)
     files, records = [], dict(state["block_records"])
     materials = copy(state["materials"])
     materials.parts = dict(materials.parts)
@@ -410,6 +425,7 @@ def _stage(state, stage, plan, actions):
                                    "drawing_digest": drawing_digest(candidate)}
         if flags != drawing.power_flags:
             row["erc_response"] = old.get("drawing_response") or old["drawing_attempt"]
+            row["erc_receipt_tag"] = Path(report).stem.removeprefix("erc-reconciliation-")
             row["erc_markers"] = [a for a in changes if a["action"] != "vcap_output"]
             receipt = drawing_report(stage.output, block, row)
             receipt.parent.mkdir(parents=True, exist_ok=True)

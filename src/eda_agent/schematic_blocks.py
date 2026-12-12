@@ -517,7 +517,8 @@ def drawing_report(output: Path, block: Block, record: dict) -> Path:
     normalized = attempt in (record.get("normalized_pin_edges"), record.get("normalized_placements"))
     suffix = ".canonical.json" if normalized else ".json"
     if record.get("erc_response") == attempt:
-        suffix = ".erc.json"
+        tag = record.get("erc_receipt_tag", "")
+        suffix = f".erc-{tag}.json" if re.fullmatch(r"[a-f0-9]{12}(?:-[0-9]{2,})?", tag) else ".erc.json"
     return output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
 
 

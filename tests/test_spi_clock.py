@@ -237,6 +237,22 @@ class SPIClockTests(unittest.TestCase):
         self.assertIn("SPI2", result["reason"])
         self.assertNotIn("netlist", result["artifacts"])
 
+    def test_native_standard_slave_mosi_reports_actual_pin_despite_legacy_plan(self):
+        connect(self.template, "52")
+        self.template.no_connects.remove(("U1", "54"))
+        self.template.no_connects.append(("U1", "53"))
+        net(self.template, "ADC2_DOUTA").pins = [("U1", "54")]
+        self.save()
+        tool = self.tool()
+        xml = tool.export_netlist(self.out / self.state["schematic_project"].primary)
+        actual = spi_clock.export_report(self.state, xml)
+        self.assertEqual(actual["receivers"], ["52"])
+        self.assertEqual(actual["miso"][2]["pin"], "54")
+        self.assertEqual(actual["spi2_input"], "MOSI")
+        self.assertFalse(actual["plan_matches_data_input"])
+        self.assertIn("NSS", actual["advisory"])
+        self.assertFalse(workflow._template_repairs(self.state, "verify_schematic"))
+
     def test_pb10_is_valid_even_if_pb13_unused_and_alternate_miso_pc2(self):
         connect(self.template, "47")
         self.template.no_connects.remove(("U1", "17"))

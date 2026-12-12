@@ -122,6 +122,21 @@ class ERCReconciliationTests(unittest.TestCase):
         workflow.write_library_tables(self.state, snapshot)
         self.pages = review_block_drawings(out, plan, records, snapshot)
 
+    def test_audit_versions_bind_source_and_do_not_overwrite_identical_replays(self):
+        action = [{"file": "blocks/control-01.kicad_sch", "action": "filtered_supply"}]
+        physical = self.state["snapshot"]
+        first, evidence = erc._next_audit(self.out, physical, action)
+        old = self.out / first
+        old.write_text("archived evidence", encoding="utf-8")
+        repeated, same_evidence = erc._next_audit(self.out, physical, action)
+        self.assertTrue(repeated.endswith("-02.json"))
+        self.assertEqual(evidence, same_evidence)
+        changed = replace(physical, files={p: replace(s, source=s.source+"\n") for p, s in physical.files.items()})
+        later, new_evidence = erc._next_audit(self.out, changed, action)
+        self.assertNotIn(later, {first, repeated})
+        self.assertNotEqual(evidence, new_evidence)
+        self.assertEqual(old.read_text(encoding="utf-8"), "archived evidence")
+
     def test_replay_actual_erc_errors_atomic_scope_and_resume(self):
         state = self.state
         originals = {p: p.read_bytes() for p in self.out.glob("reports/blocks/*/drawing-01.json")}
