@@ -2,7 +2,7 @@
 
 from collections import Counter
 from math import fsum
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import AfterValidator, Field
@@ -33,7 +33,38 @@ class Load(Basis):
     current_ma: Positive  # Total equivalent at +5V, including all copies and conversion losses.
 
 
+class Branch(Basis):
+    ref: Text = Field(pattern=r"^[A-Za-z]+[1-9][0-9]*$")
+    output_rail: Text
+    group: int = Field(strict=True, ge=1, le=64)
+    input_budget_ma: Positive
+    load_ma: Positive
+
+
+class Linear(Branch):
+    kind: Literal["linear_regulator"]
+    iq_ma: Positive
+    theta_ja_c_per_w: Positive
+
+
+class Pump(Branch):
+    kind: Literal["inverting_pump"]
+    source_min_v: Positive
+    source_max_v: Positive
+    running_light_ma: Positive
+    effective_r_ohm: Positive
+    required_magnitude_v: Positive
+
+
+class Prototype(DrawingRecord):
+    vout_min_v: Positive
+    ambient_max_c: float = Field(strict=True, ge=20, le=85, allow_inf_nan=False)
+    clamp_reference: Basis
+    branches: list[Annotated[Linear | Pump, Field(discriminator="kind")]] = Field(min_length=1, max_length=24)
+
+
 class SchematicAssumptions(DrawingRecord):
+    prototype: Prototype | None = None
     operating_case: Text = Field(max_length=4000)
     vin_min_v: Positive
     input_drop_v: Positive

@@ -13,9 +13,13 @@ CONVERTER = "https://www.ti.com/lit/ds/symlink/lmr38020.pdf#page=3"
 PIN_NAMES = dict(enumerate(("GND", "EN", "VIN", "RT/SYNC", "FB", "PG", "BOOT", "SW", "EP"), 1))
 
 
-def scope_notes(drawing, parts, task):
+def scope_notes(drawing, parts, task, *, reference_only=False):
     notes = ["用户原任务优先于原草案。24V 为标称输入；候选工作范围及脉冲均为设计假设，"
              "不代表整机负载、热设计、浪涌试验或 IEC 认证已通过。"]
+    if reference_only:
+        notes[0] = ("用户原任务优先。24V 为标称输入；正常工作范围属于样机设计假设。"
+                    "TVS 曲线的脉冲电流仅为该分流器件的厂家钳位电压测试条件，不是整板规定脉冲，"
+                    "更非保险丝、串联二极管支路电流或认证。")
     for p in drawing.placements:
         if (p.ref.startswith("F") and p.part == "C44669" and parts[p.part].mpn.upper() == "0452001.MRL"):
             if re.search(r"自恢复|可复位|PPTC|resettable", task, re.I):

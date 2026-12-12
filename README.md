@@ -64,6 +64,13 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 - `limits` 必须列出 `vin_max_v, tvs_standoff_v, tvs_clamp_v, pulse_a, waveform_us, converter_max_v, converter_abs_v`；除波形 `"8/20"` 或 `"10/1000"` 外均为正数，须核对同一脉冲下的数据。它们是待核验的设计假设，不是认证、温升或实测结论。
 - `schematic_assumptions` 为原理图样机工况（LMR38020 必填）：`operating_case`、输入下限 `vin_min_v`、路径压降 `input_drop_v`、效率下限 `efficiency_floor`（0 到 1 之间）、外部连续供电能力 `source_available_a`、输出电压上限 `vout_max_v`、输出预算 `buck_output_budget_a`。分组 `load_budget: [{blocks, current_ma, basis, sources}]` 要覆盖 +5V 下游，`current_ma` 是该组全部副本、损耗折算到 +5V 的合计；`support_basis: [{basis, sources}]` 说明选型、降额、有效容量及环路等依据。每组附说明和 HTTPS 技术文档数组。独立复核会对照实际器件和副本计数检查估算；原理图通过不等于实板热、环路、瞬态或保护验证通过。
 
+**样机分支与硬件放行分开。** 未指定浪涌、环境或认证要求的纯原理图任务，可在上述 `schematic_assumptions` 中提供 `prototype: {vout_min_v, ambient_max_c, clamp_reference: {basis, sources}, branches}`。钳位曲线的电流是 TVS 自身的厂家测试条件，不代表整板受到该脉冲，也不代表串联器件承受相同电流。分支共用字段 `ref`（实际位号）、`output_rail`、`group`（从 1 计的预算分组）、`input_budget_ma`、`load_ma`（输出负载）、`basis`、`sources`。已支持的 `kind`：
+
+- `linear_regulator`：C6186，另填 `iq_ma`、`theta_ja_c_per_w`。检查压差、静态电流、室温与铜面积假设下的结温敏感性。
+- `inverting_pump`：C11338，另填 `source_min_v`、`source_max_v`、`running_light_ma`、`effective_r_ohm`、`required_magnitude_v`。对照真实 XML 供电关系，估算带载负压幅值并检查开关轻载供电跨度。网名不保证电压。
+
+独立审核须确认上游正常工作、钳位电压筛查、降压支撑与容量、原有问题、各支路，并逐项说明后续实板测量方法、判据及失败处置。只有确定的独立负轨不足且审核也明确判定该支路未通过时，才能单独保存通过的上游两页，按原图摘要在真实负轨责任块生成 `pending_branch_findings`，保留其他页和原队列，整图暂停且不得交付。其他未决项仍拒绝更新两页。样机的 `summary.json` 中 `release_status: "blocked"` 和 `power_validation` 独立于原理图状态；实板验证前不表示硬件合格。
+
 审核按本页实际引脚、位号及未连接标识生成项目用途，不从复用料的旧用途推断接线。联合复核另存原始物料证据和全部旧问题；仅将已确认的旧接法示例与器件固有参数分开，不改公共库或其他工程。
 
 只在新子工程中暂存两页。将原图、候选图分别用 KiCad 导出 XML 和 ERC，按所有图页的实体端点比对；其他页既有问题原样保留，最终全局 ERC 仍必须通过。只有通过完整引脚契约核验的指定器件才可沿用原有 Unspecified 告警规则。独立工程审核逐项确认旧问题后，才同时发布两页、记录 `reports/power-revision-*/audit.json` 并按原队列继续。拒绝时保留两张旧图和未决项，不回退到自由重绘。完整测试载荷见 `tests/test_design_revision.py`，其中模拟物料不可用于生产。

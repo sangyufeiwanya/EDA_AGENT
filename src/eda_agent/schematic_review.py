@@ -208,6 +208,11 @@ Do not edit.
                 "references mapping. They supersede prior supply assumptions and component-usage examples. "
                 "Independently check physical ratings and provisional schematic load estimates against the actual "
                 "task and current downstream loads. They are not a claim of bench or certification results.")
+        if validation := design.get("power_validation"):
+            context["pending_board_validation"] = validation
+            context["prototype_boundary"] = ("Hardware release is blocked. Keep actual circuit deficiencies or unmet "
+                "task requirements unresolved. Distinguish them from future board qualification tests. "
+                "A TVS test current is not a specified incident surge or the current through each branch.")
         if accessories := design.get("assembly_accessories", {}).get(file):
             context["assembly_accessories"] = accessories
         if compact := drawings.get(file):

@@ -407,6 +407,8 @@ def request_interface_repair(state: State, block_id: str, record: dict, issue: I
 
 
 def resolve_block_materials(state: State) -> dict:
+    if state["block_records"].get(state["block_queue"][0], {}).get("pending_branch_findings"):
+        return design_revision.hold("draw_function_block", "供电支路设计问题不能通过普通补料解决")
     if state["block_records"].get(state["block_queue"][0], {}).get("design_revision"):
         return design_revision.hold("resolve_block_materials")
     inputs, plan, block, record, attempt, folder = block_state(state, "materials")
@@ -593,7 +595,9 @@ def draw_function_block(state: State) -> dict:
     if current.get("pending_design_findings") and current.get("pending_design_revision"):
         result, audit = design_revision.apply(state)
         records = result["block_records"]
-        if not result.get("status"):
+        if result.get("status") and "snapshot" in result:
+            result.update(erc=None, schematic_review=None, revise_schematic=False, ai_summary=result["reason"])
+        elif not result.get("status"):
             result.update(erc=None, schematic_review=None, revise_schematic=False,
                           ai_summary="单路 24V 入口与降压两页已联合复核，继续处理原队列")
         else:
@@ -601,7 +605,11 @@ def draw_function_block(state: State) -> dict:
             write_block_report(state["inputs"].output, state["block_plan"], records, key,
                                state["schematic_design"]["materials"])
         result["artifacts"] = {**unverified_artifacts(state["artifacts"]), "power_revision": audit}
-        return {**result, "block_action": next_block_action(records, result.get("block_queue", state["block_queue"]))}
+        queue = result.get("block_queue", state["block_queue"])
+        action = "drawing" if queue and records[queue[0]].get("pending_branch_findings") else next_block_action(records, queue)
+        return {**result, "block_action": action}
+    if current.get("pending_branch_findings"):
+        return design_revision.hold("draw_function_block", "供电支路尚未解决，须按原未决项核验新方案")
     if current.get("design_revision"):
         return design_revision.hold("draw_function_block")
     if current.get("pending_design_findings"):
@@ -1411,6 +1419,8 @@ def _human_gate(state: State, stage: str, title: str, artifacts: dict[str, str])
 
 
 def gate_schematic(state: State) -> dict:
+    if any(row.get("pending_branch_findings") for row in state.get("block_records", {}).values()):
+        return design_revision.hold("draw_function_block", "供电支路设计未解决，禁止交付或转 PCB")
     artifacts = _gate_artifacts(state, {"原理图 PDF": "schematic_pdf", "预览目录": "schematic_previews",
                                         "视觉检查": "visual_review", "逐页审核": "schematic_review",
                                         "绘图记录": "schematic_design", "网表": "netlist"})
@@ -1537,6 +1547,8 @@ def summarize(state: State) -> dict:
         "artifacts": artifacts, "routing_attempts": state.get("attempts", []),
         "placements": {p.part.ref: {"at": p.at, "rotation": p.part.rotation} for p in state.get("placements", [])},
     }
+    if validation := state.get("schematic_design", {}).get("power_validation"):
+        payload.update(release_status="blocked", power_validation=validation)
     (inputs.output / "summary.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"handoff": handoff} if handoff else {}
 
