@@ -110,3 +110,29 @@ class AnalogueCompanionTests(unittest.TestCase):
             fixture(False)
             with self.assertRaises(DesignError):
                 c.review_materials(state, role, f)
+
+
+    def test_separate_reference_banks_and_compact_evidence_lose_no_pin(self):
+        codes = {"U1": c.REFERENCE, "U2": c.ADC, "U3": c.ADC,
+                 "C1": "C162515", "C2": c.TEN, "C3": c.TEN,
+                 "C4": "C14663", "C5": "C14663", "C6": c.TEN, "C7": c.TEN,
+                 "C8": c.TEN, "C9": c.TEN}
+        nets = {
+            "REF25": {("U1","6"),("U2","42"),("U3","42"), *((f"C{i}","1") for i in range(1,6))},
+            "LOCAL1": {("U2","44"),("U2","45"),("C6","1"),("C7","1")},
+            "LOCAL2": {("U3","44"),("U3","45"),("C8","1"),("C9","1")},
+            "GND": {(f"C{i}","2") for i in range(1,10)},
+        }
+        pins = {p: k for k, v in nets.items() for p in v}
+        bank = c.reference_bank_totals(nets,pins,codes,[("U2","42"),("U3","42")])
+        self.assertEqual(bank["REF5025_output_only"]["nominal_uf"],24.9)
+        self.assertEqual([r["nominal_uf"] for r in bank["independent_ADC_REFCAP_not_connected_to_REF25"].values()],[20.0,20.0])
+        pins["U3","44"]="LOCAL1"
+        with self.assertRaises(DesignError):
+            c.reference_bank_totals(nets,pins,codes,[("U2","42"),("U3","42")])
+        row = dict(lcsc_part=c.ADC,mpn="device",manufacturer_spec="spec",datasheet_url="source",
+                   actual_pin_nets={"34":"GND","42":"REF25"},nonconnected_pin_states={"15":"no_connect"})
+        comp = c.compact_review_materials({"adc":{"one":{"U2":row},"two":{"U3":row}}})
+        self.assertEqual(len(comp["part_catalogue"]),1)
+        self.assertEqual(comp["devices_by_block_and_sheet"]["adc"]["two"]["U3"],
+                         [c.ADC,row["actual_pin_nets"],row["nonconnected_pin_states"],""])

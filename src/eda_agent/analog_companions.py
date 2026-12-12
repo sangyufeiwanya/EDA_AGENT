@@ -189,13 +189,58 @@ def verify_export(candidate, item, scope, xml):
             and all(p in ref_contacts and codes[p[0]] == TEN and pins[p[0], "2"] == "GND" for p in cap_contacts)
             and all(codes.get(r) not in {BUFFER, None} for r, _ in ref_contacts),
             "实图 ADC 参考驱动、选择、回流或局部 REFCAP 不匹配")
-    return {"tia_feedback_refs": sorted(r68), "pga_frozen": "other feedback resistors unchanged by template contract",
+    ref_totals = reference_bank_totals(nets, pins, codes, adc)
+    return {"reference_bank_totals": ref_totals, "tia_feedback_refs": sorted(r68), "pga_frozen": "other feedback resistors unchanged by template contract",
             "full_scale_v_at_50ua": 3.4034, "precision_swing_min_v": 3.71,
             "adc_ref_driver": driver, "adc_ref_consumers": adc, "ref25_actual_contacts": sorted(ref_contacts),
             "adc_ref_caps": cap_contacts, "scope": "仅原理图与真实网表，实板须校准和核实范围、噪声与基准建立",
             "references": ["https://www.ti.com/lit/ds/symlink/ads8588s.pdf#page=31",
                            "https://www.ti.com/lit/ds/symlink/ref50.pdf#page=26",
                            "https://www.ti.com/lit/ds/symlink/opa2192.pdf#page=8"]}
+
+
+def reference_bank_totals(nets, pins, codes, adc):
+    """Capacitance belongs to a physical voltage node, not a part label or converter family."""
+    values = {"C116808": 10.0, "C14663": 0.1, "C162515": 4.7}
+    def bank(name):
+        devices = {}
+        for ref, pin in nets[name]:
+            code = codes.get(ref)
+            if code in {REFERENCE, ADC}:
+                continue
+            require(code in values and pin == "1" and pins.get((ref, "2")) == "GND",
+                    f"{name} 参考网存在未知电容或非地回流")
+            devices[ref] = [code, values[code]]
+        return {"net": name, "caps": devices, "nominal_uf": round(sum(v[1] for v in devices.values()), 6)}
+    shared = bank("REF25")
+    local = {r: bank(pins[r, "44"]) for r, _ in adc}
+    require(len(local) == 2 and all(v["net"] != shared["net"] for v in local.values())
+            and len({v["net"] for v in local.values()}) == 2
+            and 1 <= shared["nominal_uf"] <= 50 and all(v["nominal_uf"] >= 10 for v in local.values()),
+            "共享参考和每颗 ADC 局部参考的电容值或物理归属不符")
+    for value in local.values():
+        require(not shared["caps"].keys() & value["caps"].keys(), "REF25 电容不能同时计为局部 REFCAP")
+    return {"REF5025_output_only": shared, "independent_ADC_REFCAP_not_connected_to_REF25": local,
+            "scope": "Schematic nominal capacitance only. Effective capacitance and ESR require validation.",
+            "manufacturer_connections": "https://www.ti.com/lit/ds/symlink/ads8588s.pdf#page=33"}
+
+
+def compact_review_materials(reports):
+    """Deduplicate the source catalogue without removing or coalescing physical endpoints."""
+    catalogue, compact = {}, {}
+    for owner, sheets in reports.items():
+        compact[owner] = {}
+        for file, devices in sheets.items():
+            payload = compact[owner][file] = {}
+            for ref, row in devices.items():
+                code = row["lcsc_part"]
+                spec = {k: row[k] for k in ("mpn", "manufacturer_spec", "datasheet_url")}
+                require(catalogue.setdefault(code, spec) == spec, f"{code} 审核目录资料冲突")
+                payload[ref] = [code, row["actual_pin_nets"], row["nonconnected_pin_states"],
+                                row.get("selector_11", "")]
+    return {"row_fields": ["part_code", "connected_pin_numbers_to_nets", "other_pin_numbers_to_status",
+                           "verified_selector_note"],
+            "part_catalogue": catalogue, "devices_by_block_and_sheet": compact}
 
 
 def warning_witnesses(candidate, item, evidence):

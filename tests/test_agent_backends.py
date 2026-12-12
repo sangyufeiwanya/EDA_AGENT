@@ -468,6 +468,9 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotIn("--context-window", first.args[0])
             self.assertEqual(resumed.args[0][-2:], ["--resume", "block-session"])
             self.assertNotIn(b"CURRENT_BLOCK_CONTEXT", resumed.kwargs["input"])
+            self.assertIn(b"JSON Schema:", resumed.kwargs["input"])
+            self.assertIn(b'"properties"', resumed.kwargs["input"])
+            self.assertIn(b"Do not omit mandatory fields", resumed.kwargs["input"])
             self.assertNotIn("--resume", fresh.args[0])
             self.assertIn(b"CURRENT_BLOCK_CONTEXT", fresh.kwargs["input"])
 

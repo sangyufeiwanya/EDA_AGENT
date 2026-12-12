@@ -483,7 +483,8 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
     result_name = response_file.relative_to(cwd).as_posix()
     if role is None:
         role = files("eda_agent").joinpath("templates", "schematic_role.md").read_text(encoding="utf-8")
-    schema.write_text(json.dumps(response_type.model_json_schema(), indent=2), encoding="utf-8")
+    response_schema = response_type.model_json_schema()
+    schema.write_text(json.dumps(response_schema, indent=2), encoding="utf-8")
     command, payload = backend.invocation(f"{role.rstrip()}\n\n---\n\n{prompt}", schema, response_file)
     runtime = current_runtime.get()
     if runtime and label:
@@ -515,8 +516,10 @@ def run_structured(backend: AgentBackend, prompt: str, response_type: type[Respo
         nonlocal resume
         if (isinstance(backend, QoderCLI) and not tried_resume and next_attempt <= max_attempts
                 and (session := backend.session_id(stdout))):
-            resume = (session, ("Continue the previous task and return the complete requested JSON. "
-                                + guidance).encode("utf-8"))
+            resume = (session, ("Continue the previous task. Return one complete JSON object using this exact "
+                                "schema and property names. Do not omit mandatory fields or use aliases. "
+                                + guidance + "\n\nJSON Schema:\n"
+                                + json.dumps(response_schema, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
             return True
         return False
 

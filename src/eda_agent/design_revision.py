@@ -493,7 +493,9 @@ evidence as pending validation. For original finding id 'pending' only, if its o
 contradiction is now resolved and the only remaining issue is physical surge-current coordination
 under unstated field conditions, keep verdict unresolved, report what changed and what remains,
 and set pending_validation to 'pulse_coordination'. This is never hardware approval; all other
-unresolved findings remain blocking. A pass may not claim any unperformed physical validation.
+unresolved findings remain blocking. Use supplied exact manufacturer evidence and targeted lookups
+only for a missing technical fact; do not repeat searches. Follow all response property names exactly,
+including evidence, measurement and id; a pass may not claim unperformed physical validation.
 """
     elif "schematic_budget" in data:
         response = BudgetReview
@@ -671,7 +673,8 @@ def _apply(state, item, audit, folder):
                 "drawing", "library_pins", "part_evidence", "project_usage", "switch_pin_review", "flag_evidence")}
             if "companion_evidence" in rail_audit:
                 audit["coupled_branch"]["companion_evidence"] = rail_audit["companion_evidence"]
-                audit["coupled_branch"]["current_companion_part_evidence"] = rail_audit["companion_material_evidence"]
+                audit["coupled_branch"]["current_companion_part_evidence"] = analog.compact_review_materials(
+                    rail_audit["companion_material_evidence"])
                 audit["coupled_branch"]["manufacturer_figure_witness"] = rail_audit["startup_figure"]
             audit["owner_evidence"] = material_usage.owner_evidence(candidate, issue["owners"])
             companion_owners = {key: SimpleNamespace(drawing=CompactDrawing.model_validate(drawing))
