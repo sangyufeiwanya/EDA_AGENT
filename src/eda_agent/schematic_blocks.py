@@ -382,6 +382,11 @@ A pending item with substitution is an explicit revision of a provisional choice
 not an alias or second requirement. Verify the new exact MPN, C-number, package, polarity and ratings for the
 stated application. Return a complete materials entry using the exact supplied datasheet_url. Report any
 conflict as missing. Do not change a divider ratio or invent evidence.
+Keep ratings, pin_mapping and package_and_pads intrinsic to the specific manufacturer part: pin numbers
+and functions, package and ratings only. Project nets, quantities and uses belong to a specific sheet/ref,
+not to a reusable part. Never put a resolved finding, withdrawal or progress note in missing.
+If the physical part is correct and only its application narrative is stale, return the verified C-number
+in reuse with corrected intrinsic facts where needed. Never invent a new MPN for project_usage.
 If still unresolved, report the missing item instead of echoing the accepted parts.
 Previously accepted C-numbers remain available. Put only bare C-numbers in reuse, for example ["C123"].
 For additional instances of one already accepted part, put its exact C-number in reuse only if its verified
@@ -398,6 +403,8 @@ def draw_block(backend: AgentBackend, context: dict, folder: Path, output: Path,
         """Draw this one template using the supplied verified parts and physical pin numbers. Use numeric KiCad
 designators such as J1, U1 and R1 in placements, nets and no_connects. Each parts[code].pin_contract
 is a reviewed manufacturer table. Use its physical numbers over conflicting free text or a prior draft.
+project_usage, when present, records checked connections for this block only. Keep them at the given refs.
+Do not request missing_materials just to correct an application note on an already verified component.
 Use distinct nets for distinct supply, ground, output and flying terminals. Keep valid neighboring connections
 unchanged when correcting a pin mapping. Names such as J_PWR describe function only. The parts list gives
 orderable types, not quantity limits: use the same C-number with separate physical references as often as

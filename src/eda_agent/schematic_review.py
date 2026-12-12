@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import MaterialLibrary
+from .material_usage import project_context
 from .pin_contracts import CONTRACTS, check_drawing, check_export, finding
 from .schematic_drawing import CompactDrawing
 from .schematic_blocks import block_library
@@ -150,6 +151,9 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
             page["references"] = sorted({part["ref"] for part in compact["placements"]})
     prompt = """Review this KiCad sheet instance with the provided checklist. Treat the user's explicit task as
 the source of scope. Follow any reviewed pin_contract in library_pins over old narrative pin claims.
+project_usage is a record of verified physical connections for this page and ref only. It is not a
+manufacturer rating or proof of suitability. Independently check the wiring and application limits.
+Never infer this page's circuit from a different usage example in a reused part's ratings or references.
 Use the manufacturer's table to review the actual physical endpoints. Design decisions supply engineering assumptions and need supporting evidence. Review
 the actual circuit and whether this sheet fulfills its role in the provided inter-sheet interface. Open each unique manufacturer_evidence
 URL once unless listed in verified_in_this_review. Confirm the relevant ratings, pin mapping and package facts.
@@ -196,6 +200,7 @@ Do not edit.
                    "manufacturer_evidence": evidence, "verified_in_this_review": sorted(checked_sources & evidence.keys()),
                    "checklist": [item.model_dump() for item in technical]}
         file = page.file.as_posix()
+        project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if accessories := design.get("assembly_accessories", {}).get(file):
             context["assembly_accessories"] = accessories
         if compact := drawings.get(file):

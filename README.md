@@ -50,6 +50,12 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 
 同型号补证：自主度 3 的新建任务在物料核验失败后，可向 `POST /api/runs/{id}/retry` 提交 `stage: "resolve_block_materials"` 和 `material_confirmation: {block, part}`，其中 `part` 包含 `refs, lcsc_part, mpn, datasheet_url, ratings, pin_mapping, package_and_pads`。仅针对当前未绘制块中唯一匹配的完整型号，不能同时换型。程序在重试子工程中重新核对文档、导入符号和封装、比对实际料号及型号，并在 `material_confirmations` 记录来源。只有该缺件解决且无其他待核验项时才直接进入绘图，绘图仍须使用该器件。补证资料的技术内容须事先核实。
 
+已保存图页接线补证：同一连接器在不同页的用途不同。厂家引脚名称、额定值与工程接线分开记录；`project_usage` 只适用于指定图页与位号。自主度 3 新建任务中，若原审查指出连接器的 `pin_mapping` 矛盾，且旧检查点错误地把明确撤回的用途说明作为缺件，可单独通过同一重试接口提交 `stage: "resolve_block_materials"` 和 `material_usage: {block, ref, lcsc_part, mpn, pending_sha256, drawing_digest, pins}`。位号、网络填写模板原名，`pins` 是完整的脚号到网名映射。取原记录的 `drawing_digest`；`pending_sha256` 为对唯一原始缺件项执行 `json.dumps(gap, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` 后按 UTF-8 计算的 SHA-256。未识别的说明、未解决的采购需求或物理连接不符均不能撤回。
+
+无其他修改时只复核原图，不重画。若同一审查另有已核验且明确批准的双端同焊盘换型，须在 `material_usage` 内另列 `redraw: [{ref, from_lcsc, to_lcsc, mpn}]`。事前必须独立核实电气功能、极性、额定值和适用性；同焊盘不代表电气等效。换型保留其他器件、位号、位置、网络及未连接标记，逐页用 KiCad 实测网表后保存，仍须通过独立审图和 ERC。审计记录见功能块 `material_usages`。
+
+同条审查另有未解决的电气问题时，不能把候选料视为已批准。用 `defer_design: [{ref, from_lcsc, to_lcsc, mpn, owners, reason}]` **代替** `redraw`，其中 `owners` 是包含当前块的责任块 ID 列表，`reason` 说明还要核实的约束。工作流只改接线证据，保留已装器件与候选料的不同身份，并在 `pending_design_findings` 记录原审查、图纸摘要和相关端点。未决设计在绘图阶段暂停；普通重试不会重新选料、自动换型或判定合格。
+
 可拆附件：自主度 3 新建任务在当前未绘制块物料核验失败后，也可单独使用经认证的重试接口提交以下安装关系。只接受已复核的附件与排针组合、完整的原候选位号，以及本块已核验的排针和终端电阻。程序还会检查供应商原始符号、非焊接标记及排针实际间距。普通器件、仅文字声称的附件或不匹配的料号不会放行。
 
 ```json

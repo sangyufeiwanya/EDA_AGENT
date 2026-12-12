@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import assembly, feedback, pin_contracts, sexp, sourcing, spi_clock, strap_repair
+from . import assembly, feedback, material_usage, pin_contracts, sexp, sourcing, spi_clock, strap_repair
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -407,7 +407,28 @@ def request_interface_repair(state: State, block_id: str, record: dict, issue: I
 
 def resolve_block_materials(state: State) -> dict:
     inputs, plan, block, record, attempt, folder = block_state(state, "materials")
+    if record.get("pending_design_findings"):
+        return save_block(state, block.id, record, action="drawing")
     record["materials_attempt"] = attempt
+    if claim := record.pop("pending_usage", None):
+        try:
+            material_usage.complete(state, block, record, claim, attempt)
+        except DesignError as error:
+            return save_block(state, block.id, record, action="materials", status="failed",
+                              failed_stage="resolve_block_materials", reason=f"{block.id}：{error}")
+        if record.get("pending_design_findings"):
+            return save_block(state, block.id, record, action="drawing", schematic_review=None, erc=None,
+                              artifacts=unverified_artifacts(state.get("artifacts", {})))
+        if record["pending_materials"] or record["materials_findings"] or record["requested"]:
+            return save_block(state, block.id, record, action="materials")
+        if record.get("pending_usage_redraw"):
+            record.update(status="ready")
+            return save_block(state, block.id, record, action="drawing")
+        record.update(status="saved")
+        queue = state["block_queue"][1:]
+        return save_block(state, block.id, record, action=next_block_action(state["block_records"], queue),
+                          block_queue=queue, erc=None, schematic_review=None, revise_schematic=False,
+                          artifacts=unverified_artifacts(state.get("artifacts", {})))
     materials = state["materials"]
     design = {**state["schematic_design"], "materials": dict(state["schematic_design"]["materials"])}
     evidence = design["materials"]
@@ -441,7 +462,9 @@ def resolve_block_materials(state: State) -> dict:
             # Use the normal evidence/import path once, without asking the agent to echo a known answer.
             reply = MaterialReply(reuse=[], materials=[PartEvidence.model_validate(confirmation["part"])], missing=[])
         else:
-            reply = source_block(stage_backend, context, folder, inputs.output, attempt)
+            source_context = dict(context)
+            material_usage.project_context(source_context, "verified_parts", record.get("material_usages"))
+            reply = source_block(stage_backend, source_context, folder, inputs.output, attempt)
         problems = []
         failed = []
         for candidate in reply.materials:
@@ -562,6 +585,13 @@ def resolve_block_materials(state: State) -> dict:
 
 
 def draw_function_block(state: State) -> dict:
+    key = state["block_queue"][0]
+    current = state["block_records"].get(key, {})
+    if current.get("pending_design_findings"):
+        # A material lookup or generic retry cannot settle a deferred cross-block design decision.
+        reason = material_usage.design_hold(current)
+        return save_block(state, key, current, action="drawing", status="needs_human_review",
+                          failed_stage="draw_function_block", reason=reason, ai_summary=reason)
     inputs, plan, block, record, attempt, folder = block_state(state, "drawing")
     record["drawing_attempt"] = attempt
     project, materials = state["schematic_project"], state["materials"]
@@ -569,6 +599,7 @@ def draw_function_block(state: State) -> dict:
     previous_reply = None
     guard = record.get("feedback_guard") or record.get("spi_clock_guard", {})
     strap = record.pop("pending_strap_repair", None)
+    usage = record.get("pending_usage_redraw")
     if previous := guard.get("response") or record.get("drawing_response"):
         try:
             reply_path = folder / f"drawing-{previous:02d}.json"
@@ -595,6 +626,7 @@ def draw_function_block(state: State) -> dict:
                    "material_accessories": record.get("material_accessories", []),
                    "material_substitutions": record.get("material_substitutions", []),
                    "material_confirmations": record.get("material_confirmations", [])}
+        material_usage.project_context(context, "part_evidence", record.get("material_usages"))
         if guard and guard["finding"] not in context["findings"]:
             context["findings"] = [guard["finding"], *context["findings"]]
         if not guard and previous_reply and previous_reply.drawing:
@@ -605,13 +637,15 @@ def draw_function_block(state: State) -> dict:
                 context["previous_drawing"] = prior.model_dump(mode="json")
             except DesignError:
                 pass  # Preserve the finding, not an ambiguous failed draft as an example to copy.
-        if strap:
+        if usage:
+            reply = material_usage.redraw(state, block, record, usage)
+        elif strap:
             reply, audit = strap_repair.recover(state, plan, block, record, strap, context)
             if inputs.review_progress:
                 inputs.review_progress(reply.summary)
         else:
             reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
-        if reply.drawing is not None and not strap:
+        if reply.drawing is not None and not (strap or usage):
             record["drawing_response"] = attempt
         if guard and (reply.interface_issue or reply.missing_materials):
             raise DesignError("仅可修复已指定的物理端点，不改共享接口或物料。")
@@ -646,6 +680,7 @@ def draw_function_block(state: State) -> dict:
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
         assembly.validate_drawing(record, reply.drawing)
+        material_usage.validate_retained(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
             raise DesignError("；".join(findings))
         strap_repair.validate_retained_profile(record, block, reply.drawing, materials)
@@ -658,22 +693,31 @@ def draw_function_block(state: State) -> dict:
                 raise DesignError(f"{net} 须连接修订确认的真实端点 {ref}.{pin}，不能仅添标签或换接其他引脚。")
 
         def preflight(candidate, refs):
-            strap_repair.verify_recovery(state, block, reply, audit, candidate, refs)
+            if usage:
+                material_usage.verify_redraw(state, block, record, usage, reply, candidate, refs)
+            else:
+                strap_repair.verify_recovery(state, block, reply, audit, candidate, refs)
 
         try:
             snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
                                                 previous_refs=record.get("references"),
-                                                before_write=preflight if strap else None)
+                                                before_write=preflight if strap or usage else None)
         except StubConflict as conflict:
-            if strap:
+            if strap or usage:
                 raise  # A selected historical draft does not authorize unrelated movement.
             reply, snapshot, references = recover_clearance(state, plan, block, reply, record, conflict)
         if strap:
             record.update(drawing_response=attempt, strap_repairs=[audit])
+        if usage:
+            record.update(drawing_response=attempt)
+            record.pop("pending_usage_redraw")
         write_library_tables(state, snapshot)
     except AgentUnavailable:
         raise
     except BlockInterfaceMismatch as error:
+        if usage:
+            return save_block(state, block.id, record, action="drawing", status="failed",
+                              failed_stage="draw_function_block", reason=f"{block.id}：{error}")
         # A local redraw cannot decide whether the plan or the draft is wrong. Give that
         # decision (and the actual rejected draft) to the interface agent on the first mismatch.
         disputed = {concrete_net(net, block, copy) for net in error.networks for copy in range(block.copies)}
@@ -697,7 +741,7 @@ def draw_function_block(state: State) -> dict:
         issue = InterfaceIssue(reason=str(error), networks=error.networks)
         return {**updates, **request_interface_repair(state, block.id, record, issue, draft_mismatch=mismatch)}
     except DesignError as error:
-        if strap:
+        if strap or usage:
             # Never fall through to an unrelated agent redraw after a rejected explicit operation.
             record["drawing_findings"] = [str(error)]
             return save_block(state, block.id, record, action="drawing", status="failed",
@@ -1088,13 +1132,14 @@ def _review_current_schematic(state: State) -> dict:
             write_block_report(inputs.output, state["block_plan"], state["block_records"], None, design["materials"])
     templates = {file: key for key, block in state.get("block_records", {}).items()
                  for file in block.get("sheets", [])}
-    drawings = (review_block_drawings(inputs.output, BlockPlan.model_validate(state["block_plan"]),
-                                      state["block_records"], state["snapshot"]) if templates else {})
+    plan = BlockPlan.model_validate(state["block_plan"]) if templates else None
+    drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"]) if plan else {}
     templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
-        design={**design, "assembly_accessories": assembly.assembly_bom(state.get("block_records", {}))},
+        design={**design, "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
+                "material_usage": material_usage.by_sheet(state["block_records"], plan) if plan else {}},
         source_sheets=state.get("source_sheets", {}),
         materials=state["materials"],
         backend=state.get("agent_backends", {}).get("schematic_review"),
