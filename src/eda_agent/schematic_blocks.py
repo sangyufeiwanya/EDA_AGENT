@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
@@ -497,12 +497,17 @@ def drawing_digest(drawing: CompactDrawing) -> str:
     return sha256(drawing.model_dump_json().encode("utf-8")).hexdigest()
 
 
+def drawing_report(output: Path, block: Block, record: dict) -> Path:
+    attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
+    normalized = attempt in (record.get("normalized_pin_edges"), record.get("normalized_placements"))
+    suffix = ".canonical.json" if normalized else ".json"
+    return output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
+
+
 def accepted_drawing(output: Path, block: Block, record: dict) -> CompactDrawing | None:
     if not record.get("drawing_digest"):
         return None
-    attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
-    suffix = ".canonical.json" if record.get("normalized_pin_edges") == attempt else ".json"
-    report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
+    report = drawing_report(output, block, record)
     try:
         drawing = BlockReply.model_validate_json(report.read_text(encoding="utf-8-sig")).drawing
     except (OSError, ValueError):
@@ -527,7 +532,8 @@ def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot
 
 def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: BlockPlan, block: Block,
                  drawing: CompactDrawing, materials: MaterialLibrary, *,
-                 previous_refs: dict[str, dict[str, str]] | None = None) -> tuple[SchematicSnapshot, dict]:
+                 previous_refs: dict[str, dict[str, str]] | None = None,
+                 before_write: Callable[[SchematicSnapshot, dict], None] | None = None) -> tuple[SchematicSnapshot, dict]:
     """Validate every sheet of this block before atomically linking it from the existing root."""
     shared = {net.name for net in drawing.nets if net.shared}
     expected = set(block.shared)
@@ -544,8 +550,11 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
                               instance=f"/{uid}")
         page = materials.embed(page)
         result = project.snapshot({project.primary: page})
+        references = {project.primary.as_posix(): {item.ref: item.ref for item in drawing.placements}}
+        if before_write:
+            before_write(result, references)
         project.write_schematic(project.primary, page)
-        return result, {project.primary.as_posix(): {item.ref: item.ref for item in drawing.placements}}
+        return result, references
 
     files = [Path(f"blocks/{block.id}-{copy + 1:02d}.kicad_sch") for copy in range(block.copies)]
     existing = defaultdict(int)
@@ -600,6 +609,8 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
                          node("instances", node("project", project.name, node("path", f"/{uid}", node("page", str(number)))))))
     updates[project.primary] = parse_schematic(sexp.dumps(root))
     result = project.snapshot(updates)
+    if before_write:
+        before_write(result, references)
     for file, page in updates.items():
         project.write_schematic(file, page)
     return result, references

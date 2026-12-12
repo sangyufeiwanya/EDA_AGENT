@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 from . import sexp
 from .board import load_netlist_xml
 from .materials import LCSC_FIELD, instance_reference, properties
-from .schematic_blocks import BlockPlan, BlockReply, drawing_digest, instantiated_drawing
+from .schematic_blocks import BlockPlan, accepted_drawing, drawing_report, instantiated_drawing
 from .schematic_drawing import CompactDrawing
 
 
@@ -144,14 +144,9 @@ def exported_partition_findings(state: dict, netlist: Path) -> list[Finding]:
         if len(sheets) != block.copies or len(set(sheets)) != block.copies:
             findings.append(("", f"{block.id} 的副本图页数量与已接受模板不符", False))
             continue
-        attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
-        suffix = ".canonical.json" if record.get("normalized_pin_edges") == attempt else ".json"
-        path = project.output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
-        try:
-            drawing = BlockReply.model_validate_json(path.read_text(encoding="utf-8-sig")).drawing
-        except (OSError, ValueError):
-            drawing = None
-        if not drawing or drawing_digest(drawing) != record["drawing_digest"]:
+        drawing = accepted_drawing(project.output, block, record)
+        if not drawing:
+            path = drawing_report(project.output, block, record)
             findings.append((sheets[0], f"{block.id} 已接受的图纸回执缺失或摘要不符：{path.name}", False))
             continue
         for copy, file in enumerate(sheets):

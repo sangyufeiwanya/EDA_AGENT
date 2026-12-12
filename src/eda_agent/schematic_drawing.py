@@ -101,6 +101,25 @@ def _sch_units(value: float) -> int:
     return int(scaled + (0.5 if scaled >= 0 else -0.5))
 
 
+def placement_center(placement: Placement) -> _Point:
+    return tuple(sexp.mm(round(v / 1.27) * 1.27) for v in (placement.x, placement.y))
+
+
+def pin_anchor(center: _Point, rotation: int, pin: dict) -> tuple[_Point, _Point]:
+    inward = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}
+    dx, dy = symbol_to_sheet(_sch_units(pin["x"]), _sch_units(pin["y"]), rotation)
+    ix, iy = symbol_to_sheet(*inward[pin["angle"]], rotation)
+    x, y = center
+    return ((sexp.mm(x + dx / _SCH_UNITS_PER_MM), sexp.mm(y + dy / _SCH_UNITS_PER_MM)), (-ix, -iy))
+
+
+class StubConflict(DesignError):
+    """The shortest legal stubs still touch. Pin identities are template-local."""
+    def __init__(self, message: str, pins: tuple[_Pin, _Pin]):
+        super().__init__(message)
+        self.pins = pins
+
+
 def _stub_ends(anchors: dict[_Pin, tuple[_Point, _Point]], drawing: CompactDrawing,
                reference_labels: dict[str, str]) -> dict[_Pin, _Point]:
     """Route on the serialized, rotated pin geometry, not nominal symbol centres."""
@@ -132,9 +151,10 @@ def _stub_ends(anchors: dict[_Pin, tuple[_Point, _Point]], drawing: CompactDrawi
             if a in owners and owners[a] == owners.get(b):
                 continue
             if steps[a] <= 1 and steps[b] <= 1:
-                raise DesignError(f"无法安全布置引线：{describe(a)} 与 {describe(b)} 冲突。"
-                                  "引线最短 1.27 mm，未连接引脚也必须独立。"
-                                  "请移动或旋转器件，保留原网络和未连接标记。")
+                message = (f"无法安全布置引线：{describe(a)} 与 {describe(b)} 冲突。"
+                           "引线最短 1.27 mm，未连接引脚也必须独立。"
+                           "请移动或旋转器件，保留原网络和未连接标记。")
+                raise StubConflict(message, tuple((reference_labels.get(r, r), n) for r, n in (a, b)))
             shorten.update(pin for pin in (a, b) if steps[pin] > 1)
         if not shorten:
             return ends
@@ -184,24 +204,21 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
         if len({pin["number"] for pin in pins}) != len(pins):
             raise DesignError(f"{designator} 含重叠编号的引脚，请使用原生图元编辑方式")
 
-        x, y = (mm(round(value / 1.27) * 1.27) for value in (placement.x, placement.y))
+        x, y = placement_center(placement)
         rotation = placement.rotation
         ident = sexp.uid(project, schematic.root_id, ref, placement.unit)
         placed = node("symbol", node("lib_id", part.symbol_id), node("at", x, y, rotation), node("unit", placement.unit),
                       node("in_bom", token("yes")), node("on_board", token("yes")), node("dnp", token("no")),
                       node("uuid", ident))
-        inward = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}
         vertical = set()
         for pin in pins:
             number = pin["number"]
-            dx, dy = symbol_to_sheet(_sch_units(pin["x"]), _sch_units(pin["y"]), rotation)
-            ix, iy = symbol_to_sheet(*inward[pin["angle"]], rotation)
-            anchor = ((mm(x + dx / _SCH_UNITS_PER_MM), mm(y + dy / _SCH_UNITS_PER_MM)), (-ix, -iy))
+            anchor = pin_anchor((x, y), rotation, pin)
             if (ref, number) in anchors:
                 raise DesignError(f"{designator}.{number} 在多个图元中重复显示，请使用只显示一次的库单元")
             anchors[ref, number] = anchor
-            if iy:
-                vertical.add(-iy)
+            if anchor[1][1]:
+                vertical.add(anchor[1][1])
             placed.append(node("pin", number, node("uuid", sexp.uid(project, ident, number))))
         reference_y, value_y = -6.35, 6.35
         if vertical == {1}:
