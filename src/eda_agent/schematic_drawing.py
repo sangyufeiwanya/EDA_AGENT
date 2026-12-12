@@ -40,6 +40,43 @@ class CompactDrawing(DrawingRecord):
     power_flags: list[str] = Field(default_factory=list)
 
 
+def normalize_pin_edges(drawing: CompactDrawing, parts: dict, shared: list[str]) -> CompactDrawing:
+    """Accept only unambiguous legacy edge lists; never guess a pin or a connection."""
+    refs = {p.ref for p in drawing.placements}
+    legacy = [i for i, net in enumerate(drawing.nets) if any(ref not in refs for ref, _ in net.pins)]
+    if not legacy:
+        return drawing
+    # Build the exact vocabulary from the imported units, not by splitting endpoint strings.
+    endpoints = {}
+    for placed in drawing.placements:
+        part = parts.get(placed.part)
+        if not part or placed.unit not in part["required_units"]:
+            continue
+        for pin in part["pins"]:
+            if pin["style"] <= 1 and pin["unit"] in {0, placed.unit}:
+                pair = (placed.ref, pin["number"])
+                token = "-".join(pair)
+                endpoints[token] = pair if token not in endpoints else None
+    nets = list(drawing.nets)
+    for index in legacy:
+        net = drawing.nets[index]
+        pins = {}
+        for edge in net.pins:
+            physical = False
+            for token in edge:
+                if token == net.name and net.shared and net.name in shared and token not in endpoints and token not in refs:
+                    continue
+                if token == net.name or not (pair := endpoints.get(token)):
+                    raise DesignError(f'网络 {net.name} 的端点 {token!r} 不明确；pins 必须逐个填写 ["位号","物理引脚号"]，'
+                                      '不能混用连接边、网名或未知引脚')
+                physical = True
+                pins[pair] = None  # Ordered deduplication is local to this legacy net, not canonical lists or NCs.
+            if not physical:
+                raise DesignError(f"网络 {net.name} 的每条连接都须包含已放置器件的真实引脚")
+        nets[index] = net.model_copy(update={"pins": list(pins)})
+    return drawing.model_copy(update={"nets": nets})
+
+
 def symbol_pins(part: ImportedPart) -> list[dict]:
     pins = []
     for unit in [part.symbol, *sexp.children(part.symbol, "symbol")]:

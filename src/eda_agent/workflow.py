@@ -24,6 +24,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
                                draw_block, drawing_digest, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
+from .schematic_drawing import normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_review import REVIEW_REPORT, review_project
@@ -525,7 +526,11 @@ def draw_function_block(state: State) -> dict:
                    "findings": record.get("drawing_findings", []),
                    "material_substitutions": record.get("material_substitutions", [])}
         if previous_reply and previous_reply.drawing:
-            context["previous_drawing"] = previous_reply.drawing.model_dump(mode="json")
+            try:
+                prior = normalize_pin_edges(previous_reply.drawing, context["parts"], block.shared)
+                context["previous_drawing"] = prior.model_dump(mode="json")
+            except DesignError:
+                pass  # Preserve the finding, not an ambiguous failed draft as an example to copy.
         reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
         if reply.drawing is not None:
             record["drawing_response"] = attempt
@@ -542,6 +547,13 @@ def draw_function_block(state: State) -> dict:
             raise DesignError("功能块缺少绘图回执")
         if extra := {p.part for p in reply.drawing.placements} - set(record["codes"]):
             raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
+        canonical = normalize_pin_edges(reply.drawing, context["parts"], block.shared)
+        if canonical is not reply.drawing:
+            reply = reply.model_copy(update={"drawing": canonical})
+            # Preserve the original agent response. Technical review uses the exact rendered draft and digest.
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
+            record["normalized_pin_edges"] = attempt
         for sub in record.get("material_substitutions", []):
             if not any(p.part == sub["lcsc_part"] for p in reply.drawing.placements):
                 raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")

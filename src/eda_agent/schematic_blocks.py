@@ -393,7 +393,11 @@ def draw_block(backend: AgentBackend, context: dict, folder: Path, output: Path,
 designators such as J1, U1 and R1 in placements, nets and no_connects. Names from the block description such
 as J_PWR describe function only. Place all required_units for each physical package, one placement per unit
 with the same reference. Terminate unused units according to the manufacturer's requirements. Provide every
-pin once in a net or explicit no_connects. Do not invent C-numbers,
+pin once in a net or explicit no_connects. Both nets[].pins and no_connects are flat lists of [ref, pin]
+pairs: one pair per physical endpoint, not an edge between two endpoints. Use the exact placed ref and the
+string number from parts[part].pins. Examples of syntax only: {"name":"BUS","shared":true,"pins":[["U1","3"]]},
+{"name":"LOCAL","shared":false,"pins":[["U1","2"],["R1","1"],["C1","1"]]}, "no_connects":[["U1","4"]].
+Never combine ref and pin into a single string, repeat a pin, or put a net name inside pins. Do not invent C-numbers,
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
 only one template. Use each material_substitutions entry's verified replacement for its specified function,
@@ -481,7 +485,8 @@ def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot
         if not record.get("drawing_digest"):
             continue  # Checkpoints from older versions: review the actual KiCad source.
         attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
-        report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}.json"
+        suffix = ".canonical.json" if record.get("normalized_pin_edges") == attempt else ".json"
+        report = output / "reports" / "blocks" / block.id / f"drawing-{attempt:02d}{suffix}"
         try:
             drawing = BlockReply.model_validate_json(report.read_text(encoding="utf-8")).drawing
         except (OSError, ValueError):
