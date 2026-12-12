@@ -50,6 +50,21 @@ class PartCandidate(BaseModel):
     package_and_pads: Text
 
 
+def check_document_url(value: str, code: str | None) -> str:
+    url = urlsplit(value)
+    host = (url.hostname or "").rstrip(".")
+    distributor = any(host == site or host.endswith(f".{site}")
+                      for site in ("lcsc.com", "szlcsc.com", "easyeda.com", "jlcpcb.com"))
+    hosted_pdf = host in {"datasheet.lcsc.com", "atta.szlcsc.com"} and url.path.casefold().endswith(".pdf")
+    if (url.scheme != "https" or "." not in host or not url.path.strip("/") or url.username is not None
+            or (distributor and not hosted_pdf)):
+        raise ValueError("provide the manufacturer's technical document or its directly hosted PDF")
+    if hosted_pdf and any(key.casefold() == "productcode" and item != code
+                          for key, item in parse_qsl(url.query, keep_blank_values=True)):
+        raise ValueError("datasheet productCode does not match the LCSC part")
+    return value
+
+
 class PartEvidence(PartCandidate):
     lcsc_part: str = Field(pattern=LCSC_PATTERN)
     datasheet_url: Text
@@ -57,18 +72,7 @@ class PartEvidence(PartCandidate):
     @field_validator("datasheet_url")
     @classmethod
     def manufacturer_document(cls, value: str, info: ValidationInfo) -> str:
-        url = urlsplit(value)
-        host = (url.hostname or "").rstrip(".")
-        distributor = any(host == site or host.endswith(f".{site}")
-                          for site in ("lcsc.com", "szlcsc.com", "easyeda.com", "jlcpcb.com"))
-        hosted_pdf = host in {"datasheet.lcsc.com", "atta.szlcsc.com"} and url.path.casefold().endswith(".pdf")
-        if (url.scheme != "https" or "." not in host or not url.path.strip("/") or url.username is not None
-                or (distributor and not hosted_pdf)):
-            raise ValueError("provide the manufacturer's technical document or its directly hosted PDF")
-        if hosted_pdf and any(key.casefold() == "productcode" and item != info.data.get("lcsc_part")
-                              for key, item in parse_qsl(url.query, keep_blank_values=True)):
-            raise ValueError("datasheet productCode does not match the LCSC part")
-        return value
+        return check_document_url(value, info.data.get("lcsc_part"))
 
 
 def resolve_lcsc_datasheet(part: PartCandidate) -> str:

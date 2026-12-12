@@ -3,8 +3,11 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +20,7 @@ from eda_agent.schematic_ai import PartCandidate, PartEvidence
 from eda_agent.schematic_blocks import BlockPlan, BlockReply, MaterialReply
 from eda_agent.schematic_project import stage_schematic_project
 from eda_agent.spec import AgentTimeout, DesignError
-from eda_agent.web import Job, JobManager, parse_run_request
+from eda_agent.web import Job, JobManager, create_server, parse_run_request
 from test_native_library import supplier_export
 
 
@@ -63,6 +66,13 @@ class SourcingTests(unittest.TestCase):
         return self.state["block_records"]["buck_5v"]
 
     def test_web_resume_old_fifth_failure_supplies_exact_hint_and_imports_before_drawing(self):
+        self._retry()
+
+    def test_http_substitution_retries_one_gap_without_mutating_parent(self):
+        self._retry(dict(block="buck_5v", from_mpn="FIXTURE-RES-523", mpn=MPN, lcsc_part=CODE,
+                         datasheet_url=sourcing.CATALOG[CODE]["datasheet"], basis="R2：52.3 kΩ ±1% 0603 0.1 W，分压不变"))
+
+    def _retry(self, sub=None):
         history = self.root / "history.sqlite3"
         manager = JobManager(history_path=history)
         stage = "resolve_block_materials"
@@ -70,8 +80,13 @@ class SourcingTests(unittest.TestCase):
                                      "autonomy": 3, "schematic_only": True}), store=manager.store)
         try:
             old.enter_stage(stage, self.state)
-            self.state["block_records"]["buck_5v"].update(materials_attempt=5, materials_findings=[MISSING])
-            old.enter_stage("summarize", {**self.state, "status": "failed", "failed_stage": stage, "reason": MISSING})
+            record = self.state["block_records"]["buck_5v"]
+            reason = f"R2 · 缺件 {sub['from_mpn']}" if sub else MISSING
+            record.update(materials_attempt=5, materials_findings=[reason])
+            if sub:
+                record["pending_materials"] = [dict(mpn=sub["from_mpn"], kind="resistor", requirement=reason,
+                                                    already_accepted=[])]
+            old.enter_stage("summarize", {**self.state, "status": "failed", "failed_stage": stage, "reason": reason})
             old.status, old.failed_stage, old.finished = "failed", stage, time.time()
             old.persist()
         finally:
@@ -85,9 +100,15 @@ class SourcingTests(unittest.TestCase):
                 self.assertEqual(context["pending_materials"][0]["exact_candidates"], [CODE])
                 self.assertEqual(context["known_catalog_parts"][CODE]["mpn"], MPN)
                 self.assertNotIn(CODE, context["verified_parts"])
+                if sub:
+                    self.assertEqual(context["pending_materials"][0]["substitution"]["original_requirement"], reason)
+                    self.assertEqual(context["known_catalog_parts"][CODE]["origin"], "explicit retry proposal")
+                    return reply(candidate())
                 return reply(candidate(code=""))
             self.assertIs(response_type, BlockReply)
             self.assertEqual(context["part_evidence"][CODE]["mpn"], MPN)
+            if sub:
+                self.assertEqual(context["material_substitutions"][0]["from_mpn"], sub["from_mpn"])
             return BlockReply.model_validate({"drawing": {
                 "placements": [dict(ref="R2", part=CODE, value="52.3k", x=80, y=70, rotation=0)],
                 "nets": [], "no_connects": [["R2", "1"], ["R2", "2"]]}, "missing_materials": [], "summary": "fixture"})
@@ -104,15 +125,79 @@ class SourcingTests(unittest.TestCase):
                   patch("eda_agent.schematic_blocks.run_structured", side_effect=fake_agent),
                   patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn=MPN)) as supplier,
                   patch.object(workflow, "review_schematic", review_schematic)):
-                child = manager.control(old.id, "resume")
+                if sub:
+                    with create_server("127.0.0.1", 0, manager, "test") as server:
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+
+                        def post(proposal):
+                            body = json.dumps({"stage": stage, "material_substitution": proposal}).encode()
+                            request = urllib.request.Request(
+                                f"http://127.0.0.1:{server.server_port}/api/runs/{old.id}/retry",
+                                data=body, headers={"X-EDA-Token": "test", "Content-Type": "application/json"})
+                            with urllib.request.urlopen(request, timeout=5) as response:
+                                self.assertEqual(response.status, 201)
+                                return manager.get(json.load(response)["id"])
+
+                        try:
+                            with self.assertRaises(urllib.error.HTTPError) as bad:
+                                post({**sub, "block": "wrong_block"})
+                            self.assertEqual(bad.exception.code, 400)
+                            self.assertEqual([job.id for job in manager.list()], [old.id])
+                            child = post(sub)
+                        finally:
+                            server.shutdown()
+                            thread.join(timeout=2)
+                else:
+                    child = manager.control(old.id, "resume")
                 self.assertTrue(child.completed.wait(12))
             self.assertEqual(child.status, "passed", child.reason)
             self.assertEqual(calls, ["materials-06.json", "drawing-01.json"])
             supplier.assert_called_once()
             self.assertIn(CODE, (child.output / "demo.kicad_sch").read_text())
             self.assertNotIn(CODE, (old.output / "demo.kicad_sch").read_text())
+            if sub:
+                self.assertEqual(child.request.task, old.request.task)
+                report = json.loads((child.output / "reports/schematic-blocks.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["blocks"]["buck_5v"]["material_substitutions"],
+                                 [{**sub, "original_requirement": reason}])
+                parent = manager.store.restore(old.id, "summarize", self.root / "check-parent")
+                self.assertEqual(parent["block_records"]["buck_5v"], record)
         finally:
             manager.close()
+
+    def test_substitution_rejects_pinned_or_crossed_identities_and_preserves_accepted_materials(self):
+        old, new, code = "TAJB226K006RNJ", "TAJB226K010RNJ", "C7198"
+        url = "https://datasheets.kyocera-avx.com/TAJ.pdf"
+        sub = dict(block="ldo_3v3", from_mpn=old, mpn=new, lcsc_part=code, datasheet_url=url,
+                   basis="C9：22 µF ±10% 钽电容 B 型，6.3 V 改为 10 V，正极接 3V3，核查 ESR 与漏电流。")
+        accepted = ["C45783", "C14663"]
+        gap = dict(mpn=old, requirement=f"C9 · {old} 缺少立创料号", kind="other", already_accepted=accepted)
+        record = dict(materials_attempt=5, pending_materials=[gap], codes=accepted)
+        saved = dict(status="failed", failed_stage="resolve_block_materials", block_queue=["ldo_3v3"],
+                     block_records={"ldo_3v3": record}, human_approvals=[])
+        task = "使用 STM32 设计双 CAN 采集板"
+        for patch, text in [({"mpn": old}, task), ({"from_mpn": old + "X"}, task), ({"basis": " "}, task),
+                            ({"lcsc_part": accepted[0]}, task), ({"datasheet_url": "https://lcsc.com/C7198"}, task),
+                            ({}, "指定：" + old.lower()), ({}, "指定 C1234")]:
+            with self.subTest(patch=patch, text=text), self.assertRaises(DesignError):
+                sourcing.bind_substitution(saved, {**sub, **patch}, text)
+        sourcing.bind_substitution(saved, sub, task)
+        self.assertEqual(saved["human_approvals"], [])
+        self.assertEqual(record["codes"], ["C45783", "C14663"])
+        self.assertEqual(gap["mpn"], new)
+        context = dict(block={"scope": "LDO"}, task=task, findings=record["materials_findings"], requested=[],
+                       verified_parts={})
+        catalog = {}
+        context.update(sourcing.recovery_context(record, context, catalog))
+        self.assertEqual(catalog, {})
+        self.assertEqual(context["catalog_candidates"][code]["mpn"], new)
+        self.assertEqual(context["pending_materials"][0]["exact_candidates"], [code])
+        for item in [candidate(code, old, url), candidate("C1234", new, url), candidate(code, new, url + "?other")]:
+            with self.assertRaises(DesignError):
+                sourcing.check_substitution_claim(record, item)
+        self.assertTrue(sourcing.reconcile_gaps(record, context, reply(reuse=accepted), catalog, self.materials, [], set()))
+        self.assertEqual(record["pending_materials"], [gap])
 
     def test_timeout_echo_and_other_new_part_cannot_discharge_required_resistor(self):
         with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn="CC0603KRX7R9BB103")):

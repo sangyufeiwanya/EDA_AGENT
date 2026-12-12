@@ -374,7 +374,10 @@ verified or corrected part. An exact MPN closes that gap automatically. If no MP
 return a resolutions entry with gap=id, lcsc_part and the evidence basis. For a new unpinned passive, look
 for an orderable part by function, nominal value, package, technology, tolerance, ratings, temperature
 behavior and derating before committing to a model. Never substitute a selected MPN or user-specified part.
-Do not change a divider ratio or invent evidence.
+A pending item with substitution is an explicit revision of a provisional choice: its from_mpn is withdrawn,
+not an alias or second requirement. Verify the new exact MPN, C-number, package, polarity and ratings for the
+stated application. Return a complete materials entry using the exact supplied datasheet_url. Report any
+conflict as missing. Do not change a divider ratio or invent evidence.
 If still unresolved, report the missing item instead of echoing the accepted parts.
 Previously accepted C-numbers remain available. Put only bare C-numbers in reuse, for example ["C123"].
 Use ratings for manufacturer specifications. Keep design quantities and placement decisions out of them.
@@ -393,7 +396,8 @@ with the same reference. Terminate unused units according to the manufacturer's 
 pin once in a net or explicit no_connects. Do not invent C-numbers,
 pins, or new part values. A local net needs two endpoints. Set shared=true for every name in block.shared
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
-only one template. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
+only one template. Use each material_substitutions entry's verified replacement for its specified function,
+not the superseded proposal. Respect actual pin polarity. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
 one concrete net per copy. Confirm an actual local endpoint for each shared template using parts and scope;
 owner counts alone never justify dummy wires. If the declarations conflict, report interface_issue, not
 fabricated pins or label stubs. Place in A4 landscape; space components to leave

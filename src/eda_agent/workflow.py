@@ -410,6 +410,7 @@ def resolve_block_materials(state: State) -> dict:
     accepted = set(codes)
     before = {code: evidence[code] for code in codes if code in evidence}
     recheck = set(re.findall(r"\bC[0-9]+\b", " ".join(record.get("requested", [])), flags=re.ASCII))
+    recheck.update(g["substitution"]["lcsc_part"] for g in context["pending_materials"] if g.get("substitution"))
     try:
         reply = source_block(stage_backend, context, folder, inputs.output, attempt)
         problems = []
@@ -419,6 +420,11 @@ def resolve_block_materials(state: State) -> dict:
                 candidate = sourcing.with_catalog_number(candidate, catalog)
             except DesignError as error:
                 failed.append(sourcing.MissingMaterial(mpn=candidate.mpn, requirement=f"{', '.join(candidate.refs)} · {error}"))
+                continue
+            try:
+                sourcing.check_substitution_claim(record, candidate)
+            except DesignError as error:
+                problems.append(str(error))
                 continue
             if candidate.lcsc_part in accepted and candidate.lcsc_part not in recheck:
                 existing = materials.parts.get(candidate.lcsc_part)
@@ -516,7 +522,8 @@ def draw_function_block(state: State) -> dict:
                    "port_contract": block_port_contract(plan, block),
                    "parts": block_library(materials, record["codes"]),
                    "part_evidence": {code: state["schematic_design"]["materials"][code] for code in record["codes"]},
-                   "findings": record.get("drawing_findings", [])}
+                   "findings": record.get("drawing_findings", []),
+                   "material_substitutions": record.get("material_substitutions", [])}
         if previous_reply and previous_reply.drawing:
             context["previous_drawing"] = previous_reply.drawing.model_dump(mode="json")
         reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
@@ -535,6 +542,9 @@ def draw_function_block(state: State) -> dict:
             raise DesignError("功能块缺少绘图回执")
         if extra := {p.part for p in reply.drawing.placements} - set(record["codes"]):
             raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
+        for sub in record.get("material_substitutions", []):
+            if not any(p.part == sub["lcsc_part"] for p in reply.drawing.placements):
+                raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")
         for net, ref, pin in record.get("redraw_ports", []):
             drawn = next((n for n in reply.drawing.nets if n.shared and n.name == net), None)
             if drawn is not None and (ref, pin) not in drawn.pins:

@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -172,9 +173,12 @@ class RunStore:
                 "SELECT stage FROM checkpoints WHERE run_id = ? AND json_extract(state, '$._version') = ? ORDER BY rowid",
                 (run_id, version))]
 
-    def copy_checkpoint(self, source: str, target: str, stage: str, *, source_stage: str | None = None) -> None:
+    def copy_checkpoint(self, source: str, target: str, stage: str, *, source_stage: str | None = None,
+                        prepare: Callable[[dict], None] | None = None) -> None:
         def write() -> None:
             state, manifest = self._checkpoint(source, source_stage or stage)
+            if prepare:
+                prepare(state)
             for digest in set(manifest.values()):
                 if self.db.execute("SELECT 1 FROM blobs WHERE digest = ?", (digest,)).fetchone() is None:
                     self.db.execute(
