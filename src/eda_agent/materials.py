@@ -105,6 +105,32 @@ def properties(tree: list) -> dict[str, str]:
     return {field[1]: field[2] for field in sexp.children(tree, "property") if len(field) >= 3}
 
 
+def _portable_symbol_name(symbol: list, code: str) -> str | None:
+    """Rename an unportable supplier key in the parsed copy, never its part properties or files."""
+    name = symbol[1]
+    if (not isinstance(name, str) or not name.strip() or any(ord(ch) < 32 for ch in name)
+            or any(segment in {".", ".."} for segment in re.split(r"[/\\]", name))):
+        raise DesignError("导入的符号名称无效")
+    try:
+        library_parts(f"lcsc_{code}:{name}")
+        return None
+    except DesignError:
+        # This library contains exactly one symbol for this verified C-number. Never use
+        # the native display name as a filename, and never relax library_parts for other IDs.
+        portable = f"LCSC_{code}"
+    units = sexp.children(symbol, "symbol")
+    suffixes = set()
+    for unit in units:
+        match = re.fullmatch(re.escape(name) + r"(_[0-9]+_[0-9]+)", unit[1])
+        if not match or match[1] in suffixes:
+            raise DesignError("导出符号的单元标识不匹配或重复，无法安全转换库名")
+        suffixes.add(match[1])
+    for unit in units:
+        unit[1] = portable + unit[1][len(name):]
+    symbol[1] = portable
+    return f"将符号库内部标识 {name!r} 及其单元前缀改为 {portable!r}，保留原始型号和器件属性。"
+
+
 @dataclass(frozen=True)
 class ImportedPart:
     code: str
@@ -300,6 +326,7 @@ class MaterialLibrary:
             raise DesignError("符号库未包含唯一的对应立创商城料号")
         symbol = symbols[0]
         fields = properties(symbol)
+        name_change = _portable_symbol_name(symbol, code)
         symbol_id = f"{base.name}:{symbol[1]}"
         library_parts(symbol_id)
         footprint_id = fields.get("Footprint", "")
@@ -319,7 +346,7 @@ class MaterialLibrary:
             revised_symbol, revised_footprint = revise_stm32f103c8_library(symbol, footprint)
             revised_library = [revised_symbol if item is symbol else item for item in symbol_library]
             symbol_path, footprint_path, revision = self.write_revision(
-                code, symbol_path, footprint_path, revised_library, revised_footprint,
+                code, symbol_path, footprint_path, revised_library, revised_footprint, name_change=name_change,
             )
             symbol = self._read_exported_symbol(symbol_path, code)
             footprint = revised_footprint
@@ -341,12 +368,21 @@ class MaterialLibrary:
             else:
                 revised_symbol, changes = revise_passive_symbol(symbol, footprint)
                 corrections["changes"] = changes
+            if name_change:
+                corrections["changes"].insert(0, name_change)
+                if revised_symbol is None:
+                    revised_symbol = symbol
             if revised_symbol is not None:
                 revised_library = [revised_symbol if item is symbol else item for item in symbol_library]
                 revision = self.write_symbol_revision(code, mpn, symbol_path, footprint_path, revised_library, corrections)
                 symbol = self._read_exported_symbol(symbol_path, code)
             elif self._upgrade_symbol_library(code, symbol_library, symbol_path):
                 symbol = self._read_exported_symbol(symbol_path, code)
+        if name_change:
+            checked = properties(symbol)
+            if (f"{base.name}:{symbol[1]}" != symbol_id or any(
+                    fields.get(key) != checked.get(key) for key in ("MPN", "Value", LCSC_FIELD, "Footprint"))):
+                raise DesignError("符号库名转换后器件标识、型号或封装发生变化")
         if not pin_signature(symbol):
             raise DesignError("同料号导出的实体器件符号没有引脚")
         part = ImportedPart(code, mpn, symbol_id, footprint_id, symbol, symbol_path, footprint_path,
@@ -370,8 +406,10 @@ class MaterialLibrary:
     @staticmethod
     def _read_exported_symbol(symbol_path: Path, code: str) -> list:
         symbol_library = sexp.read(symbol_path)
-        return next(item for item in sexp.children(symbol_library, "symbol")
-                    if properties(item).get(LCSC_FIELD) == code)
+        symbols = sexp.children(symbol_library, "symbol")
+        if len(symbols) != 1 or properties(symbols[0]).get(LCSC_FIELD) != code:
+            raise DesignError("修订后的符号库未包含唯一的对应立创商城料号")
+        return symbols[0]
 
     def write_symbol_revision(self, code: str, mpn: str, symbol_path: Path, footprint_path: Path,
                               library: list, corrections: dict) -> str:
@@ -395,7 +433,7 @@ class MaterialLibrary:
         return report
 
     def write_revision(self, code: str, raw_symbol: Path, raw_footprint: Path,
-                       symbol: list, footprint: list) -> tuple[Path, Path, str]:
+                       symbol: list, footprint: list, *, name_change: str | None = None) -> tuple[Path, Path, str]:
         folder = self.output / "libraries"
         symbol_path = folder / raw_symbol.name
         footprint_path = folder / raw_footprint.parent.name / raw_footprint.name
@@ -418,6 +456,8 @@ class MaterialLibrary:
             "raw": [file_evidence(raw_symbol), file_evidence(raw_footprint)],
             "reviewed": [file_evidence(symbol_path), file_evidence(footprint_path)],
         }
+        if name_change:
+            record["changes"].insert(0, name_change)
         (self.output / report).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return symbol_path, footprint_path, report
 
