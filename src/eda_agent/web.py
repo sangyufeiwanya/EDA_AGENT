@@ -744,7 +744,7 @@ class JobManager:
             if material_substitution is not None:
                 prepare = partial(bind_substitution, proposal=material_substitution, task=request.task or "")
             elif material_confirmation is not None:
-                prepare = partial(bind_confirmation, proposal=material_confirmation)
+                prepare = partial(bind_confirmation, proposal=material_confirmation, task=request.task or "")
             if prepare is not None and not (
                     stage == previous.failed_stage == "resolve_block_materials" and previous.status == "failed"
                     and request.mode == "new" and request.autonomy == 3 and "summarize" in previous.retry_stages):

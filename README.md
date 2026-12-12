@@ -46,6 +46,8 @@ uv run --locked eda-agent run 'E:/AI_WS/EDA_DEV/board/board.kicad_pro' --schemat
 
 功能块选料时，若已知完整订货型号（MPN），会反查本地公共库及内置目录线索，优先把精确候选和可用的厂家文档交给 Agent。遇到搜索页不可用时，改查不同的官方产品来源，不反复请求同一页面。若回执只缺 C 编号，只有完整型号唯一命中时才补号；型号后缀不同、候选不唯一或已有冲突编号时，不自动替换。候选仍需经过厂家证据、实际导入和型号核对。缺件逐项保存在 `reports/schematic-blocks.json` 的 `pending_materials`，已验收的其他器件不能替代缺件。旧版 Web 的失败记录可在更新并重启后从“核验当前功能块物料”重试。
 
+同一功能块内，若多次导入失败的候选明确指向完全相同的一组模板位号，原型号仍是待核验项，后续未验收的失败候选只作为 `material_candidate_observations` 保留，不增加器件需求或视为成功换型。位号范围、部分重叠、手工指定的替代料和已验收料不会被自动合并。补证时须提供完整位号集合；绘图按一份模板中独立器件数量校验，封装的多个单元不重复计数。
+
 同型号补证：自主度 3 的新建任务在物料核验失败后，可向 `POST /api/runs/{id}/retry` 提交 `stage: "resolve_block_materials"` 和 `material_confirmation: {block, part}`，其中 `part` 包含 `refs, lcsc_part, mpn, datasheet_url, ratings, pin_mapping, package_and_pads`。仅针对当前未绘制块中唯一匹配的完整型号，不能同时换型。程序在重试子工程中重新核对文档、导入符号和封装、比对实际料号及型号，并在 `material_confirmations` 记录来源。只有该缺件解决且无其他待核验项时才直接进入绘图，绘图仍须使用该器件。补证资料的技术内容须事先核实。
 
 自主度 3 的新建任务因物料核验失败时，可在原有 Web 重试接口 `POST /api/runs/{id}/retry` 的请求体中同时传入 `stage: "resolve_block_materials"` 和 `material_substitution` 对象。后者须给出当前未绘制块的 `block`、缺件原型号 `from_mpn`、拟用新型号 `mpn`、`lcsc_part`、厂家文档 `datasheet_url` 及比较参数和适用性依据 `basis`。仅限已经核对过的明确换型提案，不允许更改任务中指定的原型号、沿用旧器件的资料或把不同型号当作别名。换型只记录在本次重试子工程的 `material_substitutions`；原任务、原检查点、其他块和公共目录映射不变。新器件仍需提交完整证据、实际导入并在该块绘图时使用。该功能不自动判定两个型号电气等效。

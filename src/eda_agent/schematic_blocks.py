@@ -369,7 +369,9 @@ orderable suffix; do not infer a C-number from a search slug, adjacent part, or 
 When only the C-number is unknown and all manufacturer evidence is complete, use lcsc_part="" so the program
 can try a unique local MPN match. Otherwise put each unresolved part once in missing as an object with mpn
 (empty only if unknown), kind and requirement (function, refs, exact ratings/package and missing evidence).
-On retry address pending_materials, findings and requested items only. Each pending id requires a newly
+On retry address pending_materials, findings and requested items only. Nonempty candidate_refs names one
+complete set of template designators. Keep that set together with the original exact MPN; failed alternatives
+are not additional required parts. Each pending id requires a newly
 verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
 return a resolutions entry with gap=id, lcsc_part and the evidence basis. For a new unpinned passive, look
 for an orderable part by function, nominal value, package, technology, tolerance, ratings, temperature
@@ -402,7 +404,10 @@ pins, or new part values. A local net needs two endpoints. Set shared=true for e
 and only for those names. Spell them exactly, including any {ch1} or {copy} placeholder. For a repeated block draw
 only one template. Use each material_substitutions entry's verified replacement for its specified function,
 not the superseded proposal. For each material_confirmations entry, use its exact part.lcsc_part for the
-specified missing component, not an earlier alternative. Respect actual pin polarity. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
+specified missing component, not an earlier alternative. Its minimum_placements is the number of distinct
+physical parts required by the verified slot in ONE template, before copy expansion and reference renumbering.
+Multiple units of a package count once. Do not create dummy parts to satisfy the count; report a genuine
+design conflict instead. Respect actual pin polarity. Read port_contract: fixed_on_every_copy stays common, expanded_names_in_copy_order names
 one concrete net per copy. Confirm an actual local endpoint for each shared template using parts and scope;
 owner counts alone never justify dummy wires. If the declarations conflict, report interface_issue, not
 fabricated pins or label stubs. Place in A4 landscape; space components to leave

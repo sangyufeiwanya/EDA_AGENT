@@ -425,7 +425,7 @@ def resolve_block_materials(state: State) -> dict:
             try:
                 candidate = sourcing.with_catalog_number(candidate, catalog)
             except DesignError as error:
-                failed.append(sourcing.MissingMaterial(mpn=candidate.mpn, requirement=f"{', '.join(candidate.refs)} · {error}"))
+                failed.append(sourcing.candidate_failure(candidate, str(error)))
                 continue
             try:
                 sourcing.check_substitution_claim(record, candidate)
@@ -443,8 +443,7 @@ def resolve_block_materials(state: State) -> dict:
                                                     "datasheet_url": resolve_lcsc_datasheet(candidate)})
             except ValidationError as error:
                 reason = error.errors(include_url=False, include_input=False, include_context=False)[0]["msg"]
-                failed.append(sourcing.MissingMaterial(mpn=candidate.mpn,
-                    requirement=f"{', '.join(candidate.refs)} · {candidate.lcsc_part} · {reason}"))
+                failed.append(sourcing.candidate_failure(candidate, f"{candidate.lcsc_part} · {reason}"))
                 continue
             try:
                 imported = materials.import_part(part.lcsc_part)
@@ -474,7 +473,7 @@ def resolve_block_materials(state: State) -> dict:
                 evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
                 codes.append(part.lcsc_part)
             except DesignError as error:
-                failed.append(sourcing.MissingMaterial(mpn=part.mpn, requirement=f"{', '.join(part.refs)} · {error}"))
+                failed.append(sourcing.candidate_failure(part, str(error)))
         for entry in reply.reuse:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
@@ -494,16 +493,7 @@ def resolve_block_materials(state: State) -> dict:
                 # An invalid explicit claim cannot be retried as a different part or silently discarded.
                 return save_block(state, block.id, record, action="materials", schematic_design=design,
                                   status="failed", failed_stage="resolve_block_materials", reason=f"{block.id}：{reason}")
-            record["material_confirmations"] = [*record.get("material_confirmations", []),
-                                                {**confirmation, "attempt": attempt}]
-            # Discharge only the exact pending item bound at the retry boundary. In particular, an
-            # unrelated part already in the block must not clear another gap during this step.
-            pending = record["pending_materials"]
-            index = next(i for i, gap in enumerate(pending) if gap["mpn"].casefold() == part.mpn.casefold())
-            gap = pending[index]
-            record["pending_materials"] = pending[:index] + pending[index + 1:]
-            resolved = {gap["requirement"], f"缺件 {index + 1} 未收到对应的新增或修正物料证据：{gap['mpn']}"}
-            record["materials_findings"] = [msg for msg in context["findings"] if msg not in resolved]
+            sourcing.complete_confirmation(record, context, confirmation, attempt)
             if record["pending_materials"] or record["materials_findings"] or record.get("requested"):
                 return save_block(state, block.id, record, action="materials", schematic_design=design)
         else:
@@ -591,8 +581,11 @@ def draw_function_block(state: State) -> dict:
                 raise DesignError(f"功能块缺少明确换型的物料 {sub['lcsc_part']} {sub['mpn']}")
         for confirmation in record.get("material_confirmations", []):
             part = confirmation["part"]
-            if not any(p.part == part["lcsc_part"] for p in reply.drawing.placements):
-                raise DesignError(f"功能块未使用已补证的物料 {part['lcsc_part']} {part['mpn']}")
+            placed = {p.ref for p in reply.drawing.placements if p.part == part["lcsc_part"]}
+            required = confirmation.get("minimum_placements", 1)
+            if len(placed) < required:
+                raise DesignError(f"功能块未使用已补证的全部物料 {part['lcsc_part']} {part['mpn']}："
+                                  f"每份模板至少需 {required} 个独立位号，实际 {len(placed)} 个")
         for net, ref, pin in record.get("redraw_ports", []):
             drawn = next((n for n in reply.drawing.nets if n.shared and n.name == net), None)
             if drawn is not None and (ref, pin) not in drawn.pins:

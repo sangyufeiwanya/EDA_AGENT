@@ -45,24 +45,70 @@ class MaterialConfirmation(DrawingRecord):
     part: PartEvidence
 
 
-def _retry_gap(saved: dict, block: str, mpn: str) -> tuple[dict, dict]:
+def _refs(values: list[str]) -> frozenset[str]:
+    if (not isinstance(values, list) or not values
+            or not all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z]+[1-9][0-9]*", ref) for ref in values)
+            or len(set(values)) != len(values)):
+        return frozenset()
+    return frozenset(values)
+
+
+def _slot(gap: dict) -> frozenset[str]:
+    """Only whole, unique template designators from a rejected candidate identify a slot."""
+    if not gap["mpn"] or gap.get("substitution"):
+        return frozenset()
+    if "candidate_refs" in gap:
+        return _refs(gap["candidate_refs"])
+    # Old checkpoints stored the candidate in the workflow's own error prefix. Do not
+    # infer refs from free-form prose, ranges, part numbers, or a subset of a list.
+    prefix, sep, reason = gap["requirement"].partition(" · ")
+    if sep and (reason.startswith(gap["mpn"] + " 缺少立创料号") or re.match(r"C[0-9]+ (?:导入|· )", reason)):
+        return _refs(prefix.split(", "))
+    return frozenset()
+
+
+def _candidate_code(gap: dict) -> str:
+    if "candidate_code" in gap:
+        return gap["candidate_code"]
+    detail = gap["requirement"].partition(" · ")[2]
+    match = re.match(r"(C[0-9]+) ", detail)
+    return match[1] if match else ""
+
+
+def _retry_gap(saved: dict, block: str, mpn: str, refs: list[str] | None = None) -> tuple[dict, dict]:
     if (saved.get("status") != "failed" or saved.get("failed_stage") != "resolve_block_materials"
             or saved.get("block_queue", [])[:1] != [block]):
         raise DesignError("只能为当前物料核验失败的功能块补充证据或指定换型")
     record = saved.get("block_records", {}).get(block, {})
     gaps = [g for g in record.get("pending_materials", []) if g["mpn"].casefold() == mpn.casefold()]
+    if refs is not None:
+        gaps = [gap for gap in gaps if not _slot(gap) or _slot(gap) == _refs(refs)]
     if len(gaps) != 1 or record.get("sheets") or record.get("pending_confirmation"):
         raise DesignError("须唯一匹配未保存功能块内尚未处理的缺件型号")
     return record, gaps[0]
 
 
-def bind_confirmation(saved: dict, proposal: dict) -> None:
+def _pinned(task: str, gap: dict) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", gap["mpn"].casefold())
+    code = _candidate_code(gap)
+    return bool((compact and compact in re.sub(r"[^a-z0-9]", "", task.casefold())) or (code and mentions(task, code)))
+
+
+def bind_confirmation(saved: dict, proposal: dict, task: str = "") -> None:
     try:
         confirmation = MaterialConfirmation.model_validate(proposal)
     except ValidationError as error:
         raise DesignError("补充物料证据无效：" + error.errors(include_url=False, include_input=False)[0]["msg"]) from error
     part = confirmation.part
-    record, gap = _retry_gap(saved, confirmation.block, part.mpn)
+    record, gap = _retry_gap(saved, confirmation.block, part.mpn, part.refs)
+    if slot := _slot(gap):
+        first = True
+        for other in record["pending_materials"]:
+            if other is gap:
+                first = False
+            elif _slot(other) == slot and other["mpn"].casefold() != part.mpn.casefold():
+                if first or _pinned(task, other):
+                    raise DesignError("补证不能用同一组位号的失败候选替换原始或指定型号")
     check_substitution_claim(record, part)
     if part.lcsc_part in record.get("codes", []) or part.lcsc_part in gap.get("already_accepted", []):
         raise DesignError("不能用本块已验收的料号抵消缺件")
@@ -70,7 +116,7 @@ def bind_confirmation(saved: dict, proposal: dict) -> None:
     previous = re.match(r"^([A-Za-z]+[1-9][0-9]*(?:, [A-Za-z]+[1-9][0-9]*)*) · (C[0-9]+) ", gap["requirement"])
     if previous and (previous[2] != part.lcsc_part or set(previous[1].split(", ")) != set(part.refs)):
         raise DesignError("补充证据须沿用原缺件的位号和立创料号")
-    record["pending_confirmation"] = {**confirmation.model_dump(mode="json"),
+    record["pending_confirmation"] = {**confirmation.model_dump(mode="json"), "minimum_placements": len(slot) or 1,
                                       "original_requirement": gap["requirement"], "kind": gap["kind"]}
 
 
@@ -107,6 +153,57 @@ class MissingMaterial(DrawingRecord):
     mpn: Annotated[str, StringConstraints(strip_whitespace=True)]
     requirement: Text
     kind: Literal["resistor", "capacitor", "other"] = "other"
+
+
+class FailedCandidate(MissingMaterial):
+    # Internal provenance only. The model cannot invent this field in reply.missing.
+    candidate_refs: list[str]
+    candidate_code: str
+
+
+def candidate_failure(part: PartCandidate, reason: str) -> FailedCandidate:
+    return FailedCandidate(mpn=part.mpn, requirement=f"{', '.join(part.refs)} · {reason}",
+                           candidate_refs=part.refs if _refs(part.refs) else [], candidate_code=part.lcsc_part)
+
+
+def _observe_alternative(record: dict, context: dict, original: dict, other: dict) -> bool:
+    """A failed alternative is not a second requirement or permission to substitute."""
+    slot = _slot(original)
+    if (not slot or slot != _slot(other) or original["kind"] != other["kind"]
+            or original["mpn"].casefold() == other["mpn"].casefold()):
+        return False
+    code, model = _candidate_code(other), other["mpn"].casefold()
+    accepted = set(record.get("codes", [])) | set(other.get("already_accepted", []))
+    if (code in accepted or code in context["verified_parts"] or _pinned(context.get("task") or "", other)
+            or any(item.get("mpn", "").casefold() == model for item in context["verified_parts"].values())):
+        return False
+    observation = {"original_mpn": original["mpn"], "refs": sorted(slot), "mpn": other["mpn"],
+                   "lcsc_part": code, "failure": other["requirement"]}
+    history = record.get("material_candidate_observations", [])
+    if observation not in history:
+        record["material_candidate_observations"] = [*history, observation]
+    return True
+
+
+def complete_confirmation(record: dict, context: dict, confirmation: dict, attempt: int) -> None:
+    """Called only after the exact C-number and manufacturer model were imported and verified."""
+    part, pending = confirmation["part"], record["pending_materials"]
+    owner = next(gap for gap in pending if gap["mpn"].casefold() == part["mpn"].casefold()
+                 and gap["requirement"] == confirmation["original_requirement"])
+    remaining, resolved = [], set()
+    for index, gap in enumerate(pending, 1):
+        if gap is owner or _observe_alternative(record, context, owner, gap):
+            resolved.update([gap["requirement"], f"缺件 {index} 未收到对应的新增或修正物料证据：{gap['mpn']}"])
+        else:
+            remaining.append(gap)
+    # One checkpoint finding may join several diagnostics. Match complete emitted messages
+    # only, including requirements which themselves contain Chinese semicolons.
+    tokens = "|".join(re.escape(s) for s in sorted(resolved, key=len, reverse=True))
+    cleared = re.compile(rf"(?:^|；)(?:{tokens})(?=；|$)")
+    record["materials_findings"] = [left for msg in context["findings"] if (left := cleared.sub("", msg).strip("；"))]
+    record["pending_materials"] = remaining
+    record["material_confirmations"] = [*record.get("material_confirmations", []),
+                                        {**confirmation, "attempt": attempt}]
 
 
 class MaterialResolution(DrawingRecord):
@@ -166,7 +263,10 @@ def material_gaps(missing: list, parts: dict, accepted: list[str], *, legacy: bo
         if not models and (not legacy or isinstance(item, MissingMaterial)):
             models = [""]
         for mpn in models:
-            result.append({**gap.model_dump(), "mpn": mpn, "already_accepted": list(accepted)})
+            data = gap.model_dump()
+            if not isinstance(gap, FailedCandidate):
+                data["candidate_refs"] = []  # Explicitly reported needs are not failed alternative imports.
+            result.append({**data, "mpn": mpn, "already_accepted": list(accepted)})
     return result
 
 
@@ -201,7 +301,9 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
         mpn = gap["mpn"]
         candidates = {code: materials.parts[code] for code in record["codes"]
                       if (code not in gap["already_accepted"] or code in fresh) and code in materials.parts}
-        matches = [code for code, part in candidates.items() if mpn and part.matches_mpn(mpn)]
+        slot = _slot(gap)
+        matches = [code for code, part in candidates.items() if mpn and part.matches_mpn(mpn)
+                   and (not slot or slot == _refs(context["verified_parts"].get(code, {}).get("refs", [])))]
         if sub := gap.get("substitution"):
             code = sub["lcsc_part"]
             evidence = context["verified_parts"].get(code, {})
@@ -230,12 +332,19 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
         errors.append(f"缺件 {gap['id']} 未收到对应的新增或修正物料证据：{mpn or gap['requirement']}")
     # Generic retry prose is not another part; structured missing items remain independent.
     new = [*reply.missing, *failed]
+    observed = set()
     for gap in material_gaps(new, parts, record["codes"], legacy=bool(gaps)):
         if any(gap["mpn"].casefold() == sub["from_mpn"].casefold() for sub in record.get("material_substitutions", [])):
             continue
+        slot = _slot(gap)
+        owners = [old for old in record["pending_materials"] if slot and _slot(old) == slot]
+        if len(owners) == 1 and _observe_alternative(record, context, owners[0], gap):
+            observed.add(gap["requirement"])
+            continue
         if not any((gap["mpn"] or gap["requirement"]).casefold() == (old["mpn"] or old["requirement"]).casefold()
-                   for old in outstanding):
+                   and slot == _slot(old) for old in outstanding):
             outstanding.append(gap)
-    errors.extend(item.requirement if isinstance(item, MissingMaterial) else item for item in new)
+    errors.extend(item.requirement if isinstance(item, MissingMaterial) else item for item in new
+                  if not isinstance(item, FailedCandidate) or item.requirement not in observed)
     record["pending_materials"] = outstanding
     return errors

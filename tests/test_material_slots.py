@@ -1,0 +1,142 @@
+"""Template reference identity is independent of the number of failed catalog lookups."""
+import os
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+from eda_agent import sourcing, workflow
+from eda_agent.materials import MaterialLibrary
+from eda_agent.schematic_blocks import BlockPlan, BlockReply
+from eda_agent.schematic_project import stage_schematic_project
+from eda_agent.spec import DesignError
+from test_native_library import supplier_export
+from test_sourcing import candidate, reply
+
+
+REFS = [f"R{i}" for i in range(1, 9)]
+PRIMARY = "RT0603BRD0780K6L"
+ALTS = [("RT0603WRD0780K6L", "C1716605"), ("PTFR0603B80K6N9", "C2849087")]
+CODES = ["C110074", "C95204", "C14663", "C14858", "C559769", "C861508", "C3656802"]
+PART = dict(refs=REFS, mpn=PRIMARY, lcsc_part="C861568", datasheet_url="https://example.org/fixture.pdf",
+            ratings="fixture: 80.6 kΩ", pin_mapping="1, 2", package_and_pads="0603")
+CONFIRM = dict(block="frontend", part=PART)
+
+
+def previous():
+    prefix = ", ".join(REFS) + " · "
+    gaps = [dict(mpn=PRIMARY, kind="other", already_accepted=CODES[:5],
+                 requirement=prefix + PRIMARY + " 缺少立创料号，无完整型号对应的本地候选；请核对完整订货型号和封装")]
+    for mpn, code in ALTS:
+        gaps.append(dict(mpn=mpn, kind="other", already_accepted=CODES,
+                         requirement=prefix + f"{code} 导入验证失败（见 reports/easyeda2kicad-{code}.log）：easyeda2kicad 退出码 1"))
+    finding = "；".join([f"缺件 {i + 1} 未收到对应的新增或修正物料证据：{gap['mpn']}"
+                       for i, gap in enumerate(gaps[:2])] + [gaps[2]["requirement"]])
+    return dict(status="failed", failed_stage="resolve_block_materials", block_queue=["frontend"],
+                block_records={"frontend": dict(codes=CODES, materials_attempt=5, materials_revision_start=5,
+                                                 materials_findings=[finding], pending_materials=gaps)})
+
+
+class MaterialSlotTests(unittest.TestCase):
+    def test_three_legacy_failures_one_exact_reimport_eight_parts_on_each_of_four_copies(self):
+        state = previous()
+        parent = deepcopy(state)
+        sourcing.bind_confirmation(state, dict(block="frontend", part=dict(PART, refs=REFS[::-1])))
+        state.pop("status")
+        state.pop("failed_stage")
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"EDA_KICAD_PARTS_DIR": str(out / "shared"), "EDA_LCSC_CACHE": ""}))
+        project = stage_schematic_project("demo", out, None)
+        (out / "reports").mkdir()
+        library = workflow.Library(out, None)
+        materials = MaterialLibrary(out, library, include_3d=False)
+        for code in CODES:
+            with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn="fixture-" + code)):
+                materials.register(materials.import_part(code))
+        plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
+            dict(id="frontend", title="frontend", scope="fixture", shared=[], copies=4, first_channel=1, channels_per_copy=4)]})
+        state.update(inputs=workflow.RunInputs("demo", out, task="16 channels", autonomy=3, schematic_only=True),
+                     artifacts={}, schematic_project=project, snapshot=project.snapshot(), library=library,
+                     materials=materials, block_plan=plan.model_dump(), max_schematic_rounds=5,
+                     agent_backends={"schematic_design": object()},
+                     schematic_design={"materials": {code: {"mpn": "fixture-" + code} for code in CODES}})
+        with (patch.object(workflow, "source_block", side_effect=AssertionError("no AI echo")),
+              patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn=PRIMARY)) as supplier):
+            state.update(workflow.resolve_block_materials(state))
+        supplier.assert_called_once()
+        self.assertEqual(state["block_action"], "drawing")
+        record = state["block_records"]["frontend"]
+        self.assertEqual(record["pending_materials"], [])
+        self.assertEqual(record["materials_findings"], [])
+        self.assertEqual(record["codes"], CODES + ["C861568"])
+        self.assertEqual([(a["mpn"], a["lcsc_part"]) for a in record["material_candidate_observations"]], ALTS)
+        self.assertEqual(record["material_confirmations"][0]["minimum_placements"], 8)
+        self.assertEqual(parent, previous())
+
+        def drawing(duplicate):
+            # Local designators may be renumbered. Units are not additional physical components.
+            parts = [dict(ref=f"R{i+10}", part="C861568", value="80.6k", x=40+25*i, y=75, rotation=0) for i in range(8)]
+            if duplicate:
+                parts[-1] = dict(parts[0], unit=2)
+            return BlockReply.model_validate(dict(summary="fixture", missing_materials=[], drawing=dict(
+                placements=parts, nets=[], no_connects=[[p["ref"], n] for p in parts for n in ("1", "2")])))
+
+        with patch.object(workflow, "draw_block", side_effect=[drawing(True), drawing(False)]):
+            state.update(workflow.draw_function_block(state))
+            self.assertIn("实际 7 个", state["block_records"]["frontend"]["drawing_findings"][0])
+            self.assertFalse((out / "blocks/frontend-01.kicad_sch").exists())
+            state.update(workflow.draw_function_block(state))
+        refs = state["block_records"]["frontend"]["references"]
+        self.assertEqual([len(mapping) for mapping in refs.values()], [8] * 4)
+        self.assertEqual(len({ref for mapping in refs.values() for ref in mapping.values()}), 32)
+
+    def test_live_different_type_failures_track_refs_without_parsing_prose_or_changing_model(self):
+        record = {"codes": [], "pending_materials": []}
+        for code, mpn, refs in [("", "U-ORIGINAL", ["U1", "U2"]), ("C999", "U-OTHER", ["U2", "U1"])]:
+            item = candidate(code, mpn, "https://example.org/fixture.pdf").model_copy(update={"refs": refs})
+            failure = sourcing.candidate_failure(item, "fixture: provider rejected candidate")
+            context = dict(block={"scope": "fixture"}, task="fixture", findings=[], requested=[], verified_parts={})
+            context.update(sourcing.recovery_context(record, context, {}))
+            errors = sourcing.reconcile_gaps(record, context, reply(item), {}, None, [failure], set())
+            self.assertTrue(errors)
+        self.assertEqual([g["mpn"] for g in record["pending_materials"]], ["U-ORIGINAL"])
+        self.assertEqual(record["pending_materials"][0]["candidate_refs"], ["U1", "U2"])
+        self.assertEqual(record["material_candidate_observations"][0]["mpn"], "U-OTHER")
+        # Distinct submissions of the same MPN for another, even overlapping, set stay distinct.
+        for refs in (["U2", "U3"], ["U4"]):
+            item = item.model_copy(update={"mpn": "U-ORIGINAL", "refs": refs})
+            context.update(sourcing.recovery_context(record, context, {}))
+            sourcing.reconcile_gaps(record, context, reply(item), {}, None,
+                                    [sourcing.candidate_failure(item, "failed")], set())
+        self.assertEqual(len(record["pending_materials"]), 3)
+
+    def test_ref_or_model_drift_cannot_confirm_or_clear_a_distinct_need(self):
+        for patch_data in (dict(refs=REFS[:-1]), dict(refs=REFS + ["R9"]), dict(refs=REFS + ["R1"]),
+                           dict(refs=["R1-R8"]), dict(mpn=ALTS[0][0], lcsc_part=ALTS[0][1])):
+            with self.subTest(patch_data=patch_data), self.assertRaises(DesignError):
+                sourcing.bind_confirmation(previous(), dict(block="frontend", part={**PART, **patch_data}))
+        for pinned in (ALTS[0][0].lower(), ALTS[1][1]):
+            with self.subTest(task=pinned), self.assertRaises(DesignError):
+                sourcing.bind_confirmation(previous(), CONFIRM, task="必须使用 " + pinned)
+        for case in ("partial", "disjoint", "duplicate", "unknown", "explicit", "accepted", "different_kind", "substitution"):
+            state = previous()
+            record = state["block_records"]["frontend"]
+            other = record["pending_materials"][1]
+            if case in {"partial", "disjoint", "duplicate", "unknown"}:
+                prefix = {"partial": "R1, R2", "disjoint": "R9", "duplicate": "R1, R1", "unknown": "R1–R8"}[case]
+                other["requirement"] = other["requirement"].replace(", ".join(REFS), prefix)
+            elif case == "explicit":
+                other["candidate_refs"] = []
+            elif case == "accepted":
+                record["codes"] = [*CODES, ALTS[0][1]]
+            elif case == "different_kind":
+                other["kind"] = "capacitor"
+            else:
+                other["substitution"] = {"mpn": ALTS[0][0]}
+            sourcing.bind_confirmation(state, CONFIRM)
+            context = dict(task="", findings=[record["materials_findings"][0] + "；独立的未解决问题"], verified_parts={})
+            sourcing.complete_confirmation(record, context, record.pop("pending_confirmation"), 6)
+            with self.subTest(case=case):
+                self.assertEqual(record["pending_materials"], [other])
+                self.assertEqual(record["materials_findings"], [f"缺件 2 未收到对应的新增或修正物料证据：{ALTS[0][0]}；独立的未解决问题"])
