@@ -159,6 +159,9 @@ def imported(materials, refs, drawing, regulator):
                     "LT1931ES5 必须匹配原始五脚 SW/GND/NFB/SHDN/VIN，禁止改写供应商引脚属性")
         elif code == DIODE:
             require(names in {("K", "A"), ("C", "A")}, "MBR0520LT1G 的导入极性与 onsemi p.4 不符")
+        elif code == COIL:
+            require(all(p["type"] == "passive" for p in pins),
+                    f"{ref} {code} 电感导入的引脚未确认为无源；不可通过屏蔽 ERC 放行")
 
 
 def verify_export(xml, refs, drawing, regulator, references):

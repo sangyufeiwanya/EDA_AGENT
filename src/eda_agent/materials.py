@@ -635,6 +635,66 @@ def revise_two_terminal_resistor(symbol: list, footprint: list) -> list | None:
     return corrected
 
 
+def _uncategorized_inductor(symbol: list, footprint: list) -> bool:
+    """Recognize a narrow EasyEDA default-U encoding, not arbitrary two-pin devices."""
+    fields = properties(symbol)
+    shape = fields.get("Footprint", "").rsplit(":", 1)[-1]
+    if (fields.get("Reference", "").strip().upper() != "U" or not shape.startswith("IND-SMD_")
+            or str(footprint[1]) != shape or sexp.child(symbol, "power") is not None):
+        return False
+    pads = sexp.children(footprint, "pad")
+    if len(pads) != 2 or any(len(pad) < 3 or str(pad[2]) != "smd" for pad in pads):
+        return False
+    units = sexp.children(symbol, "symbol")
+    if len(units) != 1:
+        return False
+    unit = units[0]
+    if any(isinstance(item, list) and (not item or str(item[0]) not in {"arc", "pin"}) for item in unit[2:]):
+        return False
+    pins = sexp.children(unit, "pin")
+    arcs = sexp.children(unit, "arc")
+    if len(pins) != 2 or not 3 <= len(arcs) <= 8:
+        return False
+    for pin in pins:
+        number, name = sexp.child(pin, "number"), sexp.child(pin, "name")
+        if (len(pin) < 3 or str(pin[1]) not in {"input", "unspecified", "passive"} or str(pin[2]) != "line"
+                or not number or not name or len(number) < 2 or len(name) < 2 or number[1] != name[1]):
+            return False
+    if {sexp.child(pin, "number")[1] for pin in pins} != {"1", "2"}:
+        return False
+
+    def coords(node, tag):
+        field = sexp.child(node, tag)
+        return field[1:3] if field and len(field) >= 3 and all(isinstance(v, (int, float)) for v in field[1:3]) else None
+
+    ends = [coords(pin, "at") for pin in pins]
+    loops = [[coords(arc, tag) for tag in ("start", "mid", "end")] for arc in arcs]
+    if not all(ends) or any(not all(points) for points in loops):
+        return False
+    for axis in (0, 1):
+        perpendicular = 1 - axis
+        lo, hi = sorted(point[axis] for point in ends)
+        baseline = ends[0][perpendicular]
+        if hi == lo or abs(ends[1][perpendicular] - baseline) > 0.1:
+            continue
+        direction = None
+        intervals = []
+        for start, middle, end in loops:
+            a, b = sorted((start[axis], end[axis]))
+            offset = middle[perpendicular] - baseline
+            if (not lo < a < middle[axis] < b < hi or abs(offset) < 0.2
+                    or any(abs(pt[perpendicular] - baseline) > 0.1 for pt in (start, end))
+                    or direction is not None and offset * direction <= 0):
+                break
+            intervals.append((a, b))
+            direction = offset
+        else:
+            ordered = sorted(intervals)
+            if all(left[1] <= right[0] + 0.1 for left, right in zip(ordered, ordered[1:])):
+                return True
+    return False
+
+
 def revise_passive_symbol(symbol: list, footprint: list) -> tuple[list | None, list[str]]:
     """Normalize EasyEDA passive/connector pins to passive and hide redundant 2-pin name labels."""
     changes: list[str] = []
@@ -648,7 +708,9 @@ def revise_passive_symbol(symbol: list, footprint: list) -> tuple[list | None, l
     fields = properties(symbol)
     ref_prefix = fields.get("Reference", "").strip().upper()
     text = f"{fields.get('ki_keywords', '')} {fields.get('ki_description', '')}".casefold()
-    if ref_prefix not in PASSIVE_REF_PREFIXES and not any(term in text for term in PASSIVE_KEYWORD_TERMS):
+    is_catalogued_passive = ref_prefix in PASSIVE_REF_PREFIXES or any(term in text for term in PASSIVE_KEYWORD_TERMS)
+    is_coil = not is_catalogued_passive and _uncategorized_inductor(symbol, footprint)
+    if not is_catalogued_passive and not is_coil:
         return None, changes
 
     def pins(definition: list) -> list[list]:
@@ -667,7 +729,9 @@ def revise_passive_symbol(symbol: list, footprint: list) -> tuple[list | None, l
     if types <= {"input", "unspecified", "passive"} and types & {"input", "unspecified"}:
         for pin in pins(corrected):
             pin[1] = sexp.Symbol("passive")
-        changes.append("将立创无源/分立/接插件符号的未指定或输入型引脚更正为无源引脚，保留原始引脚几何及封装。")
+        changes.append("依据双端编号、IND-SMD 封装和连续线圈图形，将缺少分类的电感符号更正为无源；"
+                       "保留原始引脚几何及封装。" if is_coil else
+                       "将立创无源/分立/接插件符号的未指定或输入型引脚更正为无源引脚，保留原始引脚几何及封装。")
     if _hide_redundant_two_pin_names(corrected):
         changes.append("隐藏与引脚编号重复的双端引脚名称，避免符号内部文字重叠。")
     return (corrected, changes) if changes else (None, changes)

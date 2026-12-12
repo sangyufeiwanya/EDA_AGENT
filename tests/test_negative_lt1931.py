@@ -143,8 +143,8 @@ class LT1931Tests(unittest.TestCase):
             for c in set(self.refs.values()):
                 mat.register(mat.import_part(c))
         p.imported(mat, self.refs, self.drawing, "U3")
-        for code, fault in [(p.NEW, "version"), (p.NEW, "name"), (p.NEW, "type"),
-                            (p.R2, "mpn"), (p.DIODE, "polarity"), (p.COIL, "duplicate")]:
+        for code, fault in [(p.NEW, "version"), (p.NEW, "name"), (p.NEW, "type"), (p.R2, "mpn"),
+                            (p.DIODE, "polarity"), (p.COIL, "role"), (p.COIL, "duplicate")]:
             prior = mat.parts[code]
             part = replace(prior, symbol=deepcopy(prior.symbol))
             pins = sexp.children(sexp.child(part.symbol, "symbol"), "pin")
@@ -156,6 +156,8 @@ class LT1931Tests(unittest.TestCase):
                 pins[0][1] = sexp.Symbol("power_out")
             elif fault == "polarity":
                 sexp.child(pins[0], "name")[1] = "A"
+            elif fault == "role":
+                pins[0][1] = sexp.Symbol("unspecified")
             else:
                 tree = sexp.read(part.footprint_path)
                 tree.append(deepcopy(sexp.children(tree, "pad")[0]))

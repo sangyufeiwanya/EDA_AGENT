@@ -2,6 +2,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from copy import deepcopy
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
@@ -274,6 +275,82 @@ class MaterialTests(unittest.TestCase):
                        sexp.node("symbol", "opamp_0_1", pin(1, "OUT", "unspecified"), pin(2, "IN+", "unspecified")))
         ic_pkg = sexp.node("footprint", "SOIC8", sexp.node("pad", "1"), sexp.node("pad", "2"))
         self.assertEqual(revise_passive_symbol(ic, ic_pkg), (None, []))
+
+    @staticmethod
+    def uncategorized_coil(code="C29758642", name="SRN8040HA-220M", vertical=False):
+        asset = "IND-SMD_L8.2-W7.9"
+        def xy(a, b):
+            return (b, a) if vertical else (a, b)
+        loops = [sexp.node("arc", sexp.node("start", *xy(a, .02)),
+                           sexp.node("mid", *xy(a + 1.01, .9646)),
+                           sexp.node("end", *xy(a + 2.02, .02)))
+                 for a in (-4.29, -2.13, .02, 2.21)]
+        pins = [pin(n, str(n)) for n in (1, 2)]
+        for n, item in enumerate(pins):
+            sexp.child(item, "at")[1:3] = xy((-5.08, 5.08)[n], 0)
+        symbol = sexp.node("symbol", name, sexp.node("property", "Reference", "U"),
+                           sexp.node("property", "Value", name), sexp.node("property", "MPN", name),
+                           sexp.node("property", "LCSC Part", code),
+                           sexp.node("property", "Footprint", f"lcsc_{code}:{asset}"),
+                           sexp.node("symbol", name + "_0_1", *loops, *pins))
+        footprint = sexp.node("footprint", asset, sexp.node("property", "LCSC Part", code), *(
+            sexp.node("pad", str(n), sexp.Symbol("smd"), sexp.Symbol("rect"),
+                      sexp.node("at", x, 0), sexp.node("size", 3.3, 8.5),
+                      sexp.node("layers", "F.Cu", "F.Mask", "F.Paste"))
+            for n, x in ((1, -3), (2, 3))))
+        return symbol, footprint
+
+    def test_default_u_inductor_requires_actual_coil_shape_and_passive_evidence(self):
+        for code, name, vertical in (("C29758642", "SRN8040HA-220M", False), ("C678901", "EXAMPLE-100", True)):
+            original, footprint = self.uncategorized_coil(code, name, vertical)
+            corrected, reasons = revise_passive_symbol(original, footprint)
+            self.assertIn("线圈图形", reasons[0])
+            get_pins = lambda sym: sexp.children(sexp.child(sym, "symbol"), "pin")
+            for before, after in zip(get_pins(original), get_pins(corrected), strict=True):
+                self.assertEqual(str(before[1]), "unspecified")
+                self.assertEqual(str(after[1]), "passive")
+                self.assertEqual(before[2:], after[2:])
+            self.assertEqual(revise_passive_symbol(corrected, footprint), (None, []))
+        for case in ("wrong_shape", "wrong_name", "wrong_role", "wrong_package", "extra_pad", "altered_arc"):
+            symbol, footprint = deepcopy(self.uncategorized_coil())
+            unit = sexp.child(symbol, "symbol")
+            if case == "wrong_shape":
+                unit.append(sexp.node("rectangle"))
+            elif case == "wrong_name":
+                sexp.child(sexp.child(unit, "pin"), "name")[1] = "VOUT"
+            elif case == "wrong_role":
+                sexp.child(unit, "pin")[1] = sexp.Symbol("output")
+            elif case == "wrong_package":
+                footprint[1] = "SOT-23"
+            elif case == "altered_arc":
+                sexp.child(sexp.child(unit, "arc"), "mid")[2] = -1
+            else:
+                footprint.append(sexp.node("pad", "3", sexp.Symbol("smd")))
+            with self.subTest(case=case):
+                self.assertIsNone(revise_passive_symbol(symbol, footprint)[0])
+
+    def test_new_project_normalizes_unmodified_raw_cache_with_audit(self):
+        original, footprint = self.uncategorized_coil()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            def export(args, **kwargs):
+                base = Path(args[args.index("--output") + 1])
+                sexp.write(base.with_suffix(".kicad_sym"), sexp.node("kicad_symbol_lib", original))
+                folder = base.with_suffix(".pretty")
+                folder.mkdir()
+                sexp.write(folder / f"{footprint[1]}.kicad_mod", footprint)
+                return subprocess.CompletedProcess(args, 0, stdout=b"ok")
+            with patch("eda_agent.materials.subprocess.run", side_effect=export) as supply:
+                for idx in ("first", "second"):
+                    out = root / idx
+                    (out / "reports").mkdir(parents=True)
+                    lib = MaterialLibrary(out, Library(out, None), include_3d=False)
+                    part = lib.import_part("C29758642")
+                    self.assertIn("线圈图形", (out / part.revision_report).read_text(encoding="utf-8"))
+                    src = sexp.read(out / "libraries/raw/lcsc_C29758642.kicad_sym")
+                    self.assertEqual(sexp.child(src, "symbol"), original)
+                    self.assertEqual(sexp.read(part.footprint_path), footprint)
+                self.assertEqual(supply.call_count, 1)
 
     def test_include_3d_reuses_cached_symbols_footprints_and_3dshapes(self):
         with tempfile.TemporaryDirectory() as temporary:
