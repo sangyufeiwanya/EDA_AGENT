@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import (assembly, design_revision, feedback, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, decoupling, design_revision, feedback, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -282,7 +282,8 @@ def edit_repair_fallback(state: State, updates: dict, reason: str, findings: lis
 def unverified_artifacts(artifacts: dict) -> dict:
     return {key: value for key, value in artifacts.items()
             if key not in {"erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews",
-                           "visual_review", "board", "drc_report", "net_partition", "feedback_review", "spi_clock_review"}}
+                           "visual_review", "board", "drc_report", "net_partition", "feedback_review", "spi_clock_review",
+                           "decoupling_review"}}
 
 
 def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
@@ -1378,6 +1379,18 @@ def verify_schematic(state: State) -> dict:
         # promote its artifacts or treat an ERC pass as proof of this topology.
         return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                 "failed_stage": "verify_schematic", "reason": "导出网表引脚校核未通过：" + "；".join(invalid)}
+    if bypass := decoupling.export_report(state, netlist):
+        report = "reports/decoupling-review.json"
+        (inputs.output / report).write_text(json.dumps(bypass, ensure_ascii=False, indent=2), encoding="utf-8")
+        artifacts["decoupling_review"] = report
+        if issues := bypass["errors"]:
+            stage = "verify_schematic"
+            reason = f"厂家去耦器件核查未通过，见 {report}"
+            messages = [entry["reason"] for entry in issues]
+            if ("block_plan" in state and not inputs.layout_only and all(e["file"] for e in issues)):
+                return {**result, **repair_saved_blocks(state, stage, reason,
+                        [(entry["file"], entry["reason"], False) for entry in issues])}
+            return {**result, **design_revision.hold(stage, f"{reason}：" + "；".join(messages))}
     if "block_plan" in state and (divergences := exported_partition_findings(state, netlist)):
         report = "reports/schematic-net-partition.json"
         (inputs.output / report).write_text(json.dumps(divergences, ensure_ascii=False, indent=2), encoding="utf-8")

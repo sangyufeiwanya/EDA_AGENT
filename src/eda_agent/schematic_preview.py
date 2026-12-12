@@ -69,6 +69,8 @@ def rendered_page(path: Path, *, extract_text: bool = True) -> RenderedPage:
 
     page_number, filename, sheet_name = "", "", ""
     text_items = []
+    seen_text = set()
+    parents = {child: parent for parent in root.iter() for child in parent} if extract_text else {}
     # KiCad's stroke-font output places glyph paths in page coordinates. Its invisible text copies
     # enable selection and search, but only the stroked paths show the visible text positions.
     for group in root.iter(SVG + "g"):
@@ -91,7 +93,18 @@ def rendered_page(path: Path, *, extract_text: bool = True) -> RenderedPage:
                 if len(coordinates) >= 2:
                     strokes.append(coordinates)
         if strokes:
-            text_items.append((content, MultiLineString(strokes)))
+            # Some KiCad exports paint a second identical set of glyph strokes.
+            # Compare exact ink and ancestor transforms, not just matching content/bounds.
+            scope, ancestors = [], group
+            while ancestors is not None:
+                if transform := ancestors.get("transform"):
+                    scope.append(transform)
+                ancestors = parents.get(ancestors)
+            signature = (content, tuple(strokes), tuple(scope),
+                         tuple(p.get("transform", "") for p in group.findall(SVG + "path")))
+            if signature not in seen_text:
+                seen_text.add(signature)
+                text_items.append((content, MultiLineString(strokes)))
     return RenderedPage(path, page_number, filename, sheet_name, (x, y, x + width, y + height), tuple(text_items))
 
 

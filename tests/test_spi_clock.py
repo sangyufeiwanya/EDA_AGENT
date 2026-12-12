@@ -229,7 +229,9 @@ class SPIClockTests(unittest.TestCase):
         self.state["block_records"][self.mcu.id]["sheet_digests"] = {}
         self.assertFalse(workflow._template_repairs(self.state, "verify_schematic"))
         erc = SimpleNamespace(passed=True, report="test.json", summary=lambda: {})
-        with patch.object(KiCad, "check", return_value=erc):
+        # This fixture models only SPI connectivity, not populated power support.
+        with patch.object(KiCad, "check", return_value=erc), \
+                patch.object(workflow.decoupling, "export_report", return_value={}):
             result = workflow.verify_schematic(self.state)
         self.assertEqual(result["status"], "failed")
         self.assertIn("SPI2", result["reason"])
@@ -244,7 +246,9 @@ class SPIClockTests(unittest.TestCase):
         tool = self.tool()
         self.assertFalse(workflow._template_repairs(self.state, "verify_schematic"))
         erc = SimpleNamespace(passed=True, report="test.json", summary=lambda: {})
-        with patch.object(KiCad, "check", return_value=erc):
+        # This fixture models only SPI connectivity, not populated power support.
+        with patch.object(KiCad, "check", return_value=erc), \
+                patch.object(workflow.decoupling, "export_report", return_value={}):
             result = workflow.verify_schematic(self.state)
         self.assertNotIn("status", result)
         report = json.loads((self.out/result["artifacts"]["spi_clock_review"]).read_text(encoding="utf-8"))
