@@ -712,6 +712,8 @@ def _apply(state, item, audit, folder):
             from .rail_revision import verify_seal as verify_rail_seal
             release = candidate["schematic_design"]["power_validation"]
             release.update(rail_revision=rail_audit["report"], regulated_rail=rail_audit["calculation"])
+            if items := rail_audit["review"].get("startup_board_validation"):
+                release["rail_startup_validation"] = items
             rail_seal = records[branch.block]["rail_revision"]
             branch_context = audit["prototype_review"]["branches"][rail_seal["finding"]["ref"]]
             candidate["schematic_design"]["regulated_rail"] = {

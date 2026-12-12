@@ -249,9 +249,40 @@ INTRINSIC_REVIEW = {
         "https://assets.nexperia.com/documents/data-sheet/74HC_HCT4051_Q100.pdf"),
     TIA: ("OPA2192IDR", "TI OPA2192; 25°C input bias 5 pA typical, 20 pA maximum under datasheet conditions",
         "https://www.ti.com/lit/ds/symlink/opa2192.pdf#page=8"),
+    ADC: ("ADS8588SIPMR", "TI ADS8588S, 8 simultaneous channels; REFSEL pin 34 low selects external reference",
+        "https://www.ti.com/lit/ds/symlink/ads8588s.pdf#page=6"),
+    GAIN: ("RT0603BRD0768KL", "Yageo 68.0 kΩ ±0.1%, 0.1 W 0603, 25 ppm/°C",
+        "https://yageogroup.com/content/datasheet/asset/file/PYU-RT_1-TO-0-01_ROHS_L"),
     REFERENCE: ("REF5025AIDR", "TI REF50xxAI standard grade: 2.5 V, initial accuracy ±0.1% max, drift 8 ppm/°C max",
         "https://www.ti.com/lit/ds/symlink/ref50.pdf#page=7"),
 }
+
+
+def native_pin_table(doc, physical_refs=None):
+    """Inventory every physical pin, even when ERC exports no net for it."""
+    definitions = {(d.get("lib"), d.get("part")): {
+        p.get("num"): [p.get("name"), p.get("type")] for p in d.findall("./pins/pin")}
+        for d in doc.findall("./libparts/libpart")}
+    contacts = {(n.get("ref"), n.get("pin")): net.get("name")
+                for net in doc.findall("./nets/net") for n in net.findall("node")}
+    result = {}
+    for comp in doc.findall("./components/comp"):
+        physical, source = comp.get("ref"), comp.find("libsource")
+        if physical_refs is not None and physical not in physical_refs:
+            continue
+        require(source is not None and (source.get("lib"), source.get("part")) in definitions,
+                f"{physical} 导出缺少器件完整脚表，不能用选取的引脚代替")
+        declared = definitions[source.get("lib"), source.get("part")]
+        seen = {p: n for (r, p), n in contacts.items() if r == physical}
+        require(declared and seen.keys() <= declared.keys(), f"{physical} 网表引脚与器件脚表不对应")
+        table = {}
+        for p, (name, kind) in declared.items():
+            net = seen.get(p)
+            table[p] = dict(name=name, type=kind, net=net,
+                            state=("not_exported" if net is None else
+                                   "no_connect" if net.startswith("unconnected-(") else "connected"))
+        result[physical] = table
+    return result
 
 
 def review_materials(candidate, item, xml):
@@ -260,11 +291,13 @@ def review_materials(candidate, item, xml):
 
     doc = load_netlist_xml(xml)
     codes = {p.get("ref"): p.findtext("./fields/field[@name='LCSC Part']") for p in doc.findall("./components/comp")}
-    pins = {(n.get("ref"), n.get("pin")): net.get("name")
-            for net in doc.findall("./nets/net") for n in net.findall("node")}
     rows = candidate["block_records"]
+    owners = (item.block, item.analog_companions.adc, item.analog_companions.frontend)
+    relevant = {r for key in owners for page in rows[key]["references"].values()
+                for r in page.values() if codes.get(r) in INTRINSIC_REVIEW}
+    table = native_pin_table(doc, relevant)
     results = {}
-    for key in (item.block, item.analog_companions.adc, item.analog_companions.frontend):
+    for key in owners:
         entries = {}
         for sheet, refs in rows[key]["references"].items():
             devices = {}
@@ -275,17 +308,20 @@ def review_materials(candidate, item, xml):
                 mpn, ratings, source = INTRINSIC_REVIEW[code]
                 part = candidate["materials"].parts[code]
                 require(part.matches_mpn(mpn), f"{physical} 器件身份不同，不能沿用厂家证据")
-                if code in {MUX, TIA}:
-                    # Exact relevant signal contacts, not every capacitor on every repeated sheet.
-                    relevant = ({"3", "9", "10", "11", "12", "13", "14", "15", "16", "7"} if code == MUX
-                                else {"1", "2", "4", "6", "7", "8"})
-                else:
-                    relevant = {p for r, p in pins if r == physical}
-                contacts = {p: pins[physical, p] for p in sorted(relevant) if (physical, p) in pins}
+                contacts = {p: info["net"] for p, info in table[physical].items() if info["state"] == "connected"}
+                inactive = {p: info["state"] for p, info in table[physical].items() if info["state"] != "connected"}
                 devices[physical] = {"lcsc_part": code, "mpn": mpn, "manufacturer_spec": ratings,
-                                     "datasheet_url": source, "actual_pin_nets": contacts}
+                                     "datasheet_url": source, "actual_pin_nets": contacts,
+                                     "nonconnected_pin_states": inactive, "physical_pin_count": len(table[physical])}
+                if code == ADC:
+                    require(all(contacts.get(n) == "GND" for n in ("34", "35", "43", "46"))
+                            and contacts.get("42") == "REF25",
+                            f"{physical} REFSEL/REFIO 或基准回流不符")
+                if code == TIA:
+                    require(all(contacts.get(n) == "GND" for n in ("3", "5")), f"{physical} 参考输入未接地")
+
                 if code == MUX:
-                    require(contacts.get("9") == "GND" and contacts.get("12") and contacts.get("12") == contacts.get("13"),
+                    require(all(contacts.get(n) == "GND" for n in ("6", "8", "9")) and contacts.get("12") and contacts.get("12") == contacts.get("13"),
                             f"{physical} 的第四档不是和 Y0 同接的真实回退档")
                     devices[physical]["selector_11"] = "S2=0; Y3 and Y0 are physically the same gain path."
             if devices:

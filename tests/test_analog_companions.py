@@ -78,9 +78,14 @@ class AnalogueCompanionTests(unittest.TestCase):
             f = Path(root)/"candidate.xml"
             def fixture(y3):
                 f.write_text("""<export><components>
-                   <comp ref="U5"><fields><field name="LCSC Part">C3656802</field></fields></comp>
-                   <comp ref="C9"><fields><field name="LCSC Part">C116808</field></fields></comp>
-                   </components><nets><net name="GND"><node ref="U5" pin="9"/><node ref="C9" pin="2"/></net>
+                   <comp ref="U5"><libsource lib="lcsc" part="mux"/><fields><field name="LCSC Part">C3656802</field></fields></comp>
+                   <comp ref="C9"><libsource lib="lcsc" part="cap"/><fields><field name="LCSC Part">C116808</field></fields></comp>
+                   </components><libparts>
+                   <libpart lib="lcsc" part="mux"><pins><pin num="6"/><pin num="8"/><pin num="9"/>
+                   <pin num="12"/><pin num="13"/><pin num="16"/></pins></libpart>
+                   <libpart lib="lcsc" part="cap"><pins><pin num="1"/><pin num="2"/></pins></libpart>
+                   </libparts><nets><net name="GND"><node ref="U5" pin="6"/><node ref="U5" pin="8"/>
+                   <node ref="U5" pin="9"/><node ref="C9" pin="2"/></net>
                    <net name="REF25"><node ref="C9" pin="1"/></net>
                    <net name="TAP1"><node ref="U5" pin="13"/>""" + ("""<node ref="U5" pin="12"/>""" if y3 else "") +
                    """</net></nets></export>""", encoding="utf-8")
@@ -97,6 +102,10 @@ class AnalogueCompanionTests(unittest.TestCase):
             values = c.review_materials(state, role, f)
             self.assertEqual(values["a"]["adc-1"]["C9"]["actual_pin_nets"], {"1": "REF25", "2": "GND"})
             self.assertIn("physically the same", values["f"]["pga-1"]["U5"]["selector_11"])
+            part = values["f"]["pga-1"]["U5"]
+            self.assertEqual(part["physical_pin_count"], 6)
+            self.assertEqual([part["actual_pin_nets"][k] for k in ("6", "8", "9")], ["GND"]*3)
+            self.assertEqual(part["nonconnected_pin_states"], {"16": "not_exported"})
             self.assertIn("VIN_24V", state["schematic_design"]["materials"]["C116808"]["pin_mapping"])
             fixture(False)
             with self.assertRaises(DesignError):
