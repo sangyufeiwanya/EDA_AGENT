@@ -270,6 +270,9 @@ def edit_repair_fallback(state: State, updates: dict, reason: str, findings: lis
     """Give the schematic editing agent findings that per-block repair could not take."""
     if not updates.get("status"):
         return updates
+    if design_revision.locked(state) or any(row.get("rail_revision") for row in state.get("block_records", {}).values()):
+        return {**updates, **design_revision.hold(stage, reason + "；局部修复未能排队，封签仍有效，不进入整图重绘。"
+                                                 + "；".join(findings[:3])), "revise_schematic": False}
     fallback = schematic_feedback(state, reason, findings, stage=stage)
     if not fallback.get("revise_schematic"):
         return updates
@@ -1221,9 +1224,15 @@ def _review_current_schematic(state: State) -> dict:
     drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"]) if plan else {}
     templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
+    spi_witness = {}
+    if plan and spi_clock.applicable(state["materials"]):
+        project = state["schematic_project"]
+        netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-spi-{attempt:02d}")
+        spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
+                "verified_spi_review": spi_witness,
                 "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
                 "material_usage": material_usage.by_sheet(state["block_records"], plan) if plan else {}},
         source_sheets=state.get("source_sheets", {}),

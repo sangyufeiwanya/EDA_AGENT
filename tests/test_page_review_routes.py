@@ -84,6 +84,27 @@ class PageReviewRoutes(unittest.TestCase):
             workflow._review_current_schematic(state)
             self.assertEqual(feedback.call_args.args[2], ["第 3 页 · Wiring · Ground disconnected"])
 
+    def test_stale_spi_assignment_is_scoped_after_native_evidence_only(self):
+        other = {"decision": "Keep the unique CAN channels"}
+        classifying = {"decision": "DOUTA 分别接 SPI1 和 SPI2 的 MISO，两个独立 CS"}
+        design = {"decisions": [other, classifying]}
+        unchanged, history = page.scoped_decisions(design, None)
+        self.assertEqual(unchanged, design["decisions"])
+        self.assertFalse(history)
+        changed, history = page.scoped_decisions(design, {"historical_spi2_miso_assignment": True})
+        self.assertEqual(changed[0], other)
+        self.assertIn("独立 CS", changed[1]["decision"])
+        self.assertIn("Only the SPI2", changed[1]["historical_clause"])
+        self.assertEqual(history, [classifying["decision"]])
+
+    def test_failed_local_redraw_cannot_route_to_a_locked_global_edit(self):
+        state = {"block_records": {"sealed": {"design_revision": {"status": "reviewed"}}}}
+        result = workflow.edit_repair_fallback(state, {"status": "failed"}, "Visual finding",
+                                               ["Text overlaps label"], stage="preview_schematic")
+        self.assertEqual(result["failed_stage"], "preview_schematic")
+        self.assertFalse(result["revise_schematic"])
+        self.assertIn("Text overlaps label", result["reason"])
+
     def test_connector_witness_reports_actual_contacts_not_legacy_return_intent(self):
         for count, grounds in [(16, 4), (4, 2)]:
             pins = {str(i): ("SIG" + str(i) if i <= count else "GND")

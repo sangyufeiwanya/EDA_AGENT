@@ -66,6 +66,26 @@ def resolve_board_dispositions(checks, allowed):
     return result, rejected
 
 
+def scoped_decisions(design, witness):
+    """Set aside only a generated assignment contradicted by the native input mode."""
+    decisions = design.get("decisions", [])
+    if not witness or not witness.get("historical_spi2_miso_assignment"):
+        return decisions, []
+    current, history = [], []
+    for row in decisions:
+        text = row.get("decision", "") if isinstance(row, dict) else str(row)
+        if re.search(r"\bDOUTA\b", text, re.I) and re.search(r"\bSPI[12]\b", text, re.I) and re.search(r"\bMISO\b", text, re.I):
+            # Keep other obligations in the prompt, with the exact single stale assertion
+            # labelled; do not rewrite safety, timing, or user requirements.
+            entry = row if isinstance(row, dict) else {"decision": text}
+            current.append({**entry, "historical_clause": "Only the SPI2 MISO receive-pin assignment is stale; "
+                            "read the actual verified_spi_link. Other clauses still need review."})
+            history.append(text)
+        else:
+            current.append(row)
+    return current, history
+
+
 def observed_common_return(context):
     """Report a verified terminal assignment rather than trusting a stale passive-use example."""
     usage = context.get("project_usage", {})
@@ -231,6 +251,11 @@ a cross-sheet check. Skip project logs and repeated or generic searches. Check t
 for out-of-scope changes. Report visual defects using concrete overlapping positions. Treat optional style
 changes as advisory, and assess rendered overlap using the workflow's subsequent visual verification.
 Assess actual electrical power connectivity here. Leave predictions about KiCad ERC annotations to the ERC stage.
+When verified_spi_link is present, the actual circuit uses SPI1 as sole SCK driver and SPI2 as a normal
+slave, clocked by an SCK input and receiving its ADC data on MOSI (input in slave mode). An alternate
+function named MOSI is not inherently an output. A generated former MISO assignment does not require
+rewiring. Independently flag any real conflict, unsupported clock/endpoint, unmet explicit requirement,
+or wrong direction in the actual circuit. Firmware NSS/frame alignment and sampling edges are still to verify.
 Return one concrete result per checklist item, and use not_applicable only if the check genuinely does not apply.
 A "board_validation_pending" verdict is only available for a check and exact validation_id explicitly listed
 in this page's authorized_board_checks. Use it if the sole outstanding issue is that linked board test from
@@ -270,10 +295,15 @@ Do not edit.
                 entry = evidence.setdefault(code, {**material_evidence[code], "refs": []})
                 if part["ref"] not in entry["refs"]:
                     entry["refs"].append(part["ref"])
+        spi_witness = design.get("verified_spi_review", {}).get(file)
+        decisions, history = scoped_decisions(design, spi_witness)
         context = {"task": task, "project": project.name, "page": page.context(), "pages": pages,
-                   "decisions": design.get("decisions", []),
+                   "decisions": decisions,
                    "manufacturer_evidence": evidence, "verified_in_this_review": sorted(checked_sources & evidence.keys()),
                    "checklist": [item.model_dump() for item in technical]}
+        if spi_witness:
+            context["verified_spi_link"] = spi_witness
+            report.setdefault("verified_spi_links", {})[file] = {**spi_witness, "historical_decisions": history}
         context["authorized_board_checks"] = allowed
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):

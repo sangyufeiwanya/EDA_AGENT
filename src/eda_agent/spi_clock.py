@@ -176,7 +176,7 @@ def saved_contract(plan, records, drawings, materials):
 
 def export_report(state: dict, netlist: Path):
     materials = state["materials"]
-    if _MCU[0] not in materials.parts or not _ADCS.keys() & materials.parts.keys():
+    if not applicable(materials):
         return {}
     xml = load_netlist_xml(netlist)
     parts = {c.get("ref"): c.findtext("./fields/field[@name='LCSC Part']") for c in xml.findall("./components/comp")}
@@ -191,3 +191,25 @@ def export_report(state: dict, netlist: Path):
             groups[index, net.get("name")] = endpoints
     return _inspect(BlockPlan.model_validate(state["block_plan"]), state["block_records"], materials,
                     parts, groups, nc, exported=True)
+
+
+def applicable(materials):
+    return _MCU[0] in materials.parts and bool(_ADCS.keys() & materials.parts.keys())
+
+
+def review_witness(state, netlist, task):
+    """Expose current native link evidence, never treat a stale plan as hardware proof."""
+    link = export_report(state, netlist)
+    if not link or link["spi2_input"] != "MOSI" or len(link["receivers"]) != 1:
+        return {}
+    # A generated assumption may change; an explicit user's SPI constraint may not.
+    if re.search(r"\bSPI[12]\b|\bM[IO]SO\b|\bMOSI\b|\bPB1[345]\b", task or "", re.I):
+        return {}
+    receiver, = link["receivers"]
+    return {link["file"]: {"ref": link["mcu"], "clock_net": link["clock"],
+            "clock_source": {"peripheral": "SPI1", "pin": link["source"], "direction": "output"},
+            "clock_receiver": {"peripheral": "SPI2", "pin": receiver, "direction": "input"},
+            "adc1_receive": {**link["miso"][1], "peripheral": "SPI1", "signal": "MISO"},
+            "adc2_receive": {**link["miso"][2], "peripheral": "SPI2", "signal": "MOSI"},
+            "historical_spi2_miso_assignment": not link["plan_matches_data_input"],
+            "firmware_and_bench_note": link["advisory"], "sources": link["sources"]}}

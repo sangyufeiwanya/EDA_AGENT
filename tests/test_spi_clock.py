@@ -250,6 +250,11 @@ class SPIClockTests(unittest.TestCase):
         self.assertEqual(actual["miso"][2]["pin"], "54")
         self.assertEqual(actual["spi2_input"], "MOSI")
         self.assertFalse(actual["plan_matches_data_input"])
+        link, = spi_clock.review_witness(self.state, xml, "Synchronize both ADCs").values()
+        self.assertEqual(link["adc2_receive"]["pin"], "54")
+        self.assertEqual(link["clock_receiver"]["direction"], "input")
+        self.assertTrue(link["historical_spi2_miso_assignment"])
+        self.assertFalse(spi_clock.review_witness(self.state, xml, "Require SPI2 MISO input"))
         self.assertIn("NSS", actual["advisory"])
         self.assertFalse(workflow._template_repairs(self.state, "verify_schematic"))
 
