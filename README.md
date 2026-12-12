@@ -161,3 +161,15 @@ uv run --locked eda-agent web --open
 默认监听 `127.0.0.1:8420`，可用 `--port` 更换端口。Windows 下也可用 `start-web.bat` 和 `stop-web.bat`。界面和 CLI 共用工作流，支持新建、修改及验证工程，查看草图、逐页预览、报告和后端详细日志。
 
 运行中可以暂停并继续。暂停期间中断的 AI 调用会在恢复时重做。Web 兼容旧运行的空白原理图检查点，继续时进入分块流程。功能块失败后可在新输出目录从该块的检查点重试，已核验的器件和已保存的图页随检查点恢复。含有既有电路的编辑继续按原图执行。QoderCLI 使用自身的上下文管理。在配置允许的重试次数内，工作流会尝试续接本次调用的会话，无法续接时按当前阶段的输入重试。历史记录位于 `.local-run/history.sqlite3`。“打开已有运行”可读取既有目录中的 `summary.json`。
+
+### 已电气复核的原理图如何修整排版
+
+若封签工程的视觉检查仍有错误，流程保留原图并在「渲染与视觉复核」停住，不再把文字重叠交给电气重绘。请在独立工程副本中调整文字位置、标签朝向或引线外观。分别从原工程与候选工程导出 KiCad XML 网表：
+
+```shell
+kicad-cli sch export netlist --format kicadxml --output before.xml original/BOARD.kicad_sch
+kicad-cli sch export netlist --format kicadxml --output after.xml candidate/BOARD.kicad_sch
+eda-agent verify-visual-netlist before.xml after.xml
+```
+
+退出码 0 表示器件和引脚网络等价；1 表示有差异，输出会列出位号和网络；2 表示输入无法核验。不覆盖原工程，也不把等价检查当作 ERC 或图面通过。候选还须重新检查 ERC 和 PDF/SVG，再单独交付。

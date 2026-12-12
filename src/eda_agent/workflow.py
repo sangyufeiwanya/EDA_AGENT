@@ -1457,6 +1457,18 @@ def preview_schematic(state: State) -> dict:
     result = {"artifacts": artifacts, "preview_attempts": [*state.get("preview_attempts", []), report]}
     if blockers:
         reason = f"视觉复核发现 {len(blockers)} 项错误，见 {report_path}"
+        locked = design_revision.locked(state)
+        for key, record in state.get("block_records", {}).items():
+            if seal := record.get("rail_revision"):
+                locked.add(key)
+                locked.update(seal.get("owner_evidence", {}))
+        if locked:
+            # A visual failure is not authority to invalidate independently reviewed circuitry.
+            # Keep the original handoff and render findings. Geometry must be checked separately.
+            report["repair_route"] = "separate_geometry_candidate"
+            return {**result, **design_revision.hold("preview_schematic", reason +
+                    "；工程已有电气封签。只在独立副本修整图面，重新导出 KiCad 网表核对器件及全部引脚，"
+                    "并复查 ERC 和渲染后再交付；不进入任何电气重绘。")}
         if "block_plan" in state:
             repairs = [(item.sheet, item.message, False) for item in preview.findings if item.severity == "error"]
             updated = repair_saved_blocks(state, "preview_schematic", reason, repairs)

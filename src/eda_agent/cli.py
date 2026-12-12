@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import re
@@ -51,6 +52,9 @@ def main() -> int:
     run.add_argument("--place", action="append", nargs=4, metavar=("REF", "X", "Y", "ANGLE"),
                      help="fix a footprint at X, Y mm from the board origin with an orthogonal angle")
     commands.add_parser("graph", help="show the fixed workflow in Mermaid syntax")
+    visual = commands.add_parser("verify-visual-netlist", help="compare original and layout-only KiCad XML netlists")
+    visual.add_argument("before", type=Path, help="KiCad XML export from the reviewed original")
+    visual.add_argument("after", type=Path, help="KiCad XML export from the separate visual candidate")
     web = commands.add_parser("web", help="start the local web interface")
     web.add_argument("--host", default="127.0.0.1", help="listen address (default: 127.0.0.1)")
     web.add_argument("--port", type=int, default=8420, help="listen port (default: 8420)")
@@ -61,6 +65,18 @@ def main() -> int:
     if args.command == "web":
         from .web import serve
         return serve(args.host, args.port, open_browser=args.open, pid_file=args.pid_file)
+
+    if args.command == "verify-visual-netlist":
+        from xml.etree.ElementTree import ParseError
+        from .spec import DesignError
+        from .visual_only import compare
+        try:
+            result = compare(args.before, args.after)
+        except (DesignError, OSError, ParseError) as error:
+            print(f"排版等价性检查失败：{error}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["same_electrical_signature"] else 1
 
     workflow = build_workflow()
     if args.command == "graph":
