@@ -94,6 +94,30 @@ class SchematicFirstTests(unittest.TestCase):
             self.assertEqual(unresolved[0]["rejected_board_disposition"]["validation_id"], "thermal")
             self.assertEqual(unresolved[1]["finding"], "Missing ground pin.")
 
+    def test_ordinary_verdict_stray_id_gets_one_clarification_attempt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            project = stage_schematic_project("demo", output, None)
+            materials = MaterialLibrary(output, workflow.Library(output, None))
+            calls = []
+
+            def response(_backend, prompt, _response_type, **_options):
+                context = json.loads(prompt.rsplit("\n", 1)[1])
+                calls.append(context)
+                checks = [dict(check_id=item["id"], verdict="pass", finding="Observed")
+                          for item in context["checklist"]]
+                checks[0]["validation_id"] = "invented.evidence.tag"
+                return PageReview.model_validate({"checks": checks})
+
+            with patch("eda_agent.schematic_review.run_structured", side_effect=response):
+                report = review_project(project, project.snapshot(), "demo", design={}, source_sheets={},
+                                        materials=materials, backend=QoderCLI(("qoder",), None), max_rounds=5)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("validation_id is prohibited", calls[1]["validation_findings"][0])
+            self.assertEqual(report["counts"]["unresolved"], 1)
+            self.assertNotIn("error", report)
+            self.assertEqual(report["completed"], report["total"])
+
     def test_planning_failure_is_returned_to_agent(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

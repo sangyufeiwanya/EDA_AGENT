@@ -265,6 +265,14 @@ When authorized_board_checks is empty, use unresolved for newly identified bench
 margin rather than inventing a validation_id. For other verdicts omit validation_id.
 On retry, use validation_findings and previous_review to fix the current page's review response. Keep valid
 findings and return one concise, complete checklist. Skip research already recorded in previous_review.
+Use verified_device_modes as physical evidence for this exact device, pin pair and strapping only.
+For differential_bootstrap compare voltage across the capacitor's actual BOOT and SW terminals, not the
+VIN-to-ground or switch-node common-mode transient. Confirm the separate input surge protections.
+For single_serial_lane, distinguish the split channel groups when using both lanes from the complete
+128-clock DOUTA frame when only one lane is used. Check firmware timing and any explicit throughput
+requirement separately. A verified device mode never replaces other electrical checks.
+validation_id is not a citation or reference field. Put manufacturer references and observed drawing IDs
+in finding, and leave validation_id null except for explicitly authorized board_validation_pending.
 Do not edit.
 """
     for number, page in enumerate(snapshot.pages, 1):
@@ -277,7 +285,8 @@ Do not edit.
         group = templates.get(page.file.as_posix(), page.file.as_posix())
         file = page.file.as_posix()
         allowed = design.get("board_review_routes", {}).get(file, {})
-        if group in template_results and not allowed:
+        device_modes = design.get("verified_device_review", {}).get(file, [])
+        if group in template_results and not allowed and not device_modes:
             prior, checks, rejected = template_results[group]
             for item in technical:
                 check = checks[item.id]
@@ -304,6 +313,9 @@ Do not edit.
         if spi_witness:
             context["verified_spi_link"] = spi_witness
             report.setdefault("verified_spi_links", {})[file] = {**spi_witness, "historical_decisions": history}
+        if device_modes:
+            context["verified_device_modes"] = device_modes
+            report.setdefault("verified_device_modes", {})[file] = device_modes
         context["authorized_board_checks"] = allowed
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):
@@ -349,6 +361,15 @@ Do not edit.
                 if len(checks) != len(response.checks) or checks.keys() != {item.id for item in technical}:
                     raise DesignError("逐页审核回执必须逐项且唯一对应检查表")
                 checks, rejected = resolve_board_dispositions(response.checks, allowed)
+                if round_number == 1 and max_rounds > 1:
+                    extra_ids = [key for key, row in rejected.items() if row["verdict"] != "board_validation_pending"]
+                    if extra_ids:
+                        context["previous_review"] = response.model_dump(mode="json")
+                        context["validation_findings"] = [
+                            "validation_id is prohibited on ordinary verdicts. Move citations to finding and "
+                            "omit validation_id for these checks; retain all electrical findings: " + ", ".join(extra_ids)
+                        ]
+                        continue
             except DesignError as error:
                 if round_number >= max_rounds or isinstance(error, AgentUnavailable):
                     report["error"] = str(error)
@@ -376,7 +397,7 @@ Do not edit.
                 **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
         if rejected and progress:
             progress(f"第 {page.number} 页 · {len(rejected)} 项无效实板验证回执保留为未解决，其余检查继续")
-        if not allowed:
+        if not allowed and not device_modes:
             template_results[group] = (file, checks, rejected)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)

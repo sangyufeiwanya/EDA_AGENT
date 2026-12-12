@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import (assembly, decoupling, design_revision, feedback, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, decoupling, design_revision, device_witness, feedback, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -1224,15 +1224,16 @@ def _review_current_schematic(state: State) -> dict:
     drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"]) if plan else {}
     templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
-    spi_witness = {}
-    if plan and spi_clock.applicable(state["materials"]):
+    spi_witness, component_witness = {}, {}
+    if plan and (spi_clock.applicable(state["materials"]) or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
-        netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-spi-{attempt:02d}")
+        netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
         spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
+        component_witness = device_witness.export_report(state, netlist)
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
-                "verified_spi_review": spi_witness,
+                "verified_spi_review": spi_witness, "verified_device_review": component_witness,
                 "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
                 "material_usage": material_usage.by_sheet(state["block_records"], plan) if plan else {}},
         source_sheets=state.get("source_sheets", {}),
