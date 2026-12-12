@@ -405,6 +405,33 @@ def _stage(state, item, plan, project, materials, records, tool, folder, audit):
     return snapshot
 
 
+def _clamp_review_scopes(limits):
+    """Describe the conditional component screen separately from the unknown system stimulus."""
+    rated = limits.tvs_clamp_v
+    return {
+        "clamp_voltage_screen": {
+            "question": "At the specified vendor component test point only, does the reconstructed topology "
+                        "and every exposed part have adequate paper voltage margin?",
+            "vendor_test_point": {"clamp_v": rated, "tvs_branch_test_a": limits.pulse_a,
+                                  "vendor_pulse_us": limits.waveform_us},
+            "converter_headroom_v_at_test_point_only": {
+                "recommended_operating_max_delta": round(limits.converter_max_v - rated, 6),
+                "absolute_max_delta": round(limits.converter_abs_v - rated, 6),
+            },
+            "not_a_board_prediction": True,
+            "block_if": "Incorrect/missing test point, wrong polarity/path, unknown part voltage rating, "
+                        "insufficient margin, or a genuinely unmet specified operating condition.",
+        },
+        "pulse_coordination": {
+            "question": "For the actual board, how do source impedance, waveform and capacitor state affect "
+                        "clamp, current split, peak energy, fuse interruption and diode stress?",
+            "evidence_status": "No board stimulus or measurements are supplied by this component reference point.",
+            "disposition": "Keep as an unqualified system validation item, not a component-voltage verdict. "
+                           "Do not claim compliance, measured peaks, or hardware release.",
+        },
+    }
+
+
 def _review(state, item, issue, candidate, evidence, audit, folder):
     inputs = state["inputs"]
     backend = state["agent_backends"].get("schematic_review")
@@ -419,6 +446,7 @@ def _review(state, item, issue, candidate, evidence, audit, folder):
         data["prototype_review"] = audit["prototype_review"]
         limit_fields = data["assumed_limits"]
         data["tvs_datasheet_test_only"] = {k: limit_fields.pop(k) for k in ("pulse_a", "waveform_us", "tvs_clamp_v")}
+        data["surge_review_scopes"] = audit["surge_review_scopes"] = _clamp_review_scopes(item.limits)
     archive = audit["original_part_evidence"] = {}
     for key, owner in item.owners.items():
         before = state["block_records"][key]
@@ -460,22 +488,30 @@ missing or contradictory evidence. No edits, scripts, alternative proposals or a
         response = CoupledPrototypeReview if item.regulated_branch else PrototypeReview
         prompt += """This is an explicitly bounded, schematic-only prototype. Review each scope separately.
 normal_input: verify ordinary DC operation, plausible current, reverse protection and component limits.
-clamp_voltage_screen: verify the TVS datasheet reference point, working and breakdown voltages, exposed
-ratings, and actual shunt path after the fuse and before the series diode. A manufacturer's TVS test current
-is NOT a board incident waveform or an operating requirement. Fuse current splits into TVS and series
-paths; their individual currents require the field impedance, waveform, capacitor state and circuit response.
-Do not infer fuse survival, safe opening or series-diode IFSM from the TVS curve or compare unlike pulses.
+Use surge_review_scopes to answer two different questions. clamp_voltage_screen is the schematic
+paper check at the exact manufacturer's TVS test point only, NOT whether the actual board will
+ever see that point. Independently verify the source, voltage margins of all exposed parts, and
+the physical shunt path. A verified adequate conditional voltage screen can pass while actual
+board surge behaviour is still unresolved. Mark clamp_voltage_screen unresolved if the reference
+point, schematic/path, a rating or its voltage margin is wrong, missing or insufficient. Do not
+mark it unresolved solely because the as-yet-unspecified board surge waveform, source impedance,
+capacitor state, branch currents or measured peak/energy are unknown: those are pulse_coordination.
+Never infer fuse survival, safe opening, actual board clamp, or series-diode IFSM from the TVS curve
+or compare unlike pulses. A specified board/system requirement still cannot be deferred by scope.
 buck_and_support: check feedback range, operating conditions, support and effective LC sizing.
 upstream_capacity: recompute the requested +5V load envelope and source headroom including all group inputs,
 copies, conversions and quiescent allowances. Verify the declared budget against the circuit and exact
 datasheet conditions. Distinguish maxima, typical values, allocations and assumptions. A lower-rail
 defect must also fail the upstream check if it invalidates the source, loading or interface assumptions.
-branches: independently judge each prototype_review.branches entry by actual physical ref as id. Check
+branches: return an ARRAY of objects, each with exactly id (the actual physical reference string),
+verdict and evidence, one per key in prototype_review.branches. Do not use ref/reference as a
+property instead of id. Independently judge each branch. Check
 DC loading, temperature and feasible board thermal resistance, droop under simultaneous load, swing and
 recommended voltage span. If a branch cannot support the declared operation, mark that branch unresolved.
 A design deficiency is not a bench item. Separately decide the two upstream sheets on their own evidence.
 Fail the applicable checks for missing schematic evidence, impossible bounds or any unmet explicit task.
-prior_findings: preserve every original ID; unresolved issues must remain unresolved.
+prior_findings: return an ARRAY of objects using id for each raw key, verdict and evidence;
+preserve every original ID exactly once. Unresolved issues must remain unresolved.
 validation_items: give a concrete measurement, acceptance criterion and failure action per exact key in
 validation_required, including startup/light load and surge coordination. No board tests or qualification
 results exist. A schematic verdict is not permission to release hardware or to omit a real design issue.
@@ -541,9 +577,11 @@ def _coupled_dispositions(review, audit):
         if check.pending_validation:
             keys = [v.id for v in review.validation_items]
             _require(check.id == "pending" and check.verdict == "unresolved"
+                     and check.pending_validation == "pulse_coordination"
                      and keys.count(check.pending_validation) == 1 and review.clamp_voltage_screen.verdict == "pass"
                      and review.normal_input.verdict == "pass" and review.buck_and_support.verdict == "pass",
-                     "只有已消除原理图矛盾且有唯一实板验收的浪涌配合可以保留为未决，不能代替设计复核")
+                     "只有在钳位电压原理图筛查通过、且有唯一实板验收时才能暂留浪涌配合；"
+                     f"电压筛查：{review.clamp_voltage_screen.evidence}")
             carried.append(check.model_dump(mode="json"))
         else:
             checks.append(check)

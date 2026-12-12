@@ -24,6 +24,22 @@ def paired_review(finding="pending", verdict="unresolved", validation="pulse_coo
 
 
 class CoupledGateTests(unittest.TestCase):
+    def test_voltage_witness_does_not_infer_the_assembly_stimulus_or_mask_bad_margin(self):
+        for clamp, operating, absolute, margins in [(59, 80, 85, (21, 26)), (42.4, 36, 45, (-6.4, 2.6))]:
+            limits = pair.Limits(vin_max_v=26.4, tvs_standoff_v=28, tvs_clamp_v=clamp,
+                                 pulse_a=68, waveform_us="8/20", converter_max_v=operating,
+                                 converter_abs_v=absolute)
+            separated = pair._clamp_review_scopes(limits)
+            screen = separated["clamp_voltage_screen"]
+            self.assertEqual(tuple(screen["converter_headroom_v_at_test_point_only"].values()), margins)
+            self.assertTrue(screen["not_a_board_prediction"])
+            self.assertNotIn("board_current_a", separated["pulse_coordination"])
+        failed = paired_review()
+        failed.clamp_voltage_screen.verdict = "unresolved"
+        failed.clamp_voltage_screen.evidence = "test clamp exceeds the converter operating rating"
+        with self.assertRaisesRegex(DesignError, "test clamp exceeds"):
+            pair._coupled_dispositions(failed, {})
+
     def test_separate_physical_validation_is_unresolved_and_audited(self):
         audit = {}
         self.assertEqual(pair._coupled_dispositions(paired_review(), audit), [])
@@ -35,7 +51,11 @@ class CoupledGateTests(unittest.TestCase):
         failed.clamp_voltage_screen.verdict = "unresolved"
         no_measure = paired_review()
         no_measure.validation_items = [v for v in no_measure.validation_items if v.id != "pulse_coordination"]
-        for report in (paired_review(finding="buck.rating"), paired_review(verdict="pass"), no_measure, failed):
+        wrong_bench = paired_review()
+        wrong_bench.prior_findings[0] = wrong_bench.prior_findings[0].model_copy(
+            update={"pending_validation": "thermal"})
+        for report in (paired_review(finding="buck.rating"), paired_review(verdict="pass"),
+                       wrong_bench, no_measure, failed):
             with self.subTest(report=report), self.assertRaises(DesignError):
                 pair._coupled_dispositions(report, {})
         unresolved = paired_review(finding="thermal_shortfall", validation=None)
