@@ -1246,6 +1246,16 @@ def _review_current_schematic(state: State) -> dict:
             inputs.review_progress(f"逐页审核未完成，正在重试审核 Agent · {reason}")
         return {**result, "review_retry": True, "review_retries": state.get("review_retries", 0) + 1}
     blockers = [item for item in report["results"] if item["verdict"] in {"unresolved", "error"}]
+    invalid_board = [item for item in blockers if item.get("rejected_board_disposition")]
+    if invalid_board:
+        # An invalid disposition is a review/evidence issue, not authority to rewire.
+        # Repair other concrete circuit findings first; this item still blocks acceptance.
+        blockers = [item for item in blockers if not item.get("rejected_board_disposition")]
+        if not blockers:
+            issues = "；".join(f"第 {item['number']} 页 · {item['check_title']} · {item['finding']}"
+                              for item in invalid_board if not item.get("template_page"))
+            return {**result, **design_revision.hold(
+                "review_schematic", "实板验证回执未获本页证据支持，须复核绑定或工程裕量：" + issues)}
     if blockers:
         # Correct a proven draft mistake locally first. A renderer-only short may
         # propagate across many pages; never ask the agent to redesign all of them.

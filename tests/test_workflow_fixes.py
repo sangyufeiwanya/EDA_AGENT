@@ -49,6 +49,51 @@ class SchematicFirstTests(unittest.TestCase):
             self.assertEqual(calls[0]["page"], calls[1]["page"])
             self.assertIn("逐项且唯一", calls[1]["validation_findings"][0])
 
+    def test_invalid_board_suggestion_preserves_all_checks_and_later_pages(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            material_library = MaterialLibrary(output, workflow.Library(output, None))
+            paths = [Path(f"sheet-{i}.kicad_sch") for i in range(1, 4)]
+            pages = [SimpleNamespace(number=i, name=p.stem, file=p, instance_path=str(i),
+                      context=lambda i=i, p=p: {"number": i, "file": p.as_posix()})
+                     for i, p in enumerate(paths, 1)]
+            snapshot = SimpleNamespace(pages=pages, files=dict.fromkeys(paths,
+                SimpleNamespace(source="fixture", hierarchical_labels=[], global_labels=[])))
+            calls = []
+
+            def review(_backend, prompt, _response_type, **_options):
+                context = json.loads(prompt.rsplit("\n", 1)[1])
+                calls.append(context)
+                checks = {item["id"]: dict(check_id=item["id"], verdict="pass", finding="Observed")
+                          for item in context["checklist"]}
+                number = context["page"]["number"]
+                if number in (1, 2):
+                    checks["support_circuits"].update(verdict="board_validation_pending", validation_id="thermal",
+                                                      finding="Measure temperature at full load.")
+                else:
+                    checks["connectivity"].update(verdict="unresolved", finding="Missing ground pin.")
+                return PageReview.model_validate({"checks": list(checks.values())})
+
+            design = {"board_review_routes": {paths[0].as_posix(): {"support_circuits": "thermal"}},
+                      "power_validation": {"validation_items": [{"id": "thermal"}, {"id": "other_test"}]}}
+            templates = {p.as_posix(): "shared_fixture" for p in paths[:2]}
+            project = SimpleNamespace(name="fixture", output=output, primary=Path("root.kicad_sch"))
+            with patch.object(material_library, "audit", return_value=[]), \
+                    patch("eda_agent.schematic_review.run_structured", side_effect=review):
+                report = review_project(project, snapshot, "demo", design=design, source_sheets={},
+                                        materials=material_library, backend=QoderCLI(("qoder",), None),
+                                        templates=templates, max_rounds=5)
+            self.assertNotIn("error", report)
+            self.assertEqual(report["completed"], report["total"])
+            self.assertEqual([call["page"]["number"] for call in calls], [1, 2, 3])
+            self.assertEqual(calls[0]["pending_board_validation"], [{"id": "thermal"}])
+            self.assertEqual(calls[1]["pending_board_validation"], [])
+            self.assertEqual(report["counts"]["board_validation_pending"], 1)
+            unresolved = [entry for entry in report["results"] if entry["verdict"] == "unresolved"]
+            self.assertEqual([entry["number"] for entry in unresolved], [2, 3])
+            self.assertEqual(unresolved[0]["rejected_board_disposition"]["validation_id"], "thermal")
+            self.assertEqual(unresolved[1]["finding"], "Missing ground pin.")
+
     def test_planning_failure_is_returned_to_agent(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

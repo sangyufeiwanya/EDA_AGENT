@@ -2,28 +2,47 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from eda_agent import schematic_review as page, workflow
-from eda_agent.spec import DesignError
 
 
 class PageReviewRoutes(unittest.TestCase):
-    def test_allowed_verdict_requires_exact_page_check_and_link(self):
-        allowed = {"support_circuits": "pulse_coordination"}
-        bench = page.CheckResult(check_id="support_circuits", verdict="board_validation_pending",
-                                 finding="Measure source, clamp and currents.", validation_id="pulse_coordination")
-        page.validate_board_dispositions([bench], allowed)
-        for checks, routes in [
-            ([bench], {}), ([bench, bench], allowed),
-            ([bench.model_copy(update={"validation_id": "thermal"})], allowed),
-            ([bench.model_copy(update={"check_id": "connectivity"})], allowed),
-            ([bench.model_copy(update={"verdict": "pass"})], allowed),
-        ]:
-            with self.subTest(checks=checks, routes=routes), self.assertRaises(DesignError):
-                page.validate_board_dispositions(checks, routes)
-        bad_wiring = bench.model_copy(update={"verdict": "unresolved", "validation_id": None})
-        page.validate_board_dispositions([bad_wiring], allowed)
-        self.assertEqual(bad_wiring.verdict, "unresolved")
+    def test_authorized_verdict_requires_exact_page_check_and_link(self):
+        for validation_id in ("thermal", "synthetic_ground_bounce"):
+            bench = page.CheckResult(check_id="support_circuits", verdict="board_validation_pending",
+                                     finding="Measure the margin, preserve this evidence.", validation_id=validation_id)
+            sibling = page.CheckResult(check_id="readability", verdict="pass", finding="Readable.")
+            allowed = {"support_circuits": validation_id}
+            checks, rejected = page.resolve_board_dispositions([bench, sibling], allowed)
+            self.assertEqual(checks[bench.check_id], bench)
+            self.assertFalse(rejected)
+            for review, routes in [
+                (bench, {}), (bench, {"support_circuits": "some_other_test"}),
+                (bench, {"connectivity": validation_id}),
+                (bench.model_copy(update={"verdict": "pass"}), allowed),
+                (bench.model_copy(update={"validation_id": None}), allowed),
+            ]:
+                with self.subTest(review=review, routes=routes):
+                    checks, rejected = page.resolve_board_dispositions([review, sibling], routes)
+                    self.assertEqual(checks[review.check_id].verdict, "unresolved")
+                    self.assertEqual(checks[review.check_id].finding, review.finding)
+                    self.assertIsNone(checks[review.check_id].validation_id)
+                    self.assertEqual(rejected[review.check_id]["validation_id"], review.validation_id)
+                    self.assertEqual(checks[sibling.check_id], sibling)
+            wiring = bench.model_copy(update={"verdict": "unresolved", "validation_id": None})
+            checks, rejected = page.resolve_board_dispositions([wiring], allowed)
+            self.assertEqual(checks[wiring.check_id], wiring)
+            self.assertFalse(rejected)
+
+    def test_same_test_cannot_defer_two_checks(self):
+        checks = [page.CheckResult(check_id=key, verdict="board_validation_pending",
+                                   validation_id="same", finding=key)
+                  for key in ("support_circuits", "connectivity")]
+        result, rejected = page.resolve_board_dispositions(checks, {c.check_id: "same" for c in checks})
+        self.assertEqual(result["support_circuits"].verdict, "board_validation_pending")
+        self.assertEqual(result["connectivity"].verdict, "unresolved")
+        self.assertIn("connectivity", rejected)
 
     def test_only_owner_of_sealed_source_can_report_existing_pending_pulse(self):
         audit = "reports/power-revision-02/audit.json"
@@ -46,6 +65,24 @@ class PageReviewRoutes(unittest.TestCase):
             self.assertEqual(workflow._verified_board_review_routes(state, other), {})
         state["inputs"].schematic_only = False
         self.assertEqual(workflow._verified_board_review_routes(state, design), {})
+
+    def test_rejected_board_binding_is_not_an_instruction_to_edit(self):
+        state = {"inputs": SimpleNamespace(task="fixture", review_progress=None, schematic_only=True), "artifacts": {},
+                 "materials": None, "schematic_project": None, "snapshot": None}
+        rejected = {"number": 2, "check_title": "Support", "check_id": "support_circuits",
+                    "verdict": "unresolved", "finding": "Unlinked test",
+                    "rejected_board_disposition": {"validation_id": "thermal"}}
+        circuit = {"number": 3, "check_title": "Wiring", "check_id": "connectivity",
+                   "verdict": "unresolved", "finding": "Ground disconnected"}
+        with patch.object(workflow, "review_project", return_value={"results": [rejected]}) as report, \
+                patch.object(workflow, "schematic_feedback", return_value={}) as feedback:
+            only_binding = workflow._review_current_schematic(state)
+            self.assertEqual(only_binding["status"], "needs_human_review")
+            self.assertIn("Unlinked test", only_binding["reason"])
+            feedback.assert_not_called()
+            report.return_value = {"results": [rejected, circuit]}
+            workflow._review_current_schematic(state)
+            self.assertEqual(feedback.call_args.args[2], ["第 3 页 · Wiring · Ground disconnected"])
 
     def test_connector_witness_reports_actual_contacts_not_legacy_return_intent(self):
         for count, grounds in [(16, 4), (4, 2)]:

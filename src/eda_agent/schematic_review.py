@@ -45,16 +45,25 @@ class PageReview(BaseModel):
     checks: list[CheckResult]
 
 
-def validate_board_dispositions(checks, allowed):
-    """No reviewer can create its own exception or convert an electrical failure to a bench item."""
+def resolve_board_dispositions(checks, allowed):
+    """Keep every finding; an invalid board binding stays blocking, never a pass."""
     reported = set()
+    result, rejected = {}, {}
     for check in checks:
+        identifier = check.validation_id
         if check.verdict == "board_validation_pending":
-            if allowed.get(check.check_id) != check.validation_id or not check.validation_id or check.validation_id in reported:
-                raise DesignError("待实板验证只能使用本页已绑定的审核项和唯一验证编号")
-            reported.add(check.validation_id)
-        elif check.validation_id is not None:
-            raise DesignError("仅待实板验证的结论可以填写验证编号")
+            if not identifier or allowed.get(check.check_id) != identifier or identifier in reported:
+                rejected[check.check_id] = {"verdict": check.verdict, "validation_id": identifier,
+                    "authorized_validation_id": allowed.get(check.check_id)}
+            else:
+                reported.add(identifier)
+        elif identifier is not None:
+            rejected[check.check_id] = {"verdict": check.verdict, "validation_id": identifier,
+                "authorized_validation_id": allowed.get(check.check_id)}
+        if check.check_id in rejected:
+            check = check.model_copy(update={"verdict": "unresolved", "validation_id": None})
+        result[check.check_id] = check
+    return result, rejected
 
 
 def observed_common_return(context):
@@ -227,7 +236,8 @@ A "board_validation_pending" verdict is only available for a check and exact val
 in this page's authorized_board_checks. Use it if the sole outstanding issue is that linked board test from
 the already accepted schematic. Include what remains to measure and do not call it a pass. If this check also
 has an actual wiring, margin, design or explicit task deficiency, use unresolved and give the real defect.
-For other verdicts omit validation_id.
+When authorized_board_checks is empty, use unresolved for newly identified bench needs or unknown
+margin rather than inventing a validation_id. For other verdicts omit validation_id.
 On retry, use validation_findings and previous_review to fix the current page's review response. Keep valid
 findings and return one concise, complete checklist. Skip research already recorded in previous_review.
 Do not edit.
@@ -240,13 +250,14 @@ Do not edit.
             save()
             continue
         group = templates.get(page.file.as_posix(), page.file.as_posix())
-        if group in template_results:
-            prior, checks = template_results[group]
-            if any(check.validation_id for check in checks.values()):
-                raise DesignError("不能把原图页的实板验证绑定复制到其他图页")
+        file = page.file.as_posix()
+        allowed = design.get("board_review_routes", {}).get(file, {})
+        if group in template_results and not allowed:
+            prior, checks, rejected = template_results[group]
             for item in technical:
                 check = checks[item.id]
-                add(page, item, check.verdict, check.finding, template_page=prior)
+                add(page, item, check.verdict, check.finding, template_page=prior,
+                    **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
             save()
             continue
         if progress:
@@ -263,10 +274,7 @@ Do not edit.
                    "decisions": design.get("decisions", []),
                    "manufacturer_evidence": evidence, "verified_in_this_review": sorted(checked_sources & evidence.keys()),
                    "checklist": [item.model_dump() for item in technical]}
-        file = page.file.as_posix()
-        allowed = design.get("board_review_routes", {}).get(file, {})
-        if allowed:
-            context["authorized_board_checks"] = allowed
+        context["authorized_board_checks"] = allowed
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):
             context["current_power_revision"] = revised
@@ -280,7 +288,8 @@ Do not edit.
                 "pump estimates. Keep checking the circuit independently. PWM accuracy is not a DCM guarantee; "
                 "verify startup, full-scale swing, instantaneous supply spans and ripple on the prototype.")
         if validation := design.get("power_validation"):
-            context["pending_board_validation"] = validation
+            context["pending_board_validation"] = [entry for entry in validation.get("validation_items", [])
+                                                   if entry.get("id") in allowed.values()]
             context["prototype_boundary"] = ("Hardware release is blocked. Keep actual circuit deficiencies or unmet "
                 "task requirements unresolved. Distinguish them from future board qualification tests. "
                 "A TVS test current is not a specified incident surge or the current through each branch.")
@@ -309,7 +318,7 @@ Do not edit.
                 checks = {check.check_id: check for check in response.checks}
                 if len(checks) != len(response.checks) or checks.keys() != {item.id for item in technical}:
                     raise DesignError("逐页审核回执必须逐项且唯一对应检查表")
-                validate_board_dispositions(response.checks, allowed)
+                checks, rejected = resolve_board_dispositions(response.checks, allowed)
             except DesignError as error:
                 if round_number >= max_rounds or isinstance(error, AgentUnavailable):
                     report["error"] = str(error)
@@ -333,8 +342,12 @@ Do not edit.
         for item in technical:
             check = checks[item.id]
             add(page, item, check.verdict, check.finding, **details,
-                **({"validation_id": check.validation_id} if check.validation_id else {}))
-        template_results[group] = (page.file.as_posix(), checks)
+                **({"validation_id": check.validation_id} if check.validation_id else {}),
+                **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
+        if rejected and progress:
+            progress(f"第 {page.number} 页 · {len(rejected)} 项无效实板验证回执保留为未解决，其余检查继续")
+        if not allowed:
+            template_results[group] = (file, checks, rejected)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)
         save()
