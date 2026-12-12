@@ -25,8 +25,7 @@ def cli_approval(payload: dict) -> dict:
 
 
 def main() -> int:
-    # Verified schematic-only exports are reusable across runs and rounds; without a cache every
-    # resumed stage would hit the EasyEDA API again and inherit its outages.
+    # Migration fallback for JSON exports created by older CLI versions.
     os.environ.setdefault("EDA_LCSC_CACHE", str((Path.cwd() / ".local-run" / "lcsc-cache").resolve()))
     parser = argparse.ArgumentParser(prog="eda-agent", description="Design and verify a two-layer KiCad board")
     commands = parser.add_subparsers(dest="command", required=True)

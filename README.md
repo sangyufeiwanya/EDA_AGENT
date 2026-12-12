@@ -18,7 +18,7 @@ uv sync --locked
 uv run --locked eda-agent graph
 ```
 
-运行 EDA 任务需要本机安装 KiCad 10.0.x 或 10.99.x 及其符号库和封装库。若 CLI 未被自动发现，用 `--kicad-cli` 指定本机可执行文件。若库未被自动发现，用 `--library-root` 指定包含 `symbols/` 和 `footprints/` 的目录。导入立创物料时需要访问 EasyEDA 接口，AI 阶段还需要已登录的 Codex CLI 或 Qoder CLI。 [KiCad](https://www.kicad.org/download/)
+运行 EDA 任务需要本机安装 KiCad 10.0.x 或 10.99.x 及其符号库和封装库。若 CLI 未被自动发现，用 `--kicad-cli` 指定本机可执行文件。若库未被自动发现，用 `--library-root` 指定包含 `symbols/` 和 `footprints/` 的目录。本机原生器件库未命中时，导入立创物料需要访问 EasyEDA 接口，AI 阶段还需要已登录的 Codex CLI 或 Qoder CLI。 [KiCad](https://www.kicad.org/download/)
 
 [STM32F103 最小系统板](examples/stm32/README.md) 是用 KiCad 10.99 验证的双层板示例，可直接打开查看并用 KiCad 复查 ERC 和 DRC。它使用通用库，可用于观察 EDA Agent 的立创物料来源拦截。开发任务需要提供工程目录，直接验证已有工程仍可使用 `runs/` 下的默认目录。
 
@@ -80,6 +80,19 @@ backend = "codexcli"
 ```
 
 每个后端可配置 `executable`、`model`、`timeout` 和 `max_retries`。各阶段可覆盖后端、模型、超时和重试次数。
+
+## 跨项目复用立创器件
+
+按完整立创料号（例如 `C8734`）精确查找，不按相近型号替代。先查同一用户的原生 KiCad 库，校验料号、符号关联封装及文件散列。仅画原理图时，也兼容读取以前配置的 `EDA_LCSC_CACHE` 或 CLI 的 `.local-run/lcsc-cache` 中的 JSON；验证通过即迁入新库。两者都未命中或损坏才调用 EasyEDA。项目复制自己的符号、封装及本次需要的模型，使用工程相对库表，不依赖公共库一直在线。完整导出不能由仅含符号/封装的旧记录冒充；供应商明确未提供模型，与封装引用了模型却没拿到文件，分别处理。数据手册、联网选型和 AI 调用不在此离线承诺内。
+
+默认位置：
+- Windows：`%LOCALAPPDATA%\EDA-Agent\kicad-parts`
+- Linux：`${XDG_DATA_HOME:-~/.local/share}/EDA-Agent/kicad-parts`
+- macOS：`~/Library/Application Support/EDA-Agent/kicad-parts`
+
+例如在 PowerShell 中运行 `$env:EDA_KICAD_PARTS_DIR = 'D:\EDA\shared-parts'`，再从同一终端启动 CLI 或 Web 服务。每个料号下的 `schematic` / `full` 文件首个冒号前是当前版本目录名。版本目录中有 `lcsc_Cxxxx.kicad_sym` 和 `lcsc_Cxxxx.pretty`，`source/` 保留原始导出。新版本不会覆盖旧版本。
+
+**手动在 KiCad 中使用**：在符号与封装库管理器中分别添加该版本的符号文件和 `.pretty` 目录，两个昵称均用 `lcsc_Cxxxx`；需要在其他工程中显示公共库的 3D 模型时，选 `full` 版本，并在 KiCad「配置路径」定义 `EDA_AGENT_PARTS` 为上述库根目录。软件不会修改用户全局库表。每个工程的复用、拒绝本机记录或远程导出情况可在 `reports/easyeda2kicad-Cxxxx.log` 核对。
 
 ## Web 界面
 

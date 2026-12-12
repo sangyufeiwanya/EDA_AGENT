@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +23,10 @@ def pin(number: int, name: str, electrical_type: str = "unspecified") -> list:
 
 
 class MaterialTests(unittest.TestCase):
+    def setUp(self):
+        public = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"EDA_KICAD_PARTS_DIR": public}))
+
     def test_boomele_catalog_alias_and_checkpoint_footprint(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
