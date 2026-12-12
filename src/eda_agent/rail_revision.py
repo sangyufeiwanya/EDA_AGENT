@@ -112,6 +112,7 @@ def _template_scope(row, item, issue, task):
     require(1 <= len(item.drawing.placements) <= 96 and len(item.materials) == len({p.lcsc_part for p in item.materials})
             and all(sorted(part.refs) == sorted(p.ref for p in item.drawing.placements if p.part == part.lcsc_part)
                     for part in item.materials), "单页物料与模板位号未一一对应")
+    preflight_options(item)
     return regulator
 
 
@@ -135,6 +136,12 @@ def _active_profile(item):
         from . import negative_lt1931
         return negative_lt1931
     return profile
+
+
+def preflight_options(item):
+    selected = _active_profile(item)
+    if selected is not profile:
+        return selected.preflight(item.drawing)
 
 
 def _parts(state, item, original, refs, regulator):
@@ -297,7 +304,11 @@ shared driver, not paralleled outputs. An old material description of another sh
 current pin assignment. current_companion_part_evidence is the rebuilt project evidence: it separates
 manufacturer limits from actual terminal-by-terminal usages. Old prose is only the question being
 rechecked, not the active material spec. Review exact
-component ratings, independent uncertainty and expected margins; reject real topology, DC, current,
+component ratings, independent uncertainty and expected margins. The native inductor_catalog_screen
+compares the exact part's published Isat and temperature-rise Irms separately with conservative
+selection inputs; even a passing screen is not a measured startup waveform nor a guaranteed
+fault tolerance. Do not equate the switch limit with a measured winding RMS or assume equal
+current sharing at restart. Retain actual electrical bench requirements. Reject real topology, DC, current,
 source or reference deficiencies. Reject invalid manufacturer citations. control_and_startup is the
 schematic review: state whether the actual circuit and provisional scope are defensible, and mark
 unresolved if any schematic evidence or margin is missing. Use startup_board_validation to list all
@@ -331,11 +342,12 @@ def _refresh_context(candidate, item, issue, audit, plan):
     design = candidate["schematic_design"]
     record = candidate["block_records"][item.block]
     source = deepcopy(next(iter(design["power_revision"].values())))
-    updated = {"block": item.block, "lcsc_part": profile.NEW, "calculation": audit["calculation"],
+    selected = _active_profile(item)
+    updated = {"block": item.block, "lcsc_part": selected.NEW, "calculation": audit["calculation"],
                "review": audit["review"], "audit": audit["report"], "release_status": "blocked"}
     source["prototype_review"]["branches"][issue["ref"]] = updated
     source["prototype_review"]["references"].pop(profile.OLD, None)
-    source["prototype_review"]["references"][profile.NEW] = profile.TI
+    source["prototype_review"]["references"][selected.NEW] = profile.TI if selected is profile else selected.SOURCE
     budget = source["schematic_budget"]
     _current_load_group(budget, issue, audit, item)
     assumptions = budget["assumptions"]

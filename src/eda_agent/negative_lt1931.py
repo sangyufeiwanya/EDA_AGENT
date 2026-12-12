@@ -6,6 +6,7 @@ from math import ceil, floor, pi
 from . import erc_reconcile, sexp
 from .board import load_netlist_xml
 from .materials import LCSC_FIELD, properties
+from .power_component_margin import InductorRating, screen_inductor
 from .regulated_rail import OLD, OUTPUT, SHARED, _connections, _one, require
 from .schematic_drawing import symbol_pins
 
@@ -13,12 +14,19 @@ from .schematic_drawing import symbol_pins
 PROFILE = "lt1931-4v"
 ADI = "https://www.analog.com/media/en/technical-documentation/data-sheets/1931fa.pdf"
 ON = "https://www.onsemi.com/pdf/datasheet/mbr0520lt1-d.pdf"
-NEW, DIODE, COIL, BULK = "C459870", "C23848", "C780213", "C424136"
+NEW, DIODE, COIL, BULK = "C459870", "C23848", "C29758642", "C424136"
+COILS = {
+    "C780213": InductorRating("SRN6045-220M", "https://www.bourns.com/docs/product-datasheets/srn6045.pdf#page=1",
+                              1.9, 30, 1.5, 40),
+    COIL: InductorRating("SRN8040HA-220M", "https://www.bourns.com/docs/Product-Datasheets/SRN8040HA.pdf#page=1",
+                        3.3, 30, 2.2, 40),
+}
+SOURCE = ADI
 R1, R2, CFF, RSS, CSS = "C95204", "C513565", "C85979", "C114661", "C31658"
 CIN, COUPLING = "C162515", "C559769"
 PIN_NAMES = ("SW", "GND", "NFB", "~{SHDN}", "VIN")
 MODELS = {
-    NEW: "LT1931ES5#TRPBF", DIODE: "MBR0520LT1G", COIL: "SRN6045-220M", BULK: "GRM32ER71E226ME15L",
+    NEW: "LT1931ES5#TRPBF", DIODE: "MBR0520LT1G", COIL: COILS[COIL].mpn, BULK: "GRM32ER71E226ME15L",
     R1: "RT0603BRD0710KL", R2: "RT0603BRD074K7L", CFF: "GRM1885C1H471JA01D",
     RSS: "RC0603FR-0715KL", CSS: "CL10B683KB8NNNC",
     CIN: "GRM32ER72A475KE14L", COUPLING: "CC0603KRX7R9BB105",
@@ -51,6 +59,24 @@ def _original(before, regulator):
     return pins, fly, cap, output
 
 
+def preflight(drawing):
+    """Check selected models before sourcing, rendering, or sending a request to the reviewer."""
+    placements = [p for p in drawing.placements if p.ref.startswith("L")]
+    require(len(placements) == 2 and all(p.part in COILS for p in placements),
+            "LT1931 两只独立电感必须有可追溯的原厂额定证据")
+    return {p.ref: coil_margin(p.part) for p in placements}
+
+
+def coil_margin(code):
+    # ADI 1931fa p.2: LT1931 switch limit max 2 A (not 2.5 A LT1931A).
+    # p.5 suggests splitting for nominal selection; do not assume an equal share in startup.
+    # 2 A is a conservative catalog peak screen for each winding, not a measured fault bound.
+    # Re-use 2 A as a deliberately conservative RMS rating screen; no extra RMS derating
+    # is claimed, and startup RMS, core loss, transient overshoot and heat must be measured.
+    return screen_inductor(COILS[code], peak_a=2.0, rms_a=2.0, max_drop_pct=30.0,
+                           margin_fraction=0.10)
+
+
 def _inventory(refs, regulator):
     expected = Counter([NEW, DIODE, COIL, COIL, BULK, R1, R2, CFF, RSS, CSS, CIN, COUPLING])
     require(refs.get(regulator) == NEW and Counter(refs.values()) == expected,
@@ -59,6 +85,7 @@ def _inventory(refs, regulator):
 
 def compare(before, after, regulator):
     """The caller must verify any independent reference revision *before* supplying the baseline."""
+    preflight(after)
     prior, fly, cap, output = _original(before, regulator)
     pins = _connections(after)
     replaced = {regulator, cap, output}
@@ -210,7 +237,7 @@ def envelope():
     return {
         "profile": PROFILE, "source": ADI, "scope": "20–30 °C 样机原理图筛查；非实测、非保证值、禁止直接放行",
         "references": {"LT1931 pp.2–9, Figs.1,7,9": ADI, "MBR0520LT1G pp.2,4": ON,
-                       "SRN6045-220M": "https://www.lcsc.com/product-detail/C780213.html"},
+                       COILS[COIL].mpn: COILS[COIL].source},
         "vin_v": [vin_lo, vin_hi], "r_fb_out_ohm": r1, "r_fb_gnd_ohm": r2,
         "nominal_v": -nominal, "magnitude_v": [lo, hi], "tia_v": 50e-6 * 68000 * 1.001,
         "required_magnitude_v": target, "swing_margin_v": lo - target,
@@ -224,8 +251,10 @@ def envelope():
                        "60% 为整级效率假设；80 mA 是稳态校核点，不是启动限流值。",
         "startup": "图 9 的 350 mA、1.6 ms 仅为 -5 V 示例波形，不适用于本板峰值担保。"
                    "15 kΩ/68 nF 按图 7，未装 D2，按 p.8 软停，须测断电及快速再上电。",
-        "ratings": "两只独立 22 µH，目录额定 1.5 A、饱和 1.9 A；MBR0520LT1G 20 V、平均 0.5 A。"
-                   "LT1931 开关绝对上限 36 V；最坏限流可达 2 A，不能据标称负载声称故障安全。",
+        "inductor_catalog_screen": coil_margin(COIL),
+        "ratings": "两只独立 22 µH 铁氧体电感，Irms 2.2 A 对应温升 40 °C，Isat 3.3 A 对应感量下降 30%；"
+                   "这些是样机目录筛查数据，不是全温强制下限。MBR0520LT1G 20 V、平均 0.5 A。"
+                   "LT1931 开关绝对上限 36 V；2 A 限流表值仅用于选型筛查，不能据此声称故障安全。",
         "bench_acceptance": "68 kΩ 跨阻前端负轨幅值至少 3.71 V；正负电源瞬时跨度不超过 10 V。",
         "requires_validation": ["测 +5V 启动浪涌、反复断电残压、失电时序和上下游限流",
                                 "测全负载跨阻摆幅、开关跨轨峰值、参考稳定性以及 ADC 噪声",

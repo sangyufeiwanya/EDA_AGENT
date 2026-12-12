@@ -184,14 +184,15 @@ def _scope(state, item, task):
     power_budget.calculate(item, plan)
     power_boundary.check_scope(task, item.schematic_assumptions)
     if branch := item.regulated_branch:
-        from .rail_revision import RailRevision
-        RailRevision.model_validate(branch.model_dump(mode="json"))
+        from .rail_revision import RailRevision, preflight_options
+        regulated = RailRevision.model_validate(branch.model_dump(mode="json"))
         _require(item.schematic_assumptions and item.schematic_assumptions.prototype and branch.prototype_only
                  and branch.finding_sha256 == item.finding_sha256
                  and branch.block in blocks and branch.block not in item.owners
                  and records[branch.block]["drawing_digest"] == branch.drawing_digest
                  and drawing_digest(branch.drawing) == branch.candidate_digest,
                  "联合修订仅允许原样机暂停点中身份、范围和内容绑定完整的下游支路")
+        preflight_options(regulated)
     return plan, source, load, issue
 
 
