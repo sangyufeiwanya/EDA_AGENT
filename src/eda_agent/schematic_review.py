@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 from importlib.resources import files
 from typing import Callable, Literal
@@ -33,14 +34,58 @@ class CheckResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     check_id: str
-    verdict: Literal["pass", "not_applicable", "unresolved"]
+    verdict: Literal["pass", "not_applicable", "unresolved", "board_validation_pending"]
     finding: str = Field(min_length=1)
+    validation_id: str | None = None
 
 
 class PageReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     checks: list[CheckResult]
+
+
+def validate_board_dispositions(checks, allowed):
+    """No reviewer can create its own exception or convert an electrical failure to a bench item."""
+    reported = set()
+    for check in checks:
+        if check.verdict == "board_validation_pending":
+            if allowed.get(check.check_id) != check.validation_id or not check.validation_id or check.validation_id in reported:
+                raise DesignError("待实板验证只能使用本页已绑定的审核项和唯一验证编号")
+            reported.add(check.validation_id)
+        elif check.validation_id is not None:
+            raise DesignError("仅待实板验证的结论可以填写验证编号")
+
+
+def observed_common_return(context):
+    """Report a verified terminal assignment rather than trusting a stale passive-use example."""
+    usage = context.get("project_usage", {})
+    if len(usage) != 1:
+        return None
+    ref, row = next(iter(usage.items()))
+    if not re.fullmatch(r"J[1-9][0-9]*", ref) or row.get("no_connects"):
+        return None
+    part = context.get("library_pins", {}).get(row["lcsc_part"], {})
+    numbers = {pin["number"] for pin in part.get("pins", []) if pin["type"] == "passive"}
+    pins = row["pins"]
+    if len(pins) < 4 or len(numbers) != len(part.get("pins", [])) or numbers != set(pins):
+        return None
+    returns = [pin for pin, net in pins.items() if net == "GND"]
+    signals = {}
+    for pin, net in pins.items():
+        if net == "GND":
+            continue
+        channel = re.fullmatch(r"SIG([1-9][0-9]*)", net)
+        if not channel or int(channel[1]) in signals:
+            return None
+        signals[int(channel[1])] = pin
+    if not returns or len(signals) < 2 or sorted(signals) != list(range(1, len(signals) + 1)):
+        return None
+    return {"physical_ref": row["physical_ref"], "lcsc_part": row["lcsc_part"],
+            "total_contacts": len(pins), "signal_channel_to_contact": signals,
+            "shared_return_contacts": sorted(returns, key=lambda p: (len(p), p)),
+            "return_net": "GND", "dedicated_return_per_channel": False,
+            "qualification": "Verify return impedance, crosstalk and error at minimum input on the assembled board."}
 
 
 def load_checklist() -> list[ChecklistItem]:
@@ -65,7 +110,7 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
         if drawings and isinstance(backend, QoderCLI) and not backend.model:
             backend = replace(backend, model=QODER_FAST_MODEL)
     count_per_page = len(checklist) if backend else 1
-    counts = dict.fromkeys(("pass", "not_applicable", "unresolved", "error"), 0)
+    counts = dict.fromkeys(("pass", "not_applicable", "unresolved", "error", "board_validation_pending"), 0)
     report = {"agent_backend": backend.name if backend else None, "agent_model": backend.model if backend else None,
               "pages": len(snapshot.pages), "checks_per_page": count_per_page,
               "total": len(snapshot.pages) * count_per_page, "completed": 0, "counts": counts, "results": []}
@@ -155,8 +200,19 @@ the source of scope. Follow any reviewed pin_contract in library_pins over old n
 project_usage is a record of verified physical connections for this page and ref only. It is not a
 manufacturer rating or proof of suitability. Independently check the wiring and application limits.
 Never infer this page's circuit from a different usage example in a reused part's ratings or references.
+A historical application example naming another sheet, function, or reference is not an intrinsic part rating
+or current page assignment. For current wire evidence use project_usage, verified library pin/pad numbers,
+and the actual drawing. Continue to report genuine intrinsic rating, ordering-code, manufacturer pin function,
+or current connectivity conflicts. If only the historic assignment text is stale, explicitly identify it as
+documentation, do not request rewiring for it.
 Use the manufacturer's table to review the actual physical endpoints. Design decisions supply engineering assumptions and need supporting evidence. Review
-the actual circuit and whether this sheet fulfills its role in the provided inter-sheet interface. Open each unique manufacturer_evidence
+the actual circuit and whether this sheet fulfills its role in the provided inter-sheet interface.
+When observed_connector_contract is present, compare its actual signal and return contacts directly with
+the user's required channel count and any explicit return architecture. If only a generated plan note
+assumed separate returns, but the task accepts a common return and the actual wiring and measurement
+design permit it, report the superseded assumption and measured-validation needs as documentation, not an
+instruction to rewire. Do not call independent return contacts present when the contract says common GND.
+If the brief requires independent returns or the common return is electrically inadequate, remain unresolved. Open each unique manufacturer_evidence
 URL once unless listed in verified_in_this_review. Confirm the relevant ratings, pin mapping and package facts.
 If part codes share a manufacturer's series document, check the exact part or ordering code for each one in
 that document. The page reference lists describe separate physical packages across template instances.
@@ -167,6 +223,11 @@ for out-of-scope changes. Report visual defects using concrete overlapping posit
 changes as advisory, and assess rendered overlap using the workflow's subsequent visual verification.
 Assess actual electrical power connectivity here. Leave predictions about KiCad ERC annotations to the ERC stage.
 Return one concrete result per checklist item, and use not_applicable only if the check genuinely does not apply.
+A "board_validation_pending" verdict is only available for a check and exact validation_id explicitly listed
+in this page's authorized_board_checks. Use it if the sole outstanding issue is that linked board test from
+the already accepted schematic. Include what remains to measure and do not call it a pass. If this check also
+has an actual wiring, margin, design or explicit task deficiency, use unresolved and give the real defect.
+For other verdicts omit validation_id.
 On retry, use validation_findings and previous_review to fix the current page's review response. Keep valid
 findings and return one concise, complete checklist. Skip research already recorded in previous_review.
 Do not edit.
@@ -181,6 +242,8 @@ Do not edit.
         group = templates.get(page.file.as_posix(), page.file.as_posix())
         if group in template_results:
             prior, checks = template_results[group]
+            if any(check.validation_id for check in checks.values()):
+                raise DesignError("不能把原图页的实板验证绑定复制到其他图页")
             for item in technical:
                 check = checks[item.id]
                 add(page, item, check.verdict, check.finding, template_page=prior)
@@ -201,6 +264,9 @@ Do not edit.
                    "manufacturer_evidence": evidence, "verified_in_this_review": sorted(checked_sources & evidence.keys()),
                    "checklist": [item.model_dump() for item in technical]}
         file = page.file.as_posix()
+        allowed = design.get("board_review_routes", {}).get(file, {})
+        if allowed:
+            context["authorized_board_checks"] = allowed
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):
             context["current_power_revision"] = revised
@@ -225,6 +291,9 @@ Do not edit.
             if evidence:
                 accepted = CompactDrawing.model_validate({k: compact[k] for k in CompactDrawing.model_fields if k in compact})
                 scope_drawn_parts(context, "manufacturer_evidence", accepted, originals=material_evidence)
+                if connection := observed_common_return(context):
+                    context["observed_connector_contract"] = connection
+                    report.setdefault("observed_connector_contracts", {})[file] = connection
         else:
             context["schematic"] = drawing.source
         if (original := source_sheets.get(file)) and original != drawing.source:
@@ -240,6 +309,7 @@ Do not edit.
                 checks = {check.check_id: check for check in response.checks}
                 if len(checks) != len(response.checks) or checks.keys() != {item.id for item in technical}:
                     raise DesignError("逐页审核回执必须逐项且唯一对应检查表")
+                validate_board_dispositions(response.checks, allowed)
             except DesignError as error:
                 if round_number >= max_rounds or isinstance(error, AgentUnavailable):
                     report["error"] = str(error)
@@ -262,7 +332,8 @@ Do not edit.
                        response=response_file.relative_to(project.output).as_posix())
         for item in technical:
             check = checks[item.id]
-            add(page, item, check.verdict, check.finding, **details)
+            add(page, item, check.verdict, check.finding, **details,
+                **({"validation_id": check.validation_id} if check.validation_id else {}))
         template_results[group] = (page.file.as_posix(), checks)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)

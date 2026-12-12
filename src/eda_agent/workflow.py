@@ -1186,6 +1186,26 @@ def _erc_metadata(state: State, stage: str) -> dict:
     return update
 
 
+def _verified_board_review_routes(state, design):
+    """Derive narrow review routing from the accepted, already seal-verified source page."""
+    validation = design.get("power_validation", {})
+    if not state["inputs"].schematic_only or validation.get("release_status") != "blocked":
+        return {}
+    carried = validation.get("unqualified_prior_findings", [])
+    items = validation.get("validation_items", [])
+    if (len(carried) != 1 or carried[0].get("id") != "pending" or carried[0].get("verdict") != "unresolved"
+            or carried[0].get("pending_validation") != "pulse_coordination"
+            or sum(x.get("id") == "pulse_coordination" for x in items) != 1 or not validation.get("audit")):
+        return {}
+    sources = []
+    for key, record in state.get("block_records", {}).items():
+        seal = record.get("design_revision", {})
+        if (seal.get("status") == "reviewed" and seal.get("audit") == validation["audit"]
+                and seal.get("finding", {}).get("block") == key and len(record.get("sheets", [])) == 1):
+            sources.extend(record["sheets"])
+    return {sources[0]: {"support_circuits": "pulse_coordination"}} if len(sources) == 1 else {}
+
+
 def _review_current_schematic(state: State) -> dict:
     inputs, artifacts = state["inputs"], {**state["artifacts"], "schematic_review": REVIEW_REPORT}
     previous = state.get("schematic_design", {})
@@ -1202,7 +1222,8 @@ def _review_current_schematic(state: State) -> dict:
     attempt = state.get("review_attempt", 0) + 1
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
-        design={**design, "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
+        design={**design, "board_review_routes": _verified_board_review_routes(state, design),
+                "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
                 "material_usage": material_usage.by_sheet(state["block_records"], plan) if plan else {}},
         source_sheets=state.get("source_sheets", {}),
         materials=state["materials"],
@@ -1238,6 +1259,17 @@ def _review_current_schematic(state: State) -> dict:
             repairs = [(item.get("file", ""), finding, item["check_id"] in {"component_sources", "component_values"})
                        for item, finding in zip(blockers, findings, strict=True) if not item.get("template_page")]
             reason = f"逐页审核发现 {len(blockers)} 项问题，见 {REVIEW_REPORT}"
+            records = state["block_records"]
+            sealed = design_revision.locked(state)
+            for key, rec in records.items():
+                if seal := rec.get("rail_revision"):
+                    sealed.add(key)
+                    sealed.update(seal.get("owner_evidence", {}))
+            sealed_files = {file for key in sealed for file in records.get(key, {}).get("sheets", [])}
+            protected = [finding for file, finding, _ in repairs if file in sealed_files]
+            if protected:
+                return {**result, **design_revision.hold(
+                    "review_schematic", "受保护页的原理图问题须走联合复核，不进入单页重绘：" + "；".join(protected))}
             updated = repair_saved_blocks(state, "review_schematic", reason, repairs,
                                           pin_drawings=drawings if wrong else None)
             if wrong:
