@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import assembly, feedback, pin_contracts, sexp, sourcing, strap_repair
+from . import assembly, feedback, pin_contracts, sexp, sourcing, spi_clock, strap_repair
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
 from .board import load_netlist_xml, SchematicNetlist, read_netlist, verify_board_netlist, verify_source_connectivity, write_board
@@ -280,7 +280,7 @@ def edit_repair_fallback(state: State, updates: dict, reason: str, findings: lis
 def unverified_artifacts(artifacts: dict) -> dict:
     return {key: value for key, value in artifacts.items()
             if key not in {"erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews",
-                           "visual_review", "board", "drc_report", "net_partition", "feedback_review"}}
+                           "visual_review", "board", "drc_report", "net_partition", "feedback_review", "spi_clock_review"}}
 
 
 def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
@@ -567,7 +567,7 @@ def draw_function_block(state: State) -> dict:
     project, materials = state["schematic_project"], state["materials"]
     design = pin_contracts.reviewed_design(state["schematic_design"], materials)
     previous_reply = None
-    guard = record.get("feedback_guard", {})
+    guard = record.get("feedback_guard") or record.get("spi_clock_guard", {})
     strap = record.pop("pending_strap_repair", None)
     if previous := guard.get("response") or record.get("drawing_response"):
         try:
@@ -614,7 +614,7 @@ def draw_function_block(state: State) -> dict:
         if reply.drawing is not None and not strap:
             record["drawing_response"] = attempt
         if guard and (reply.interface_issue or reply.missing_materials):
-            raise DesignError("档位修复仅调整已核实的现有电阻支路，不改共享接口或物料。")
+            raise DesignError("仅可修复已指定的物理端点，不改共享接口或物料。")
         if reply.interface_issue:
             return {**updates, **request_interface_repair(state, block.id, record, reply.interface_issue)}
         if reply.missing_materials:
@@ -649,6 +649,7 @@ def draw_function_block(state: State) -> dict:
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
             raise DesignError("；".join(findings))
         strap_repair.validate_retained_profile(record, block, reply.drawing, materials)
+        spi_clock.validate_guard(record, reply.drawing)
         feedback.validate_drawing(record, reply.drawing, materials)
         validate_placement_constraints(record, reply.drawing)
         for net, ref, pin in record.get("redraw_ports", []):
@@ -706,6 +707,7 @@ def draw_function_block(state: State) -> dict:
     record.pop("redraw_ports", None)
     record.pop("pin_repair_parts", None)
     record.pop("feedback_guard", None)
+    record.pop("spi_clock_guard", None)
     record.pop("drawing_reuse", None)
     record.update(status="saved", sheets=list(references), references=references, renderer_revision=RENDERER_REVISION,
                   drawing_digest=drawing_digest(reply.drawing),
@@ -1031,7 +1033,8 @@ def _template_repairs(state: State, stage: str) -> dict:
     drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"])
     repairs = saved_ads8588s_findings(plan, state["block_records"], drawings, state["materials"])
     issues, guards = feedback.saved_findings(plan, state["block_records"], drawings, state["materials"])
-    if not repairs and not issues:
+    clock = spi_clock.saved_contract(plan, state["block_records"], drawings, state["materials"])
+    if not repairs and not issues and not clock:
         return {}
     reasons = []
     if repairs:
@@ -1041,6 +1044,16 @@ def _template_repairs(state: State, stage: str) -> dict:
         repairs.extend(issues)
         state = {**state, "block_records": {key: {**row, "feedback_guard": guards[key]} if key in guards else row
                                            for key, row in state["block_records"].items()}}
+    if "blocked" in clock and not repairs:
+        return {"status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                "failed_stage": stage, "reason": clock["blocked"]}
+    if "repair" in clock:
+        reasons.append("SPI2 接收端缺少共享时钟输入")
+        key = clock["block"]
+        row = {**state["block_records"][key], "spi_clock_guard": clock["guard"]}
+        state = {**state, "block_records": {**state["block_records"], key: row}}
+        repairs.append(clock["repair"])
+        issues.append(clock["repair"])
     reason = "；".join(reasons)
     if inputs.review_progress:
         inputs.review_progress(reason + "；只将受影响的功能块送回绘图。")
@@ -1219,6 +1232,15 @@ def verify_schematic(state: State) -> dict:
         updated = repair_saved_blocks(state, "verify_schematic", reason, findings)
         return {**result, **edit_repair_fallback(state, updated, reason, [f[1] for f in findings],
                                                  stage="verify_schematic")}
+    if "block_plan" in state and (clock := spi_clock.export_report(state, netlist)):
+        report = "reports/spi-clock.json"
+        (inputs.output / report).write_text(json.dumps(clock, ensure_ascii=False, indent=2), encoding="utf-8")
+        artifacts["spi_clock_review"] = report
+        if not clock["receivers"]:
+            return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                    "failed_stage": "verify_schematic", "reason": f"导出网表 SPI2 接收端缺少共享时钟输入，见 {report}"}
+        if inputs.review_progress:
+            inputs.review_progress(clock["advisory"])
     if "block_plan" in state and (audit := feedback.export_report(state, netlist)):
         report = "reports/feedback-review.json"
         (inputs.output / report).write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
