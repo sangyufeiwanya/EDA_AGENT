@@ -6,6 +6,7 @@ import re
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 from uuid import uuid4
 
 from sexpdata import ExpectClosingBracket, ExpectNothing
@@ -73,7 +74,21 @@ def publish(root: Path, code: str, full: bool, source: tuple[bytes, bytes], part
         staging.rename(directory / revision)
         pointer = Path(tmp) / "pointer"
         pointer.write_text(revision + ":" + digest(manifest), encoding="ascii")
-        pointer.replace(directory / ("full" if full else "schematic"))
+        _publish_pointer(pointer, directory / ("full" if full else "schematic"))
+
+
+def _publish_pointer(pointer: Path, target: Path) -> None:
+    # On Windows a racing reader or filter briefly prevents ReplaceFile.
+    # Keep both immutable revisions and retry only known sharing/access errors.
+    # Never delete the current pointer or fall back to a partial overwrite.
+    for delay in (0.01, 0.04, 0.10, 0.25, None):
+        try:
+            pointer.replace(target)
+            return
+        except PermissionError as error:
+            if delay is None or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            sleep(delay)
 
 
 _INVALID_SNAPSHOT = (OSError, ValueError, KeyError, IndexError, TypeError, AssertionError,

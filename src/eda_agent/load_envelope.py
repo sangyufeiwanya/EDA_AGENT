@@ -201,7 +201,7 @@ def pdf_witness(part, resolver):
         if match := _extract(pages, texts):
             number, excerpt, method = match
             return {"source_pdf": linked, "pdf_sha256": sha256(data).hexdigest(),
-                    "pdf_page": number, "excerpt": excerpt, "method": method}
+                    "pdf_page": number, "excerpt": excerpt, "method": method, "output_capacitor_limits": output_esr_limit(texts)}
         if original_publisher(texts, part.datasheet_url):
             direct = _download(part.datasheet_url)
             new_pages = _pages(direct)
@@ -211,7 +211,91 @@ def pdf_witness(part, resolver):
                 number, excerpt, method = match
                 return {"source_pdf": part.datasheet_url, "pdf_sha256": sha256(direct).hexdigest(),
                         "pdf_page": number, "excerpt": excerpt, "method": method,
-                        "sku_linked_pdf": linked, "sku_linked_sha256": sha256(data).hexdigest()}
+                        "sku_linked_pdf": linked, "sku_linked_sha256": sha256(data).hexdigest(), "output_capacitor_limits": output_esr_limit(new_texts)}
     except (OSError, ValueError, PdfReadError, DependencyError, NotImplementedError) as error:
         raise DesignError(f"同料号原厂 PDF 无法读取：{type(error).__name__}") from error
     raise NoAffirmativeEvidence("同料号原厂 PDF 未找到可复核的连续零负载肯定条款或推荐范围")
+
+
+def output_esr_limit(pages):
+    """Only explicit max ESR in an output-capacitor stability range."""
+    values = []
+    for index, page in enumerate(pages, 1):
+        text = " ".join(page.casefold().split())
+        for match in re.finditer(
+                r"(?:output stability|capacitor c\s*out|output capacit(?:or|ance)).{0,115}?"
+                r"(?:equivalent series resistance|esr).{0,70}?limits?\s+of\s+"
+                r"\d+(?:\.\d+)?\s*m?\s*(?P<unit>ω|Ω|ohms?|/c[0-9a-f]{4})"
+                r"(?:\s*\([^)]{1,12}\))?\s*(?:to|–|—)\s*(?P<max>\d+(?:\.\d+)?)"
+                r"\s*(?P<m>m)?\s*(?P=unit)\s+(?:is\s+)?required", text):
+            upper = float(match["max"]) * (0.001 if match["m"] else 1)
+            values.append((upper, index))
+    if len({v for v, _ in values}) == 1:
+        value, page = values[0]
+        return {"max_esr_ohm": value, "pdf_page": page}
+    return None
+
+
+def _cap_esr(ratings):
+    # Capture only an explicit ESR number in the proposed evidence; a typical
+    # number above the limit does not prove suitability either. Absence or a
+    # lower value is not a claim of worst-case stability.
+    text = " ".join(ratings.casefold().split())
+    matches = re.findall(r"\besr(?:\s+(?:max(?:imum)?|typ(?:ical)?))?\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*(m)?\s*(?:ω|Ω|ohms?)",
+                         text)
+    return float(matches[0][0]) * (0.001 if matches[0][1] else 1) if len(matches) == 1 else None
+
+
+def explicit_cap_conflicts(placements, nets, source_parts, checked, known_parts):
+    from collections import defaultdict
+    from .materials import properties
+
+    connections = defaultdict(list)
+    for net, endpoints in enumerate(nets):
+        for ref, pin in endpoints:
+            connections[ref, str(pin)].append(net)
+
+    def role_nets(ref, part, names):
+        numbers = [str(row["number"]) for row in symbol_pins(part) if re.sub(
+            r"\d+$", "", re.sub(r"[^A-Z0-9]", "", str(row["name"]).upper())) in names]
+        hits = [connections[ref, n] for n in numbers]
+        return {rows[0] for rows in hits} if hits and all(len(rows) == 1 for rows in hits) else set()
+
+    for ref, code in placements.items():
+        proof = checked.get(code, {}).get("source_witness", {})
+        cap_window = proof.get("output_capacitor_limits")
+        part = known_parts.get(code)
+        if not cap_window or not part:
+            continue
+        ground = role_nets(ref, part, {"GND", "GROUND", "VSS"})
+        output = role_nets(ref, part, {"OUT", "VOUT", "OUTPUT"})
+        if len(output) != 1 or len(ground) != 1 or output == ground:
+            continue
+        capacitors = []
+        for other_ref, other_code in placements.items():
+            other = known_parts.get(other_code)
+            if not other or properties(other.symbol).get("Reference") != "C":
+                continue
+            pins = {str(p["number"]) for p in symbol_pins(other) if p["style"] <= 1}
+            hits = [connections[other_ref, pin] for pin in pins]
+            if len(hits) == 2 and all(len(h) == 1 for h in hits) and {h[0] for h in hits} == output | ground:
+                capacitors.append((other_ref, other_code))
+        # Do not infer equivalent network ESR where there is more than one
+        # direct parallel branch. Leave other topologies to page review.
+        if len(capacitors) != 1:
+            continue
+        cap, cap_code = capacitors[0]
+        observed = _cap_esr(source_parts.get(cap_code, {}).get("ratings", ""))
+        upper = cap_window["max_esr_ohm"]
+        if observed is not None and observed > upper:
+            yield f"{ref} {code} 的直接输出电容 {cap} {cap_code} 标注 ESR {observed:g} Ω，不能保证不超过原厂 {upper:g} Ω 上限（PDF 第 {cap_window['pdf_page']} 页）。须验证安全窗口内的支持器件，不要只增加电容量或改文字。"
+
+
+def exported_cap_conflicts(xml, owners, scopes, source_parts, materials):
+    nets = [[(node.get("ref", ""), node.get("pin", "")) for node in entry.findall("node")
+             if "no_connect" not in node.get("pintype", "").split("+")]
+            for entry in xml.findall("./nets/net")]
+    for page, checked in scopes.items():
+        physical = {node.get("ref"): node.findtext("./fields/field[@name='LCSC Part']")
+                    for node in xml.findall("./components/comp") if owners.get(node.get("ref")) == page}
+        yield from explicit_cap_conflicts(physical, nets, source_parts, checked, materials.parts)

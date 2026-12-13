@@ -21,6 +21,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -1056,10 +1057,34 @@ class EDARequestHandler(BaseHTTPRequestHandler):
             raise DesignError("页面令牌无效，请刷新页面")
 
     def _read_json(self) -> Any:
-        self._require_token()
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as error:
+            raise DesignError("请求体长度无效") from error
         if length <= 0 or length > MAX_BODY:
             raise DesignError("请求体为空或过大")
+        if not self._authorized():
+            # A valid-sized POST rejected with unread body bytes can be reset
+            # on Windows before the client receives the error. Drain only
+            # bounded bytes and time; never parse an unauthorized body.
+            old_timeout = self.connection.gettimeout()
+            try:
+                deadline = monotonic() + 1.0
+                left = length
+                while left:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    self.connection.settimeout(remaining)
+                    data = self.rfile.read1(min(left, 64 * 1024))
+                    if not data:
+                        break
+                    left -= len(data)
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(old_timeout)
+            self._require_token()
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))

@@ -232,8 +232,11 @@ Never infer this page's circuit from a different usage example in a reused part'
 A historical application example naming another sheet, function, or reference is not an intrinsic part rating
 or current page assignment. For current wire evidence use project_usage, verified library pin/pad numbers,
 and the actual drawing. Continue to report genuine intrinsic rating, ordering-code, manufacturer pin function,
-or current connectivity conflicts. If only the historic assignment text is stale, explicitly identify it as
-documentation, do not request rewiring for it.
+or current connectivity conflicts. If only internal plan/drawing-scope commentary was superseded, identify
+it as documentation and do not block the electrical checklist or source a part from the stale example.
+A misleading part number printed on the currently released drawing or BOM is still a documentation release issue;
+distinguish it from commentary and cite the exact visible field before marking unresolved. Never ask for a
+physical change only to bring verified circuitry into line with superseded planning text.
 Use the manufacturer's table to review the actual physical endpoints. Design decisions supply engineering assumptions and need supporting evidence. Review
 the actual circuit and whether this sheet fulfills its role in the provided inter-sheet interface.
 When observed_connector_contract is present, compare its actual signal and return contacts directly with

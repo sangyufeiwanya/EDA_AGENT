@@ -365,6 +365,10 @@ continuous minimum external load, recommended input limits and the paragraph/pag
 A typical test point or quiescent current is not a continuous guarantee. The workflow independently opens the manufacturer's PDF linked for the exact LCSC code. Prefer an explicit zero-load statement or a Recommended Operating Conditions table listing 0 mA as the minimum. If a previous document failed, do not repeat its SKU and URL; cite an actual newer PDF from the same publisher or propose another independently documented type. Multiple verified alternatives are allowed; use brief source_locator values (section, page and key phrase only). If the provisional regulator
 can't meet the envelope, choose an unpinned alternative with verified specifications. Do not add a
 fictional fixed resistor or demand user approval for a value the user did not specify.
+For each regulator's output capacitor, use its exact datasheet's effective capacitance and any
+explicit ESR interval, then independently check the proposed cap's tolerance, bias and documented ESR.
+Do not infer compatibility from a regulator family name or capacitance alone; if no candidate supports
+the range, select a compatible unpinned regulator and its support parts as a pair.
 For an LDO, select from the exact device specifications for the actual idle-to-maximum load, not
 just rated current or dropout. If idle load is unspecified and can approach zero, prefer an exact
 fixed-output device whose data sheet supports that condition with the specified capacitors.

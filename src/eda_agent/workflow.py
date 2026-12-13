@@ -742,6 +742,8 @@ def draw_function_block(state: State) -> dict:
                    "material_accessories": record.get("material_accessories", []),
                    "material_substitutions": record.get("material_substitutions", []),
                    "material_confirmations": record.get("material_confirmations", [])}
+        if operating := record.get("ldo_operating_evidence"):
+            context["ldo_operating_evidence"] = operating
         material_usage.project_context(context, "part_evidence", record.get("material_usages"))
         if guard and guard["finding"] not in context["findings"]:
             context["findings"] = [guard["finding"], *context["findings"]]
@@ -796,7 +798,22 @@ def draw_function_block(state: State) -> dict:
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
         if load_envelope.needed(inputs.task, block):
-            placed = {p.part for p in reply.drawing.placements}
+            placements = {p.ref: p.part for p in reply.drawing.placements}
+            if issues := list(load_envelope.explicit_cap_conflicts(placements, [n.pins for n in reply.drawing.nets],
+                    design["materials"], record.get("ldo_operating_evidence", {}), materials.parts)):
+                repeated = record.get("ldo_output_conflicts") == issues
+                record["ldo_output_conflicts"] = issues
+                if repeated and not record.get("ldo_output_sourcing_requested") and (
+                        block_rounds(record, "materials") < state["max_schematic_rounds"]):
+                    # The same actual part/endpoint conflict survived redraw.
+                    # Ask for capability evidence, not a fabricated exact MPN.
+                    record["ldo_output_sourcing_requested"] = True
+                    record["requested"] = [*issues, "这是器件电气条件，不是用户指定物料；请核实可用输出电容规格。"]
+                    record["awaiting_drawing_materials"] = True
+                    return {**updates, **save_block(state, block.id, record, action="materials")}
+                raise DesignError("稳压器支持器件校核不通过：" + "；".join(issues))
+            record.pop("ldo_output_conflicts", None)
+            placed = set(placements.values())
             validated = record.get("ldo_operating_evidence", {})
             placed_regulators = {code for code in placed if load_envelope.regulator_like(
                 materials.parts[code], PartEvidence.model_validate(design["materials"][code]))}
@@ -1472,10 +1489,16 @@ def verify_schematic(state: State) -> dict:
                         for file in records[block.id].get("sheets", [])}
         if power_scopes:
             owners = decoupling.component_owners(state["snapshot"], state["schematic_project"].name)
-            if misses := load_envelope.export_missing(load_netlist_xml(netlist), owners, power_scopes):
+            native = load_netlist_xml(netlist)
+            if misses := load_envelope.export_missing(native, owners, power_scopes):
                 return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                         "failed_stage": "verify_schematic",
                         "reason": "最终 KiCad 网表未找到与连续轻载证据绑定的实际稳压器：" + "、".join(misses)}
+            if conflicts := list(load_envelope.exported_cap_conflicts(native, owners, power_scopes,
+                    state.get("schematic_design", {}).get("materials", {}), state["materials"])):
+                return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                        "failed_stage": "verify_schematic",
+                        "reason": "最终 KiCad 网表输出电容与原厂窗口不符：" + "；".join(conflicts)}
     checks = pin_contracts.check_export(state["schematic_project"], state["snapshot"], state["materials"], netlist)
     if invalid := [pin_contracts.finding(check) for check in checks.values() if check["errors"]]:
         # A resumed verify stage may predate the reviewed pin tables. Do not

@@ -101,3 +101,31 @@ class LoadEnvelopeTests(unittest.TestCase):
                 patch.object(envelope, "_pages", side_effect=DependencyError("AES helper missing")):
             with self.assertRaisesRegex(DesignError, "PDF 无法读取"):
                 envelope.pdf_witness(p, lambda _: linked)
+
+
+    def test_output_esr_uses_explicit_regulator_limits_and_actual_endpoints(self):
+        from test_indicator_polarity import part
+        source = ("Frequency compensation for the regulator is provided by capacitor C out and its use is "
+                  "mandatory to ensure output stability. A minimum capacitance value of 4.7 /C0109F with an "
+                  "equivalent series resistance (ESR) that is within the limits of 33 m/C0087 (typ) to "
+                  "2.2 /C0087 is required.")
+        window = envelope.output_esr_limit([source])
+        self.assertEqual(window, {"max_esr_ohm": 2.2, "pdf_page": 1})
+        self.assertIsNone(envelope.output_esr_limit(["Typical capacitor graph ESR 2.2 Ω."]))
+        parts = {"C1": part("C1", "U", ["OUT","GND"]), "C2": part("C2", "C", ["1","2"])}
+        proof = {"C1":{"source_witness":{"output_capacitor_limits":window}}}
+        connected = [[("U4","1"),("C7","1")], [("U4","2"),("C7","2")]]
+        placements = {"U4":"C1","C7":"C2"}
+        bad = {"C2":{"ratings":"22 uF, ESR 2.4 ohm @ 100 kHz"}}
+        self.assertIn("2.4", list(envelope.explicit_cap_conflicts(placements, connected, bad, proof, parts))[0])
+        good = {"C2":{"ratings":"22 uF, ESR max 1.1 Ω @ 100 kHz"}}
+        self.assertEqual(list(envelope.explicit_cap_conflicts(placements, connected, good, proof, parts)), [])
+        xml = ET.fromstring('''<export><components><comp ref="U4"><fields>
+                 <field name="LCSC Part">C1</field></fields></comp><comp ref="C7"><fields>
+                 <field name="LCSC Part">C2</field></fields></comp></components><nets>
+                 <net name="OUT"><node ref="U4" pin="1"/><node ref="C7" pin="1"/></net>
+                 <net name="GND"><node ref="U4" pin="2"/><node ref="C7" pin="2"/></net>
+                 </nets></export>''')
+        owners = {"U4":"power.kicad_sch","C7":"power.kicad_sch"}
+        self.assertEqual(len(list(envelope.exported_cap_conflicts(xml, owners,
+                         {"power.kicad_sch":proof}, bad, SimpleNamespace(parts=parts)))), 1)
