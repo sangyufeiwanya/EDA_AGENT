@@ -566,8 +566,17 @@ def resolve_block_materials(state: State) -> dict:
                         problems.append(f"{part.lcsc_part} {part.mpn} · LDO 工况证据未通过：{issue}；"
                                         "这是器件工况，不是用户锁定的缺料或电阻值。")
                         continue
-                    record.setdefault("ldo_operating_evidence", {})[part.lcsc_part] = {
-                        **proof.model_dump(mode="json"), "datasheet_url": part.datasheet_url}
+                    local_evidence = record.setdefault("ldo_operating_evidence", {})
+                    witness = local_evidence.get(part.lcsc_part, {}).get("source_witness")
+                    if witness is None:
+                        try:
+                            witness = load_envelope.pdf_witness(part, resolve_lcsc_datasheet)
+                        except DesignError as error:
+                            problems.append(f"{part.lcsc_part} {part.mpn} · {error}；"
+                                            "这不是用户锁定缺料，须补证或重新选择符合工况的未锁定器件。")
+                            continue
+                    local_evidence[part.lcsc_part] = {**proof.model_dump(mode="json"),
+                        "datasheet_url": part.datasheet_url, "source_witness": witness}
                 materials.register(imported)
                 evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
                 codes.append(part.lcsc_part)
@@ -581,7 +590,7 @@ def resolve_block_materials(state: State) -> dict:
                 if require_load_proof and load_envelope.regulator_like(
                         materials.parts[code], PartEvidence.model_validate(evidence[code])):
                     local = record.get("ldo_operating_evidence", {})
-                    if record.get("ldo_user_locked_code", code) != code or code not in local:
+                    if record.get("ldo_user_locked_code", code) != code or not local.get(code, {}).get("source_witness"):
                         problems.append(f"{code} 是已验收物料，但本块没有可复用的连续轻载证据；先补同型号工况")
                         continue
                 reused.add(code)
@@ -778,7 +787,8 @@ def draw_function_block(state: State) -> dict:
             validated = record.get("ldo_operating_evidence", {})
             placed_regulators = {code for code in placed if load_envelope.regulator_like(
                 materials.parts[code], PartEvidence.model_validate(design["materials"][code]))}
-            if not placed_regulators or (placed_regulators - validated.keys()):
+            witnessed = {code for code, row in validated.items() if row.get("source_witness")}
+            if not placed_regulators or (placed_regulators - witnessed):
                 raise DesignError("放置的稳压器没有本块已通过的连续轻载工况证据；须使用已验收料号，不能仅增加电容或上拉来代替")
         indicator_polarity.validate(reply.drawing, materials)
         assembly.validate_drawing(record, reply.drawing)

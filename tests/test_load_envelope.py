@@ -51,3 +51,18 @@ class LoadEnvelopeTests(unittest.TestCase):
         xml.find(".//field[@name='LCSC Part']").text = "C92402"
         self.assertEqual(envelope.export_missing(xml, {"U3": "power.kicad_sch"}, scopes),
                          ["power.kicad_sch"])
+
+
+    def test_source_requires_affirmative_no_load_text_not_capacitor_or_iq(self):
+        self.assertEqual(
+            envelope.affirmative_excerpt("Stable with 0 mA of load current; there is no minimum load requirement."),
+            "there is no minimum load requirement")
+        self.assertIsNotNone(envelope.affirmative_excerpt("There is no\nminimum output load current required."))
+        for source in (
+            "The LDO has no minimum ESR requirement. A minimum load of 10 uA is recommended.",
+            "Regload: Iout = 1.0 mA to 300 mA. Iq: 0.02 mA.",
+            "The device is not stable with 0 mA of load current.",
+            "A plot at 0 mA is typical and no guarantee is provided.",
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(envelope.affirmative_excerpt(source))

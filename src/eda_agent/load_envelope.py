@@ -1,14 +1,19 @@
 """Source-stage operating-envelope evidence for explicitly requested LDO rails.
 
-The conservative idle floor is zero unless a separately verified permanent-load
-contract exists. This gate does not qualify a circuit, parse a manufacturer's
-PDF, supply base-load resistors, or turn a reviewer example into a requirement.
+The conservative inlet is a zero external load. The source witness is a
+bounded PDF extraction, not a certificate of circuit accuracy, sufficient
+headroom across all corners, or permission to add a load resistor.
 """
 import re
+from hashlib import sha256
+from io import BytesIO
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .schematic_drawing import symbol_pins
+from .spec import DesignError
 
 LDO = re.compile(r"\bLDO\b|linear regulator|low[- ]dropout|线性稳压|低压差稳压", re.I)
 PRELOAD = re.compile(r"permanent (?:preload|load)|guaranteed (?:minimum |idle )?load|永久负载|保证(?:的)?最小负载|强制预负载", re.I)
@@ -85,3 +90,57 @@ def export_missing(xml, owners, scopes):
         if proof and proof.get("mpn") == mpn and proof.get("lcsc_part") == code:
             seen.add(page)
     return sorted(scopes.keys() - seen)
+
+
+# Require affirmative operating evidence. Neither absence of a contrary clause
+# nor 'no minimum ESR', Iq, a typical plot or a test caption can prove this.
+NO_MINIMUM = re.compile(r"(?:there is |has |with )?no (?:required )?minimum (?:external )?(?:output )?"
+                        r"load(?: current)?(?: requirement(?:s)?| (?:is )?(?:required|needed))")
+DOES_NOT_NEED = re.compile(r"(?:does|do) not require (?:a |any )?(?:minimum|external) "
+                           r"(?:external )?(?:output )?load(?: current)?\b")
+STABLE_AT_ZERO = re.compile(r"\bstable (?:at|with|down to) 0(?:[.,]0+)?\s*ma(?: of)? "
+                            r"(?:external |output )?load current\b")
+
+
+def affirmative_excerpt(text):
+    normalized = " ".join(text.casefold().split())
+    for pattern in (NO_MINIMUM, DOES_NOT_NEED, STABLE_AT_ZERO):
+        for hit in pattern.finditer(normalized):
+            prefix = normalized[max(0, hit.start() - 35):hit.start()]
+            if pattern is STABLE_AT_ZERO and re.search(r"(?:not|never|unstable|not guaranteed)\s*$", prefix):
+                continue
+            return hit[0]
+    return None
+
+
+def pdf_witness(part, resolver):
+    # Fetch the document bound by the vendor's exact SKU, not a model-supplied
+    # URL belonging to another manufacturer's device with a similar part name.
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    code = part.lcsc_part
+    viewer = f"https://www.lcsc.com/datasheet/{code}.pdf"
+    linked = resolver(part.model_copy(update={"datasheet_url": viewer}))
+    if not re.fullmatch(r"https://datasheet\.lcsc\.com/datasheet/pdf/[a-f0-9]{32}\.pdf\?productCode="
+                        + re.escape(code), linked):
+        raise DesignError("供应商没有返回可核实的同料号原厂 PDF，不能采信零负载声明")
+    limit = 8 * 1024 * 1024
+    try:
+        with urlopen(Request(linked, headers={"User-Agent": "Mozilla/5.0",
+                    "Referer": "https://www.lcsc.com/"}), timeout=12) as response:
+            if urlsplit(response.url).hostname != "datasheet.lcsc.com" or response.url != linked:
+                raise DesignError("同料号原厂 PDF 跳转目标不一致")
+            payload = response.read(limit + 1)
+        if len(payload) > limit or not payload.startswith(b"%PDF-"):
+            raise DesignError("同料号原厂文档非可核实的有界 PDF")
+        pdf = PdfReader(BytesIO(payload), strict=False)
+        for i, page in enumerate(pdf.pages):
+            if i == 48:
+                break
+            if excerpt := affirmative_excerpt(page.extract_text() or ""):
+                return {"source_pdf": linked, "pdf_sha256": sha256(payload).hexdigest(),
+                        "pdf_page": i + 1, "excerpt": excerpt}
+    except (OSError, ValueError, PdfReadError) as e:
+        raise DesignError(f"同料号原厂 PDF 无法读取：{type(e).__name__}") from e
+    raise DesignError("同料号原厂 PDF 未找到可复核的连续零负载肯定条款；不能以典型工况或 Agent 声明替代")
