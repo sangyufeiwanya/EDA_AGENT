@@ -6,6 +6,7 @@ from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from . import indicator_polarity
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import MaterialLibrary
 from .material_usage import project_context
@@ -226,6 +227,12 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
             page["references"] = sorted({part["ref"] for part in compact["placements"]})
     prompt = """Review this KiCad sheet instance with the provided checklist. Treat the user's explicit task as
 the source of scope. Follow any reviewed pin_contract in library_pins over old narrative pin claims.
+verified_component_pin_facts carries an exact manufacturer source, checked physical pad assertions,
+and the actual native KiCad nets for the named component only. Apply that numbered pinout before evaluating
+the circuit; catalog suffixes, package conventions, and selection notes do not change it. Check the
+actual rails and branch topology independently and report every real defect. If you have conflicting
+manufacturer evidence cite the exact orderable identity, document and page, and do not recommend wiring
+changes merely based on a common package rule.
 project_usage is a record of verified physical connections for this page and ref only. It is not a
 manufacturer rating or proof of suitability. Independently check the wiring and application limits.
 Never infer this page's circuit from a different usage example in a reused part's ratings or references.
@@ -289,7 +296,8 @@ Do not edit.
         file = page.file.as_posix()
         allowed = design.get("board_review_routes", {}).get(file, {})
         device_modes = design.get("verified_device_review", {}).get(file, [])
-        if group in template_results and not allowed and not device_modes:
+        led_facts = design.get("verified_led_review", {}).get(file, [])
+        if group in template_results and not allowed and not device_modes and not led_facts:
             prior, checks, rejected = template_results[group]
             for item in technical:
                 check = checks[item.id]
@@ -357,6 +365,18 @@ Do not edit.
             context["schematic"] = drawing.source
         if (original := source_sheets.get(file)) and original != drawing.source:
             context["original_schematic"] = original
+        if led_facts:
+            context["verified_component_pin_facts"] = led_facts
+            report.setdefault("verified_component_pin_facts", {})[file] = led_facts
+            for fact in led_facts:
+                entry = context["manufacturer_evidence"].get(fact["lcsc_part"])
+                if entry:
+                    PDF = fact["manufacturer_source"]
+                    roles = fact["manufacturer_pin_roles"]
+                    entry["pin_mapping"] = (f"Exact reviewed manufacturer pinout, p.{PDF['page']}: "
+                                            f"pad {roles['A']} = anode (A), pad {roles['K']} = cathode (K).")
+                    entry["datasheet_url"] = PDF["pdf"]
+        evidence_retry = False
         for round_number in range(1, max(1, max_rounds) + 1):
             session = stem if round_number == 1 else f"{stem}-retry-{round_number:02d}"
             details = {"session": session}
@@ -369,6 +389,28 @@ Do not edit.
                 if len(checks) != len(response.checks) or checks.keys() != {item.id for item in technical}:
                     raise DesignError("逐页审核回执必须逐项且唯一对应检查表")
                 checks, rejected = resolve_board_dispositions(response.checks, allowed)
+                if led_facts and (conflicts := indicator_polarity.review_contradictions(response.checks, led_facts)):
+                    report.setdefault("review_evidence_conflicts", []).append(
+                        {"file": file, "response": response_file.relative_to(project.output).as_posix(), "conflicts": conflicts})
+                    if not evidence_retry and round_number < max_rounds:
+                        evidence_retry = True
+                        context["previous_review"] = response.model_dump(mode="json")
+                        context["validation_findings"] = [
+                            "Recheck the exact witnessed pad mapping below before issuing an electrical finding. "
+                            "Do not presume 0603 or other package conventions. Preserve every unrelated finding. "
+                            "Give a manufacturer document and the page if a contradiction remains.",
+                            json.dumps(conflicts, ensure_ascii=False)]
+                        if progress:
+                            progress(f"第 {page.number} 页 · 原厂引脚证据与审核叙述矛盾，复核原页，不自动改线")
+                        save()
+                        continue
+                    report["error"] = "原厂引脚证据与审核结论冲突；未授权自动改线：" + file
+                    report["error_type"] = "ReviewWitnessConflict"
+                    for item in technical:
+                        check = checks[item.id]
+                        add(page, item, check.verdict, check.finding, **details)
+                    save()
+                    return report
                 if round_number == 1 and max_rounds > 1:
                     extra_ids = [key for key, row in rejected.items() if row["verdict"] != "board_validation_pending"]
                     if extra_ids:
@@ -405,7 +447,7 @@ Do not edit.
                 **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
         if rejected and progress:
             progress(f"第 {page.number} 页 · {len(rejected)} 项无效实板验证回执保留为未解决，其余检查继续")
-        if not allowed and not device_modes:
+        if not allowed and not device_modes and not led_facts:
             template_results[group] = (file, checks, rejected)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)

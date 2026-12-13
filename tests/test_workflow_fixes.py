@@ -49,6 +49,48 @@ class SchematicFirstTests(unittest.TestCase):
             self.assertEqual(calls[0]["page"], calls[1]["page"])
             self.assertIn("逐项且唯一", calls[1]["validation_findings"][0])
 
+    def test_review_retries_same_page_on_exact_pin_fact_conflict_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            project = stage_schematic_project("demo", output, None)
+            materials = MaterialLibrary(output, workflow.Library(output, None))
+            fact = {"ref":"D3","lcsc_part":"C19","mpn":"FIXTURE-X",
+                    "expected_visible_note":"PAD A=2 K=1","manufacturer_pin_roles":{"A":"2","K":"1"},
+                    "native_pad_nets":{"A":["LED_A"],"K":["GND"]},
+                    "manufacturer_source":{"pdf":"https://example.org/fixture.pdf","page":2}}
+            for persistent in (False, True):
+                calls = []
+                def review(_backend, prompt, _response_type, **_options):
+                    context = json.loads(prompt.rsplit("\n", 1)[1])
+                    calls.append(context)
+                    checks={i["id"]: dict(check_id=i["id"], verdict="pass", finding="observed")
+                            for i in context["checklist"]}
+                    checks["power_ground"].update(verdict="unresolved",
+                                                   finding="U4 ground wire is genuinely missing.")
+                    if len(calls) == 1 or persistent:
+                        for key in ("component_values","symbols_footprints"):
+                            checks[key].update(verdict="unresolved",finding=
+                                          "D3 (C19): the manufacturer claims pad 1 = anode, pad 2 = cathode.")
+                    else:
+                        checks["symbols_footprints"].update(finding="D3: manufacturer p.2 pad 2 = anode, pad 1 = cathode.")
+                    return PageReview.model_validate({"checks":list(checks.values())})
+
+                with patch("eda_agent.schematic_review.run_structured",side_effect=review):
+                    report=review_project(project,project.snapshot(),"demo",design={"verified_led_review":
+                        {project.primary.as_posix():[fact]}}, source_sheets={},materials=materials,
+                        backend=QoderCLI(("qoder",),None),max_rounds=5)
+                self.assertEqual(len(calls),2)
+                self.assertEqual(calls[0]["page"],calls[1]["page"])
+                self.assertEqual(calls[0]["verified_component_pin_facts"],[fact])
+                self.assertEqual(set(report["review_evidence_conflicts"][0]["conflicts"][0]["checks"]),
+                                 {"component_values","symbols_footprints"})
+                self.assertTrue(any(res["check_id"]=="power_ground" and res["verdict"]=="unresolved"
+                                    for res in report["results"]))
+                if persistent:
+                    self.assertEqual(report["error_type"],"ReviewWitnessConflict")
+                else:
+                    self.assertNotIn("error",report)
+
     def test_invalid_board_suggestion_preserves_all_checks_and_later_pages(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

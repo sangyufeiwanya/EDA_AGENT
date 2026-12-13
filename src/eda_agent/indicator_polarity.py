@@ -290,3 +290,68 @@ def check_visible(project, owners, native, materials, verified):
                     seen.add(ref)
         if seen != {ref for ref in expected if owners.get(ref) == sheet}:
             raise DesignError("最终原理图缺少可见、与原厂核验一致的物理焊盘极性标注：" + str(sheet))
+
+
+def review_witnesses(owners, native, materials, verified):
+    """Pair the exact approved document with the current native pin/net evidence."""
+    connections = defaultdict(list)
+    for net in native.findall("./nets/net"):
+        for pin in net.findall("node"):
+            if not (pin.get("ref") or "").startswith("#"):
+                connections[pin.get("ref"), pin.get("pin")].append(net.get("name"))
+    sheets = defaultdict(list)
+    for comp in native.findall("./components/comp"):
+        ref = comp.get("ref")
+        code = comp.findtext("./fields/field[@name='LCSC Part']")
+        if ref not in owners or code not in verified or code not in materials.parts:
+            continue
+        part = materials.parts[code]
+        if comp.findtext("./fields/field[@name='MPN']") != part.mpn:
+            continue  # Never apply a witness to a changed order code.
+        proof = verified[code]
+        try:
+            note = text_for(part, proof)
+        except DesignError:
+            continue  # Final verifier still refuses this inconsistency.
+        sheet = owners[ref]
+        sheets[sheet].append({"ref": ref, "lcsc_part": code, "mpn": part.mpn, "expected_visible_note": note,
+                              "manufacturer_pin_roles": dict(proof["roles"]),
+                              "native_pad_nets": {name: connections[ref, pin] for name, pin in proof["roles"].items()},
+                              "manufacturer_source": {k: proof.get(k) for k in
+                                  ("pdf", "page", "sha256", "method", "revision", "evidence")}})
+    return dict(sheets)
+
+
+def review_contradictions(checks, witnesses):
+    """A contradictory factual statement is a review defect, not a wire-edit authorization."""
+    names = r"anode|cathode|阳极|阴极|[ak]"
+    number = r"[1-9][0-9]{0,2}"
+    first = rf"(?:\b(?:pin|pad)|引脚|焊盘)\s*(?P<n1>{number})\s*(?:[:=：]|is|为|是)?\s*(?P<r1>{names})(?![a-z])"
+    second = first.replace("n1", "n2").replace("r1", "r2")
+    pair = re.compile(first + r"[^。;；\n]{0,36}?" + second, re.I)
+    source = re.compile(r"厂家|厂商|原厂|手册|图示|manufacturer|datasheet", re.I)
+    conflicts = {}
+    for check in checks:
+        if check.verdict not in {"error", "unresolved"}:
+            continue
+        for row in witnesses:
+            if not any(tag and re.search(r"(?<![\w])"+re.escape(tag)+r"(?![\w])", check.finding, re.I)
+                       for tag in (row["ref"], row["lcsc_part"], row["mpn"])):
+                continue
+            for m in pair.finditer(check.finding):
+                surrounding = check.finding[max(0, m.start()-100):m.end()+45]
+                if not source.search(surrounding):
+                    continue
+                labels = [("A" if m[f"r{i}"].casefold() in {"a","anode","阳极"} else "K", m[f"n{i}"])
+                          for i in (1,2)]
+                if len({role for role,_ in labels}) != 2:
+                    continue
+                declared = dict(labels)
+                if declared != row["manufacturer_pin_roles"]:
+                    conflicts.setdefault((row["ref"], row["lcsc_part"]), {"ref":row["ref"],
+                        "lcsc_part":row["lcsc_part"], "mpn":row["mpn"],
+                        "witness":row["manufacturer_pin_roles"], "reported":declared, "checks":[]})
+                    item = conflicts[row["ref"], row["lcsc_part"]]
+                    if check.check_id not in item["checks"]:
+                        item["checks"].append(check.check_id)
+    return list(conflicts.values())

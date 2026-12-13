@@ -1384,16 +1384,23 @@ def _review_current_schematic(state: State) -> dict:
     drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"]) if plan else {}
     templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
-    spi_witness, component_witness = {}, {}
-    if plan and (spi_clock.applicable(state["materials"]) or device_witness.applicable(state["materials"])):
+    spi_witness, component_witness, led_witness = {}, {}, {}
+    led_proofs = {code: proof for row in state.get("block_records", {}).values()
+                  for code, proof in row.get("verified_led_pad_sources", {}).items()}
+    if plan and (led_proofs or spi_clock.applicable(state["materials"]) or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
         spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
         component_witness = device_witness.export_report(state, netlist)
+        if led_proofs:
+            led_witness = indicator_polarity.review_witnesses(
+                decoupling.component_owners(state["snapshot"], project.name), load_netlist_xml(netlist),
+                state["materials"], led_proofs)
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
                 "verified_spi_review": spi_witness, "verified_device_review": component_witness,
+                "verified_led_review": led_witness,
                 "ldo_operating_review": {file: rec["ldo_operating_evidence"]
                     for rec in state.get("block_records", {}).values()
                     if rec.get("ldo_operating_evidence") for file in rec.get("sheets", [])},
@@ -1413,7 +1420,7 @@ def _review_current_schematic(state: State) -> dict:
     if reason := report.get("error"):
         if report.get("error_type") == "AgentUnavailable":
             return {**result, "status": "error", "failed_stage": "review_schematic", "reason": reason}
-        if state.get("review_retries", 0) >= 1:
+        if report.get("error_type") == "ReviewWitnessConflict" or state.get("review_retries", 0) >= 1:
             status = "failed" if inputs.autonomy == 3 else "needs_human_review"
             return {**result, "status": status, "failed_stage": "review_schematic", "reason": reason}
         if inputs.review_progress:
