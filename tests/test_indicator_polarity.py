@@ -133,3 +133,34 @@ class IndicatorPolarityTests(unittest.TestCase):
                 else:
                     with self.assertRaises(DesignError):
                         indicator_polarity.manufacturer_witness(candidate,lambda _:linked)
+
+
+    def test_reviewed_figures_are_part_revision_and_cad_bound(self):
+        from hashlib import sha256
+        from eda_agent import reviewed_documents
+        from eda_agent.schematic_ai import PartCandidate
+        entries = reviewed_documents.leads("indicator_pad_polarity")
+        self.assertGreaterEqual(len(entries), 2)
+        for code, names, expected in (("C2286", ["A","K"], "PAD A=1 K=2"),
+                                      ("C5875718", ["K","A"], "PAD A=2 K=1")):
+            with self.subTest(code=code):
+                candidate = PartCandidate(refs=["D1"], mpn=entries[code]["mpn"], lcsc_part=code,
+                    datasheet_url="https://example.org/untrusted.pdf", ratings="red", pin_mapping="not admitted",
+                    package_and_pads="fixture")
+                record = reviewed_documents.lookup(candidate, "indicator_pad_polarity")
+                self.assertIsNone(reviewed_documents.lookup(candidate.model_copy(update={"mpn": "OTHER"}),
+                                                            "indicator_pad_polarity"))
+                with patch.object(reviewed_documents.load_envelope, "_download", return_value=b"%PDF-altered"):
+                    with self.assertRaisesRegex(DesignError, "版本发生变化"):
+                        indicator_polarity.manufacturer_witness(candidate, lambda _: self.fail("wrong source"))
+                digest_fixture = {**record, "sha256": sha256(b"%PDF-reviewed").hexdigest()}
+                with patch.object(reviewed_documents, "lookup", return_value=digest_fixture), \
+                     patch.object(reviewed_documents.load_envelope, "_download", return_value=b"%PDF-reviewed") as fetch:
+                    proof = indicator_polarity.manufacturer_witness(candidate, lambda _: self.fail("wrong source"))
+                fetch.assert_called_once_with(record["pdf"])
+                self.assertEqual(proof["method"], "reviewed_figure")
+                fixture = part(code, "LED", names)
+                fixture = fixture.__class__(**{**fixture.__dict__, "mpn": candidate.mpn})
+                self.assertEqual(indicator_polarity.text_for(fixture, proof), expected)
+                with self.assertRaises(DesignError):
+                    indicator_polarity.text_for(part(code, "LED", names[::-1]), proof)

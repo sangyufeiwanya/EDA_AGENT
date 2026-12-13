@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from types import SimpleNamespace
 
-from . import load_envelope, sexp
+from . import load_envelope, reviewed_documents, sexp
 from .materials import properties
 from .schematic_drawing import symbol_pins
 from .spec import DesignError
@@ -177,6 +177,11 @@ def numbered_roles(text):
 def manufacturer_witness(part, resolver):
     from pypdf.errors import DependencyError, PdfReadError
     code = part.lcsc_part
+    if figure := reviewed_documents.lookup(part, "indicator_pad_polarity"):
+        try:
+            return reviewed_documents.verify(figure)
+        except (OSError, ValueError) as error:
+            raise DesignError(f"已复核原厂图示暂时无法读取：{type(error).__name__}") from error
     linked = resolver(part.model_copy(update={"datasheet_url": f"https://www.lcsc.com/datasheet/{code}.pdf"}))
     if not re.fullmatch(r"https://datasheet\.lcsc\.com/datasheet/pdf/[a-f0-9]{32}\.pdf\?productCode="
                         + re.escape(code), linked):

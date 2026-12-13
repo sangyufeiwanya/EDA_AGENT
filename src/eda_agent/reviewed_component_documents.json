@@ -1,0 +1,36 @@
+[
+  {
+    "lcsc_part": "C2286",
+    "mpn": "KT-0603R",
+    "capability": "indicator_pad_polarity",
+    "color": "red",
+    "supplier": "https://jlcpcb.com/partdetail/KT-0603R/C2286",
+    "pdf": "https://datasheet.lcsc.com/datasheet/pdf/011ec3e8cb1e825f6961d29bc4db4c7a.pdf?productCode=C2286",
+    "sha256": "a3bac1cc9c59cb306ad03512945cce12c87bb54252abc223b796e1d20d41d4a1",
+    "page": 2,
+    "manufacturer": "Hubei KENTO",
+    "revision": "A.0, 2018-12-06",
+    "roles": {
+      "A": "1",
+      "K": "2"
+    },
+    "evidence": "Package Profile & Soldering PAD Suggested: the numbered internal diode sketch shows 1 with + on the anode side and 2 with - on the cathode side. The supplier SKU links this red 0603 family drawing to the orderable part."
+  },
+  {
+    "lcsc_part": "C5875718",
+    "mpn": "KP-1608SURCK",
+    "capability": "indicator_pad_polarity",
+    "color": "red",
+    "supplier": "https://jlcpcb.com/partdetail/Kingbright-KP1608SURCK/C5875718",
+    "pdf": "https://datasheet.lcsc.com/datasheet/pdf/a26194ab60eee31039ce9709718ff542.pdf?productCode=C5875718",
+    "sha256": "a87dc893f32a4a88d70692bba09fceb165e41d355ce9e3d1cee52cdb362c0a4e",
+    "page": 1,
+    "manufacturer": "Kingbright",
+    "revision": "DSAB5337 V.26A",
+    "roles": {
+      "A": "2",
+      "K": "1"
+    },
+    "evidence": "Package Dimensions: the numbered diode schematic places pin 1 at the cathode bar and pin 2 on the triangle/anode side. Cover and selection guide name the exact orderable part."
+  }
+]

@@ -10,7 +10,7 @@ from typing import Callable, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
-from . import load_envelope, sexp
+from . import load_envelope, reviewed_documents, sexp
 from .load_envelope import OperatingEvidence
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import (BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, HGSEMI_OPA2322_CODE, HGSEMI_OPA2322_PDF,
@@ -360,6 +360,8 @@ def source_block(backend: AgentBackend, context: dict, folder: Path, output: Pat
                                     "checks": DATASHEET_FACTS[BOOMELE_HEADER_CODE]["checks"]}
     context = dict(context)
     known = {**context.pop("catalog_candidates", {}), **known}
+    if context.get("require_led_pad_note"):
+        known.update(reviewed_documents.leads("indicator_pad_polarity"))
     return block_call(
         backend, {**context, "known_catalog_parts": known}, MaterialReply, folder, output, f"materials-{attempt:02d}",
         """Source every distinct physical part needed for this block only, including bias, feedback, bypass,
@@ -379,11 +381,12 @@ A typical test point or quiescent current is not a continuous guarantee. The wor
 can't meet the envelope, choose an unpinned alternative with verified specifications. Do not add a
 fictional fixed resistor or demand user approval for a value the user did not specify.
 When require_led_pad_note is true, source a two-terminal LED with an exact orderable part number
-and a manufacturer PDF with selectable text explicitly mapping both numbered pads to anode and cathode
-(e.g. wording 'Pin 1: Cathode' and 'Pin 2: Anode', not a suggested pin order). A graphic that only marks
-the cathode side, a web listing, or generic package convention is not enough. Confirm the supplier-linked
-datasheet is for the exact C-number and the table agrees with the imported symbol and footprint. Do not
-repeat rejected_led_pad_sources; identify another documented candidate unless the user's exact part is locked.
+and a manufacturer PDF explicitly mapping both numbered pads to anode and cathode. Prefer a compatible
+known_catalog_parts entry with origin "reviewed manufacturer figure": the tool re-verifies its exact source
+and loaded symbol/footprint, even if its numbered diagram is not selectable text. Submit full evidence
+for such a catalog lead when compatible; do not return another missing item merely because graphics cannot
+be text-extracted. Other sources need a numbered text table. Generic cathode marks, catalog listings,
+and usual package assignments alone are insufficient. Do not repeat rejected sources or alter an exact user lock.
 For each regulator's output capacitor, use its exact datasheet's effective capacitance and any
 explicit ESR interval, then independently check the proposed cap's tolerance, bias and documented ESR.
 Do not infer compatibility from a regulator family name or capacitance alone; if no candidate supports
