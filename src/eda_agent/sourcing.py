@@ -248,6 +248,37 @@ def with_catalog_number(candidate: PartCandidate, parts: dict) -> PartCandidate:
     return candidate.model_copy(update={"lcsc_part": codes[0]})
 
 
+def identity_conflict(record, part, imported, parts, task):
+    requested, observed, code = part.mpn, imported.mpn, part.lcsc_part
+    alternatives = sorted(k for k in exact_codes(parts, requested) if k != code)
+    if not alternatives or mentions(task or "", code):
+        return None
+    item = {"lcsc_part": code, "requested_mpn": requested, "unverified_cad_name": observed,
+            "refs": sorted(_refs(part.refs)), "verified_lookup_alternatives": alternatives}
+    if not item["refs"]:
+        return None
+    rows = record.setdefault("material_identity_conflicts", [])
+    if item not in rows:
+        rows.append(item)
+    return identity_guidance(item)
+
+
+def identity_guidance(item):
+    return (f"{item['lcsc_part']} 的 CAD 名称 {item['unverified_cad_name']} 未证实为完整订货型号；"
+            f"保留原要求 {item['requested_mpn']}，改核验完整型号对应目录号 "
+            + "、".join(item["verified_lookup_alternatives"]) + "，不要重复用已冲突目录号或删除后缀")
+
+
+def identity_echo(record, part, task):
+    if mentions(task or "", part.lcsc_part):
+        return None
+    return next((identity_guidance(item) for item in record.get("material_identity_conflicts", [])
+                 if item["lcsc_part"] == part.lcsc_part and
+                 frozenset(item["refs"]) == _refs(part.refs) and
+                 part.mpn.casefold() in {item["requested_mpn"].casefold(),
+                                         item["unverified_cad_name"].casefold()}), None)
+
+
 def check_substitution_claim(record: dict, candidate: PartCandidate) -> None:
     """Reject crossed identities before registering them as verified project evidence."""
     for sub in record.get("material_substitutions", []):
@@ -293,7 +324,12 @@ def recovery_context(record: dict, context: dict, parts: dict) -> dict:
                                "reference": sub["basis"], "origin": "explicit retry proposal"}
         else:
             codes = exact_codes(parts, mpn) if mpn else []
-        gaps.append({**gap, "id": index, "exact_candidates": codes})
+        excluded = {row["lcsc_part"] for row in record.get("material_identity_conflicts", [])
+                    if row["requested_mpn"].casefold() == mpn.casefold()
+                    and frozenset(row["refs"]) == _slot(gap) and not mentions(task, row["lcsc_part"])}
+        alternate = set(codes) - excluded
+        gaps.append({**gap, "id": index, "exact_candidates": sorted(alternate),
+                     **({"rejected_identity_codes": sorted(excluded)} if excluded else {})})
     text = " ".join([context["block"]["scope"], *context["findings"], *context["requested"],
                      *(gap["mpn"] for gap in gaps), task])
     known = {code: item for code, item in parts.items() if mentions(text, item["mpn"])}

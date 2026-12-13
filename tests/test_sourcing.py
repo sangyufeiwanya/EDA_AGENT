@@ -285,6 +285,27 @@ class SourcingTests(unittest.TestCase):
             self.source(reply(candidate()))
         self.assertEqual(self.state["block_action"], "drawing")
 
+    def test_conflicting_sku_keeps_known_exact_order_code_and_same_designator(self):
+        model, short, retired, proven = "EXACT-L-TR", "EXACT-L", "C71001", "C71002"
+        url = "https://example.org/manufacturer.pdf"
+        catalog = {retired: {"mpn": short}, proven: {"mpn": model}}
+        wrong = candidate(retired, model, url)
+        with patch.object(sourcing, "catalog", return_value=catalog):
+            with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn=short)):
+                record = self.source(reply(wrong))
+            self.assertEqual(self.state["block_action"], "materials")
+            self.assertEqual(record["pending_materials"][0]["mpn"], model)
+            self.assertEqual(record["material_identity_conflicts"][0]["unverified_cad_name"], short)
+            with patch.object(self.materials, "import_part", side_effect=AssertionError("already rejected pair")):
+                record = self.source(reply(wrong))
+            self.assertIn(proven, record["materials_findings"][0])
+            with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn=model)):
+                record = self.source(reply(candidate(proven, model, url)))
+        self.assertEqual(self.state["block_action"], "drawing")
+        self.assertEqual(record["codes"], [proven])
+        self.assertEqual(record["pending_materials"], [])
+        self.assertIsNone(sourcing.identity_echo(record, wrong, f"must use {retired}"))
+
     def test_correction_of_previous_evidence_is_not_treated_as_an_echo(self):
         with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn=MPN)):
             record = self.source(reply(candidate(url="https://example.org/old.pdf")))

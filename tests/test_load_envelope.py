@@ -26,6 +26,14 @@ class LoadEnvelopeTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             envelope.OperatingEvidence.model_validate({**source, "source_locator": "a" * 4100})
 
+    def test_operating_leads_do_not_alias_or_infer_missing_electrical_targets(self):
+        results = envelope.operating_leads("5 V input to 3V3 low quiescent LDO", 5)
+        self.assertEqual(results["C5142805"]["mpn"], "TPS7A0233DBVR")
+        self.assertNotEqual(results["C5142805"]["mpn"], results["C2887324"]["mpn"])
+        self.assertNotIn("C26833", envelope.operating_leads("3.3 V regulated output", 6))
+        self.assertEqual(envelope.operating_leads("unknown set point", 5), {})
+        self.assertEqual(envelope.operating_leads("support 3.3 V and 1.8 V", 5), {})
+
     def test_positive_exact_zero_load_and_input_headroom(self):
         self.assertIsNone(envelope.validate(self.part, [self.proof], 5))
         self.assertIn("输入电压", envelope.validate(self.part, [self.proof], 5.6))

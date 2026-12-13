@@ -77,6 +77,32 @@ def needed(task, block):
     return task_requires_proof(task) and local_owner(block)
 
 
+# Research leads, not approvals. All still go through exact SKU/CAD and PDF gates.
+# Keep variants separate: the P-option changes behavior even in the same package.
+_OPERATING_LEADS = {
+    "C5142805": ("TPS7A0233DBVR", "https://www.ti.com/lit/ds/symlink/tps7a02.pdf", 3.3, 1.5, 6.0, "§6.3 0–200 mA; check non-P enable/discharge"),
+    "C2887324": ("TPS7A0233PDBVR", "https://www.ti.com/lit/ds/symlink/tps7a02.pdf", 3.3, 1.5, 6.0, "§6.3 0–200 mA; check P-option output discharge"),
+    "C26833": ("TLV70233DBVR", "https://www.ti.com/lit/ds/symlink/tlv702.pdf", 3.3, 2.0, 5.5, "Current revision §6.3 0–300 mA; check effective capacitance"),
+    "C88419": ("MIC5504-3.3YM5-TR", "https://datasheet.lcsc.com/datasheet/pdf/c98548f6fd360db5200b25efc9432615.pdf?productCode=C88419",
+                3.3, 2.5, 5.5, "§4.3 stable/in regulation with no load; check enable and startup"),
+}
+
+
+def operating_leads(scope, vin):
+    """Match known voltage and documented input range; never infer a missing output target."""
+    stated = {float(v) for v in re.findall(r"(?<![\d.])([0-9]+(?:\.[0-9]+)?)\s*v\b", scope, re.I)}
+    stated.update(float(x + "." + y) for x, y in re.findall(r"\b([0-9]+)v([0-9]+)\b", scope, re.I))
+    if vin is None:
+        return {}
+    outputs = {v for v in stated if v < vin}
+    if len(outputs) != 1:
+        return {}
+    return {sku: {"mpn": mpn, "datasheet": document, "reference": reference,
+                  "origin": "operating-envelope lead; verify source, variant and application again"}
+            for sku, (mpn, document, out, vmin, vmax, reference) in _OPERATING_LEADS.items()
+            if out in outputs and vmin <= vin <= vmax and out < vin}
+
+
 def regulator_like(imported, evidence):
     roles = set()
     for pin in symbol_pins(imported):

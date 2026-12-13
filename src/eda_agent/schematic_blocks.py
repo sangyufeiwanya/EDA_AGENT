@@ -412,7 +412,9 @@ can try a unique local MPN match. Otherwise put each unresolved part once in mis
 (empty only if unknown), kind and requirement (function, refs, exact ratings/package and missing evidence).
 On retry address pending_materials, findings and requested items only. If a verified CAD import reports an exact, longer model name, retain the same C-number and copy the complete CAD identity; independently verify the same manufacturer's linked document and do not return a shortened title. Nonempty candidate_refs names one
 complete set of template designators. Keep that set together with the original exact MPN; failed alternatives
-are not additional required parts. Each pending id requires a newly
+are not additional required parts. If rejected_identity_codes contains a mismatched catalog number, do not
+retry that number or adopt its short CAD name. Use an exact_candidates alternative with the original exact
+MPN and full manufacturer evidence. A lookup lead still needs normal source/footprint/operating checks. Each pending id requires a newly
 verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
 return a resolutions entry with gap=id, lcsc_part and the evidence basis. For an unsaved, unpinned single-row
 through-hole header with a reported cad_failure_candidate, a separately verified compatible replacement may

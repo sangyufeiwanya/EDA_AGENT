@@ -462,7 +462,10 @@ def resolve_block_materials(state: State) -> dict:
             "provenance": "engineering idle/startup floor, not an exact resistor value or named user part"}
         context["rejected_ldo_documents"] = record.get("ldo_document_rejections", [])
     catalog = sourcing.catalog(materials)
+    preferred = load_envelope.operating_leads(f"{block.title} {block.scope}", required_vin) if require_load_proof else {}
+    catalog = {**preferred, **catalog}
     context.update(sourcing.recovery_context(record, context, catalog))
+    context["catalog_candidates"] = {**preferred, **context["catalog_candidates"]}
     stage_backend = state["agent_backends"]["schematic_design"]
     codes = list(record.get("codes", []))
     accepted = set(codes)
@@ -497,6 +500,9 @@ def resolve_block_materials(state: State) -> dict:
                 candidate = sourcing.with_catalog_number(candidate, catalog)
             except DesignError as error:
                 failed.append(sourcing.candidate_failure(candidate, str(error)))
+                continue
+            if repeated := sourcing.identity_echo(record, candidate, inputs.task):
+                problems.append(repeated)
                 continue
             try:
                 sourcing.check_substitution_claim(record, candidate)
@@ -549,9 +555,12 @@ def resolve_block_materials(state: State) -> dict:
                             inputs.review_progress(f"{part.lcsc_part} · 同一目录料号补证完整 CAD 型号 {imported.mpn}")
                         part = part.model_copy(update={"mpn": imported.mpn})
                     else:
-                        fixed = part.mpn.casefold() in (inputs.task or "").casefold() or sourcing.exact_codes(catalog, part.mpn)
+                        recovery = sourcing.identity_conflict(record, part, imported, catalog, inputs.task)
+                        fixed = (recovery or sourcing.mentions(inputs.task or "", part.mpn) or
+                                 sourcing.exact_codes(catalog, part.mpn))
                         target = part.mpn if fixed else imported.mpn
-                        message = f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}；须核对同一料号的完整型号和原始文档"
+                        message = recovery or (f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}；"
+                                               "须核对同一料号的完整型号和原始文档")
                         if not any(gap["mpn"].casefold() == part.mpn.casefold() for gap in context["pending_materials"]):
                             failed.append(sourcing.candidate_failure(part.model_copy(update={"mpn": target}), message))
                         else:
