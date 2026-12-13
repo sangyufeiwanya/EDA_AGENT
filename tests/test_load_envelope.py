@@ -40,6 +40,38 @@ class LoadEnvelopeTests(unittest.TestCase):
         self.assertIsNone(envelope.nominal_input("输入 5 V 或输入 12 V"))
 
 
+    def test_legacy_supply_path_mention_does_not_claim_regulator_placement(self):
+        task = "5 V input; on-board LDO generates 3.3 V."
+        for title, scope in (
+            ("5V Input and Protection", "2-pin input connector, diode and input bulk cap; feeds LDO input."),
+            ("受电接口", "上游稳压模块通过连接器送电；为下游 LDO 提供输入。"),
+            ("Transducer port", "Powered from the linear regulator on the separate power sheet."),
+            ("Power Switch", "Wire the separate bias rail from LDO output to the power switch."),
+        ):
+            self.assertFalse(envelope.needed(task, SimpleNamespace(title=title, scope=scope)), (title, scope))
+        for title, scope in (
+            ("3.3V LDO Regulator", "Sources the regulated output."),
+            ("Combined power", "Connector and a reverse diode, with LDO providing the local bias."),
+            ("合并供电", "含两针接口，并采用低压差稳压器生成 3.3 V。"),
+        ):
+            self.assertTrue(envelope.needed(task, SimpleNamespace(title=title, scope=scope)), (title, scope))
+
+    def test_structured_scope_and_plan_require_an_owner(self):
+        from eda_agent.schematic_blocks import Block, BlockPlan, plan_findings
+
+        task = "Fit a 5 V input and a local low-dropout regulator to the assembly."
+        base = dict(shared=["VIN", "GND"], copies=1, channels_per_copy=1, first_channel=1)
+        def block(ref, title, scope, role):
+            return Block(id=ref, title=title, scope=scope, ldo_role=role, **base)
+        pad = block("port", "LDO Power Header", "The LDO input is on another sheet.", "none")
+        regulator = block("supply", "Power Conversion", "Build a local 1.8 V bias rail.", "local")
+        plan = BlockPlan(blocks=[pad, regulator], interface="VIN and GND join both pages.", decisions=[])
+        self.assertEqual([p.id for p in plan.blocks if envelope.needed(task, p)], ["supply"])
+        self.assertEqual(plan_findings(task, plan), [])
+        no_owner = plan.model_copy(update={"blocks": [pad, regulator.model_copy(update={"ldo_role": "none"})]})
+        self.assertIn("actual regulator placement", plan_findings(task, no_owner)[0])
+        self.assertEqual(plan_findings("A purely passive jumper", no_owner), [])
+
     def test_native_final_export_must_use_the_qualified_code_and_page(self):
         xml = ET.fromstring('''<export><components><comp ref="U3"><fields>
             <field name="LCSC Part">C92401</field><field name="MPN">FIXED33</field>

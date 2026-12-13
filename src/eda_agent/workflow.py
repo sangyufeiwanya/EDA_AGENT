@@ -797,8 +797,16 @@ def draw_function_block(state: State) -> dict:
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
+        placements = {p.ref: p.part for p in reply.drawing.placements}
+        if block.ldo_role == "none" and load_envelope.task_requires_proof(inputs.task):
+            unexpected = sorted({code for code in placements.values()
+                                 if load_envelope.LDO.search(design["materials"][code]["ratings"])
+                                 and load_envelope.regulator_like(
+                                     materials.parts[code], PartEvidence.model_validate(design["materials"][code]))})
+            if unexpected:
+                raise DesignError("本块未承担稳压器放置，不能把其他图页的稳压器接入本块：" + "、".join(unexpected)
+                                  + "；如必须迁移实体器件，请提交跨页接口修订。")
         if load_envelope.needed(inputs.task, block):
-            placements = {p.ref: p.part for p in reply.drawing.placements}
             if issues := list(load_envelope.explicit_cap_conflicts(placements, [n.pins for n in reply.drawing.nets],
                     design["materials"], record.get("ldo_operating_evidence", {}), materials.parts)):
                 repeated = record.get("ldo_output_conflicts") == issues

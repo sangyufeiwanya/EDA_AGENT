@@ -32,12 +32,36 @@ class OperatingEvidence(BaseModel):
     continuous_guarantee: bool
 
 
+def task_requires_proof(task):
+    # A specifically requested permanent-load design has its own review.
+    return bool(LDO.search(task or "") and not PRELOAD.search(task or ""))
+
+
+def local_owner(block):
+    role = getattr(block, "ldo_role", None)
+    if role is not None:
+        return role == "local"
+    # Legacy plans have only prose. A mention as a rail destination or
+    # upstream/downstream reference is not a promise to place that device.
+    if LDO.search(block.title):
+        return True
+    for hit in LDO.finditer(block.scope):
+        prefix = block.scope[max(0, hit.start() - 100):hit.start()]
+        suffix = block.scope[hit.end():hit.end() + 80]
+        external = re.search(
+            r"(?:feeds?|powers?|supplies|to|from|before|after)\s+(?:(?:the|an?|downstream|upstream|external)\s+)*$"
+            r"|(?:为|给|馈入|送往|来自|供给|连接|外部|下游|上游)\s*$", prefix, re.I)
+        positive = re.search(
+            r"(?:include|place|mount|integrate|use|implement|with|using)\s+(?:(?:the|an?|on.board)\s+)*$"
+            r"|(?:采用|使用|放置|安装|集成|板载|包含)\s*$", prefix, re.I) or re.match(
+                r"\s*(?:generat\w*|regulat\w*|converts?|provides?|produces?|生成|输出|稳压)", suffix, re.I)
+        if positive and not external:
+            return True
+    return False
+
+
 def needed(task, block):
-    # This initial gate is for explicitly specified LDOs, not all power or
-    # analog chips. A genuine, specifically requested permanent-load design
-    # continues through the standard engineering review and its own checks.
-    scope = f"{block.title} {block.scope}"
-    return bool(LDO.search(task or "") and LDO.search(scope) and not PRELOAD.search(task or ""))
+    return task_requires_proof(task) and local_owner(block)
 
 
 def regulator_like(imported, evidence):

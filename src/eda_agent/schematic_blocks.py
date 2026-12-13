@@ -10,7 +10,7 @@ from typing import Callable, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
-from . import sexp
+from . import load_envelope, sexp
 from .load_envelope import OperatingEvidence
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import (BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, HGSEMI_OPA2322_CODE, HGSEMI_OPA2322_PDF,
@@ -80,6 +80,7 @@ class Block(DrawingRecord):
     copies: int = Field(ge=1, le=16)
     channels_per_copy: int = Field(ge=1, le=CHANNEL_LIMIT)
     first_channel: int = Field(ge=1, le=CHANNEL_LIMIT)
+    ldo_role: Literal["local", "none"] | None = None  # None only for old plans.
 
     @model_validator(mode="after")
     def validate_slots(self) -> "Block":
@@ -259,6 +260,14 @@ def acquisition_findings(task: str, plan: BlockPlan) -> list[str]:
             "Update ADC and controller interface together. Verify the input span, GPIO count and serial readout for eight samples per chip per trigger."]
 
 
+def plan_findings(task: str, plan: BlockPlan) -> list[str]:
+    findings = acquisition_findings(task, plan)
+    if load_envelope.task_requires_proof(task) and not any(map(load_envelope.local_owner, plan.blocks)):
+        findings.append("The task requests an LDO. Give at least one actual regulator placement sheet "
+                        "ldo_role=local. Input protection and downstream loads are not regulator owners.")
+    return findings
+
+
 def saved_blocks_match(plan: BlockPlan, saved: tuple[Block, ...]) -> bool:
     return [block.model_dump(exclude={"scope"}) for block in plan.blocks[:len(saved)]] == [
         block.model_dump(exclude={"scope"}) for block in saved
@@ -283,7 +292,7 @@ def plan_blocks(backend: AgentBackend, task: str, output: Path, existing_materia
             findings = [f"{'.'.join(map(str, item['loc'])) or '$'}: {item['msg']}"
                         for item in error.errors(include_input=False, include_url=False)]
         else:
-            findings = acquisition_findings(task, plan)
+            findings = plan_findings(task, plan)
             if not saved_blocks_match(plan, saved_blocks):
                 findings.append("Keep the saved block definitions unchanged and at the beginning of the plan.")
             if not findings:
@@ -296,7 +305,9 @@ def plan_blocks(backend: AgentBackend, task: str, output: Path, existing_materia
         """Partition work that can be drawn and saved one functional sheet at a time. Put independent power and
 control blocks early. Include only functions required by the task. Give explicit compact electrical decisions and
 interface net names. A shared network must be listed on two or more sheets (real source and consumer).
-Give each physical connector or source one owner. Use a separate net for each push-pull output unless the
+Give each physical connector or source one owner. Set ldo_role to "local" only on a sheet that physically
+mounts an LDO, or "none" on other sheets even when they feed or consume an LDO rail. Preserve this field
+on saved sheets. Use a separate net for each push-pull output unless the
 parts explicitly support a shared tri-state bus. For range conversion, calculate the output at each gain
 boundary, including the bias and sign, and check ADC span and amplifier headroom. For simultaneous multi-IC
 sampling, share the conversion trigger and assign separate completion signals and compatible bus controls.
@@ -329,7 +340,7 @@ Return the complete corrected plan.""",
     )
     if not saved_blocks_match(plan, saved_blocks):
         raise DesignError("功能块规划变更了已保存的图页定义")
-    if findings := acquisition_findings(task, plan):
+    if findings := plan_findings(task, plan):
         raise DesignError(findings[0])
     return plan
 
@@ -352,7 +363,9 @@ def source_block(backend: AgentBackend, context: dict, folder: Path, output: Pat
     return block_call(
         backend, {**context, "known_catalog_parts": known}, MaterialReply, folder, output, f"materials-{attempt:02d}",
         """Source every distinct physical part needed for this block only, including bias, feedback, bypass,
-termination, protection, and connectors that the block scope requires. Reuse a verified C-number from the
+termination, protection, and connectors that the block scope requires. The task and interface supply global
+context, not a bill of materials for this sheet. A part mentioned only as a peer's input, output or load belongs
+to that peer and should not be sourced here; in particular, ldo_role=none does not place an LDO. Reuse a verified C-number from the
 given evidence when it fits. Supplied material_accessories are verified loose assembly items; do not
 re-source them as board-mounted components. Before searching, check known_catalog_parts by exact MPN, suffix and package.
 These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
