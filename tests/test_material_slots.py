@@ -112,6 +112,31 @@ class MaterialSlotTests(unittest.TestCase):
                                     [sourcing.candidate_failure(item, "failed")], set())
         self.assertEqual(len(record["pending_materials"]), 3)
 
+    def test_corrected_catalog_identity_keeps_later_document_failure_on_same_slot(self):
+        from eda_agent.schematic_blocks import MaterialReply
+        for code, refs, expected in (("C222", ["J1"], True),
+                                      ("C333", ["J1"], False), ("C222", ["J1", "J2"], False)):
+            with self.subTest(code=code, refs=refs):
+                part = candidate("C222", "GENERIC-HEADER-04", "https://example.org/first.pdf")
+                part = part.model_copy(update={"refs": ["J1"]})
+                identity = sourcing.candidate_failure(part, "catalog identity did not match the report")
+                record = {"codes": [], "pending_materials": sourcing.material_gaps([identity], {}, [])}
+                context = dict(block={"scope": "fixture"}, task="", findings=[], requested=[], verified_parts={})
+                context.update(sourcing.recovery_context(record, context, {}))
+                corrected = part.model_copy(update={"lcsc_part": code, "refs": refs,
+                                                  "datasheet_url": "https://example.org/catalog"})
+                failure = sourcing.candidate_failure(corrected, "original document missing", document_failure=True)
+                response = MaterialReply.model_validate({"reuse": [], "materials": [corrected.model_dump()],
+                                                        "missing": [], "resolutions": []})
+                self.assertTrue(sourcing.reconcile_gaps(record, context, response, {}, None, [failure], set()))
+                owner = record["pending_materials"][0]
+                self.assertEqual(owner["requirement"], identity.requirement)
+                self.assertEqual(owner["candidate_code"], "C222")
+                self.assertEqual(owner.get("document_failure_candidate") is not None, expected)
+                if expected:
+                    self.assertEqual(owner["document_failure_candidate"], corrected.model_dump())
+                    self.assertEqual(len(record["pending_materials"]), 1)
+
     def test_failed_cad_can_use_linked_unpinned_compatible_header_only(self):
         from eda_agent.schematic_blocks import MaterialReply
         shape = "1x5P single-row male through-hole header, 2 mm pitch"
@@ -133,7 +158,7 @@ class MaterialSlotTests(unittest.TestCase):
         pins = [dict(number=str(i+1), type="passive", style=0) for i in range(5)]
         self.enterContext(patch.object(sourcing, "symbol_pins", return_value=pins))
         for scenario in ("compatible", "document_failure", "document_locked", "task_mpn", "task_code", "partial_slot", "wrong_geometry",
-                         "wrong_gender", "low_rating", "already_accepted", "no_cad_failure", "saved"):
+                         "wrong_gender", "low_rating", "usage_is_not_rating", "already_accepted", "no_cad_failure", "saved"):
             with self.subTest(scenario=scenario):
                 write_fp(2.5 if scenario == "wrong_geometry" else 2.0)
                 orig = sourcing.candidate_failure(old, "fixture: import validation failed",
@@ -151,6 +176,8 @@ class MaterialSlotTests(unittest.TestCase):
                         ev[key] = ev[key].replace("male", "female")
                 if scenario == "low_rating":
                     ev["ratings"] = ev["ratings"].replace("3 A", "1 A")
+                if scenario == "usage_is_not_rating":
+                    ev["ratings"] = ev["ratings"].replace("150 V", " ; used at 100 V in this application ;")
                 ctx = dict(task={"task_mpn": "Use OLD-HEADER-05.", "task_code": "must use C222", "document_locked":"must use C222"}.get(scenario, ""),
                            block={"scope":"same physical connectors"}, findings=[], requested=[],
                            verified_parts={"C333": ev})
@@ -159,6 +186,8 @@ class MaterialSlotTests(unittest.TestCase):
                 accepted = scenario in {"compatible", "document_failure"}
                 self.assertEqual(not errs, accepted)
                 self.assertEqual(bool(rec.get("cad_candidate_replacements")), accepted)
+                if scenario == "usage_is_not_rating":
+                    self.assertIn("100 V", errs[0])
                 if scenario == "document_failure":
                     self.assertEqual(rec["cad_candidate_replacements"][0]["failed_gate"], "manufacturer_document")
 

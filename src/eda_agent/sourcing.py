@@ -375,7 +375,7 @@ def _header_pads(part, expected: tuple) -> bool:
         return False
 
 
-def _accept_cad_replacement(record, context, gap, candidates, claim) -> bool:
+def _accept_cad_replacement(record, context, gap, candidates, claim, diagnostics: list[str]) -> bool:
     # Do not interpret ordinary missing evidence as change authority, and never
     # use a pre-existing companion, a saved sheet, an exact user lock, or partial refs.
     old = gap.get("cad_failure_candidate") or gap.get("document_failure_candidate")
@@ -399,8 +399,15 @@ def _accept_cad_replacement(record, context, gap, candidates, claim) -> bool:
     for v, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([av])\b", old.get("ratings", "").casefold()):
         ratings[unit] = max(ratings.get(unit, 0), float(v))
     for unit, minimum in ratings.items():
-        values = [float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*" + unit + r"\b", evidence.get("ratings", "").casefold())]
-        if len(values) != 1 or values[0] < minimum:
+        clauses = re.split(r"[;,；，]", evidence.get("ratings", "").casefold())
+        values = [float(v) for clause in clauses
+                  if not re.search(r"\b(?:bench|application|used (?:as|at|for)|load current|input duty)\b|台架|应用|用于", clause)
+                  for v in re.findall(r"(\d+(?:\.\d+)?)\s*" + unit + r"\b", clause)]
+        # Duplicated identical ratings in a summary are unambiguous; distinct
+        # values could be an application voltage, not the contact rating.
+        if len(set(values)) != 1 or values[0] < minimum:
+            diagnostics.append(f"{code}：替代件未给出单一且不低于 {minimum:g} {unit.upper()} 的"
+                               "原厂连接器额定值；额定值字段不要混入应用电压或负载电流")
             return False
     record.setdefault("cad_candidate_replacements", []).append({
         "refs": sorted(slot), "original_mpn": gap["mpn"], "original_code": _candidate_code(gap),
@@ -445,7 +452,7 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
             prefix = {"resistor": "R", "capacitor": "C"}.get(gap["kind"])
             correct_kind = not prefix or properties(candidates[claim.lcsc_part].symbol).get("Reference") == prefix
             if (claim.lcsc_part in matches or (not mpn and correct_kind)
-                    or _accept_cad_replacement(record, context, gap, candidates, claim)):
+                    or _accept_cad_replacement(record, context, gap, candidates, claim, errors)):
                 record["material_resolutions"] = [*record.get("material_resolutions", []),
                                                   {"requirement": gap["requirement"], **claim.model_dump()}]
                 continue
@@ -462,9 +469,17 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
         if len(owners) == 1 and _observe_alternative(record, context, owners[0], gap):
             observed.add(gap["requirement"])
             continue
-        if not any((gap["mpn"] or gap["requirement"]).casefold() == (old["mpn"] or old["requirement"]).casefold()
-                   and slot == _slot(old) for old in outstanding):
+        duplicate = next((old for old in outstanding
+                          if (gap["mpn"] or gap["requirement"]).casefold() ==
+                             (old["mpn"] or old["requirement"]).casefold() and slot == _slot(old)), None)
+        if duplicate is None:
             outstanding.append(gap)
+        elif (slot and _candidate_code(gap) and _candidate_code(gap) == _candidate_code(duplicate)
+              and gap.get("document_failure_candidate") and not duplicate.get("document_failure_candidate")):
+            # A corrected identity can still fail the document gate in a later
+            # round. Preserve that typed observation on the same physical slot;
+            # never grant substitution authority from a different code or refs.
+            duplicate["document_failure_candidate"] = gap["document_failure_candidate"]
     errors.extend(item.requirement if isinstance(item, MissingMaterial) else item for item in new
                   if not isinstance(item, FailedCandidate) or item.requirement not in observed)
     record["pending_materials"] = outstanding
