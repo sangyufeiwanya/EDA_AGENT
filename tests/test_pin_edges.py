@@ -86,6 +86,34 @@ class PinEdgeTests(unittest.TestCase):
         self.assertEqual([n["pins"] for n in reviewed[page]["nets"]],
                          [[[refs[ref], pin] for ref, pin in pins] for pins in EXPECTED])
 
+    def test_post_normalization_changes_bind_exact_receipt_without_replacing_raw_reply(self):
+        from eda_agent.schematic_blocks import accepted_drawing
+        raw = draft()
+        # Start with canonical pins: the annotation alone must select the final receipt.
+        raw = raw.model_copy(update={"drawing": normalize_pin_edges(raw.drawing, self.parts, SHARED)})
+        raw = raw.model_copy(update={"drawing": raw.drawing.model_copy(
+            update={"verified_pin_notes": {"U2": "unverified agent prose"}})})
+
+        def fake_agent(_backend, prompt, _type, **kw):
+            kw["response_file"].write_text(raw.model_dump_json(), encoding="utf-8")
+            return raw
+
+        def annotate(drawing, *_args, **_kwargs):
+            return drawing.model_copy(update={"verified_pin_notes": {"U2": "PAD A=2 K=4"}})
+
+        with (patch("eda_agent.schematic_blocks.run_structured", side_effect=fake_agent),
+              patch("eda_agent.indicator_polarity.annotate", side_effect=annotate)):
+            result = workflow.draw_function_block(self.state)
+        record = result["block_records"]["ldo_3v3"]
+        self.assertEqual(record["status"], "saved")
+        self.assertNotIn("normalized_pin_edges", record)
+        self.assertEqual(record["canonical_drawing_response"], 4)
+        self.assertEqual((self.folder / "drawing-04.json").read_text(encoding="utf-8"), raw.model_dump_json())
+        canonical = accepted_drawing(self.output, self.plan.blocks[0], record)
+        self.assertEqual(canonical.verified_pin_notes, {"U2": "PAD A=2 K=4"})
+        (self.folder / "drawing-04.canonical.json").write_text(raw.model_dump_json(), encoding="utf-8")
+        self.assertIsNone(accepted_drawing(self.output, self.plan.blocks[0], record))
+
     def test_ambiguous_mixed_unknown_or_unplaced_edge_is_not_converted(self):
         for edges in [[("U2-9", "+5V")], [("C8-1", "U2-3")], [("U2-3", "GND")], [("+5V", "+5V")],
                       [("U2-3", "+5V"), ("U2", "3")], [("U2-3", "C9-01")], [("U2-3", "u2-3")]]:

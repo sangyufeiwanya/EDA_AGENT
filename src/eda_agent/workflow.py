@@ -26,7 +26,7 @@ from .run_runtime import RunInterrupted, RunRuntime, current_runtime
 from .schematic_ai import DESIGN_REPORT, PartEvidence, apply_draft, draft_schematic, resolve_lcsc_datasheet
 from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceMismatch, BlockPlan, BlockReply, InterfaceIssue, InterfaceRepair, InterfaceRepairReply, MaterialReply, RedrawOnly,
                                acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
-                               draw_block, drawing_digest, plan_blocks,
+                               draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance
 from .schematic_drawing import StubConflict, normalize_pin_edges
@@ -844,12 +844,10 @@ def draw_function_block(state: State) -> dict:
             raise DesignError(f"功能块使用了未经核验的器件：{', '.join(sorted(extra))}")
         if problem := expanded_template_error(block, context["port_contract"], reply.drawing):
             raise DesignError(problem)
+        source_digest = drawing_digest(reply.drawing)
         canonical = normalize_pin_edges(reply.drawing, context["parts"], block.shared)
         if canonical is not reply.drawing:
             reply = reply.model_copy(update={"drawing": canonical})
-            # Preserve the original agent response. Technical review uses the exact rendered draft and digest.
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
         placements = {p.ref: p.part for p in reply.drawing.placements}
         if block.ldo_role == "none" and load_envelope.task_requires_proof(inputs.task):
@@ -903,16 +901,29 @@ def draw_function_block(state: State) -> dict:
             if drawn is not None and (ref, pin) not in drawn.pins:
                 raise DesignError(f"{net} 须连接修订确认的真实端点 {ref}.{pin}，不能仅添标签或换接其他引脚。")
 
+        changed = drawing_digest(reply.drawing) != source_digest
+
         def preflight(candidate, refs):
             if usage:
                 material_usage.verify_redraw(state, block, record, usage, reply, candidate, refs)
-            else:
+            elif strap:
                 strap_repair.verify_recovery(state, block, reply, audit, candidate, refs)
+            if changed:
+                # Compare the final model, after every normalization and verified
+                # annotation, to the raw response. Preserve both artifacts.
+                path = drawing_report(inputs.output, block, {**record, "drawing_response": attempt,
+                                                             "canonical_drawing_response": attempt})
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(reply.model_dump_json(indent=2), encoding="utf-8")
+                except OSError as error:
+                    raise DesignError(f"最终规范化绘图回执无法保存：{path.name} · {error}") from error
+                record["canonical_drawing_response"] = attempt
 
         try:
             snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
                                                 previous_refs=record.get("references"),
-                                                before_write=preflight if strap or usage else None)
+                                                before_write=preflight if strap or usage or changed else None)
         except StubConflict as conflict:
             if strap or usage:
                 raise  # A selected historical draft does not authorize unrelated movement.

@@ -564,7 +564,8 @@ def drawing_digest(drawing: CompactDrawing) -> str:
 
 def drawing_report(output: Path, block: Block, record: dict) -> Path:
     attempt = record.get("drawing_response") or record.get("drawing_attempt", 0)
-    normalized = attempt in (record.get("normalized_pin_edges"), record.get("normalized_placements"))
+    normalized = attempt in (record.get("normalized_pin_edges"), record.get("normalized_placements"),
+                             record.get("canonical_drawing_response"))
     suffix = ".canonical.json" if normalized else ".json"
     if record.get("erc_response") == attempt:
         tag = record.get("erc_receipt_tag", "")
