@@ -6,8 +6,10 @@ rails, or general diode circuits, and never silently swaps an endpoint.
 """
 import re
 from collections import Counter, defaultdict
+from hashlib import sha256
 from types import SimpleNamespace
 
+from . import load_envelope, sexp
 from .materials import properties
 from .schematic_drawing import symbol_pins
 from .spec import DesignError
@@ -127,3 +129,136 @@ def exported_issues(xml, materials):
         nets.append(SimpleNamespace(name=name, pins=nodes, shared=not name.startswith("/")))
     drawing = SimpleNamespace(placements=placements, nets=nets, no_connects=no_connects)
     return list(reversed_indicators(drawing, materials))
+
+
+PIN_NOTE = "Physical pads"
+
+
+def requested(task):
+    return bool(re.search(r"\bLED\b|发光二极管", task or "", re.I) and re.search(
+        r"(?:原理图|图面).{0,30}(?:极性|阳极|阴极)|"
+        r"(?:极性|阳极|阴极).{0,30}(?:原理图|图面)|"
+        r"(?:schematic|drawing).{0,55}(?:pad polarity|anode|cathode)|"
+        r"(?:pad polarity|anode|cathode).{0,55}(?:schematic|drawing)",
+        task or "", re.I))
+
+
+def owns_indicator(block):
+    return bool(re.search(r"(?:indicator|指示).{0,16}(?:LED|发光二极管)|"
+                          r"(?:LED|发光二极管).{0,16}(?:indicator|指示)|"
+                          r"\bLED\b", f"{block.title} {block.scope}", re.I))
+
+
+def numbered_roles(text):
+    """Explicit co-located named pad assignments; not a package-position guess."""
+    number = r"(?P<p>[1-9][0-9]{0,2})"
+    role = r"(?P<r>anode|cathode|阳极|阴极)"
+    variants = (
+        rf"(?<![.\w])(?:pin|pad|terminal|引脚|焊盘)\s*{number}\s*[:=–—-]?\s*{role}\b",
+        rf"\b{role}\s*(?:[:=–—-]\s*|\(\s*)(?:pin|pad|terminal|引脚|焊盘)\s*{number}\b",
+        rf"(?im)^\s*{number}(?:[.):=]\s*|\s+){role}\s*$",
+        rf"(?im)^\s*{role}\s+{number}\s*$",
+    )
+    hits = []
+    for pattern in variants:
+        for m in re.finditer(pattern, text, re.I):
+            role_name = "A" if m["r"].casefold() in {"anode", "阳极"} else "K"
+            hits.append((role_name, m["p"], m.start(), m.end()))
+    pairs = {role: {p for r, p, _, _ in hits if r == role} for role in ("A", "K")}
+    if not all(len(v) == 1 for v in pairs.values()):
+        return None
+    found = {role: next(iter(v)) for role, v in pairs.items()}
+    if found["A"] == found["K"] or not any(abs(a[2]-k[2]) <= 220 for a in hits for k in hits
+                                           if a[0] == "A" and k[0] == "K"):
+        return None
+    return found
+
+
+def manufacturer_witness(part, resolver):
+    from pypdf.errors import DependencyError, PdfReadError
+    code = part.lcsc_part
+    linked = resolver(part.model_copy(update={"datasheet_url": f"https://www.lcsc.com/datasheet/{code}.pdf"}))
+    if not re.fullmatch(r"https://datasheet\.lcsc\.com/datasheet/pdf/[a-f0-9]{32}\.pdf\?productCode="
+                        + re.escape(code), linked):
+        raise DesignError("无同料号原厂 PDF 链接，不能生成已核验焊盘标注")
+    try:
+        data = load_envelope._download(linked)
+        pages = load_envelope._pages(data)
+        extracted = [page.extract_text() or "" for page in pages]
+        # Never use an unbound mirror or a PDF for a same-family order code.
+        order = re.compile(r"(?<![a-z0-9/-])" + re.escape(part.mpn) + r"(?![a-z0-9/-])", re.I)
+        sources = [(linked, data, pages, extracted)]
+        if load_envelope.original_publisher(extracted, part.datasheet_url) and part.datasheet_url != linked:
+            direct = load_envelope._download(part.datasheet_url)
+            direct_pages = load_envelope._pages(direct)
+            sources.append((part.datasheet_url, direct, direct_pages, [x.extract_text() or "" for x in direct_pages]))
+        for source, content, document, texts in sources:
+            if not any(order.search(text) for text in texts):
+                continue
+            matches = []
+            for n, (page, text) in enumerate(zip(document, texts, strict=True), 1):
+                for representation in (text, page.extract_text(extraction_mode="layout") or ""):
+                    if roles := numbered_roles(representation):
+                        matches.append((n, roles))
+            if matches and all(roles == matches[0][1] for _, roles in matches):
+                return {"lcsc_part": code, "mpn": part.mpn, "pdf": source, "sku_pdf": linked,
+                        "sha256": sha256(content).hexdigest(), "page": matches[0][0], "roles": matches[0][1]}
+    except (OSError, ValueError, PdfReadError, DependencyError, NotImplementedError) as error:
+        raise DesignError(f"同料号极性 PDF 无法核读：{type(error).__name__}") from error
+    raise load_envelope.NoAffirmativeEvidence("原厂文档未找到绑定准确型号的数字焊盘极性，不能从封装标记猜编号")
+
+
+def text_for(part, witness):
+    pins = _pins(part)
+    roles = witness.get("roles", {})
+    if (witness.get("lcsc_part") != part.code or witness.get("mpn") != part.mpn or
+            set(roles) != {"A", "K"} or not all(isinstance(v, str) and v.isdigit() for v in roles.values()) or
+            {roles.get("A"), roles.get("K")} != set(pins) or
+            pins[roles["A"]] not in {"A", "ANODE"} or pins[roles["K"]] not in {"K", "CATHODE"}):
+        raise DesignError(f"{part.code} 原厂数字焊盘极性与当前符号、物理封装或型号不一致")
+    return f"PAD A={roles['A']} K={roles['K']}"
+
+
+def annotate(drawing, materials, verified, *, required):
+    notes = {}
+    if required:
+        for placed in drawing.placements:
+            part = materials.parts.get(placed.part)
+            if part and properties(part.symbol).get("Reference", "").upper() == "LED":
+                if placed.part not in verified:
+                    raise DesignError(f"{placed.ref} 缺少原厂数字焊盘极性，不能只在摘要填入极性")
+                notes[placed.ref] = text_for(part, verified[placed.part])
+        if not notes:
+            raise DesignError("本功能块须放置已核验极性的 LED，并在原理图中显示物理焊盘")
+    return drawing.model_copy(update={"verified_pin_notes": notes})
+
+
+def check_visible(project, owners, native, materials, verified):
+    expected = {}
+    for comp in native.findall("./components/comp"):
+        ref = comp.get("ref", "")
+        code = comp.findtext("./fields/field[@name='LCSC Part']")
+        part = materials.parts.get(code)
+        if not part or properties(part.symbol).get("Reference", "").upper() != "LED":
+            continue
+        if code not in verified or comp.findtext("./fields/field[@name='MPN']") != part.mpn:
+            raise DesignError(f"{ref} 最终网表缺少准确型号的极性证据")
+        expected[ref] = text_for(part, verified[code])
+    if not expected:
+        raise DesignError("最终网表没有用户要求带焊盘极性标注的 LED")
+    for sheet in {owners.get(ref) for ref in expected}:
+        if not sheet:
+            raise DesignError("无法定位 LED 实际图页")
+        tree = sexp.read(project / sheet)
+        seen = set()
+        for symbol in sexp.children(tree, "symbol"):
+            ref = properties(symbol).get("Reference", "")
+            if ref not in expected:
+                continue
+            for prop in sexp.children(symbol, "property"):
+                if (prop[1:3] == [PIN_NOTE, expected[ref]] and (fx := sexp.child(prop, "effects")) and
+                        not any(str(item) == "hide" for item in fx[1:] if not isinstance(item, list)) and
+                        not sexp.child(fx, "hide")):
+                    seen.add(ref)
+        if seen != {ref for ref in expected if owners.get(ref) == sheet}:
+            raise DesignError("最终原理图缺少可见、与原厂核验一致的物理焊盘极性标注：" + str(sheet))

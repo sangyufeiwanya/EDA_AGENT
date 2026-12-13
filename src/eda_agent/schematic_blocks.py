@@ -378,6 +378,12 @@ continuous minimum external load, recommended input limits and the paragraph/pag
 A typical test point or quiescent current is not a continuous guarantee. The workflow independently opens the manufacturer's PDF linked for the exact LCSC code. Prefer an explicit zero-load statement or a Recommended Operating Conditions table listing 0 mA as the minimum. If a previous document failed, do not repeat its SKU and URL; cite an actual newer PDF from the same publisher or propose another independently documented type. Multiple verified alternatives are allowed; use brief source_locator values (section, page and key phrase only). If the provisional regulator
 can't meet the envelope, choose an unpinned alternative with verified specifications. Do not add a
 fictional fixed resistor or demand user approval for a value the user did not specify.
+When require_led_pad_note is true, source a two-terminal LED with an exact orderable part number
+and a manufacturer PDF with selectable text explicitly mapping both numbered pads to anode and cathode
+(e.g. wording 'Pin 1: Cathode' and 'Pin 2: Anode', not a suggested pin order). A graphic that only marks
+the cathode side, a web listing, or generic package convention is not enough. Confirm the supplier-linked
+datasheet is for the exact C-number and the table agrees with the imported symbol and footprint. Do not
+repeat rejected_led_pad_sources; identify another documented candidate unless the user's exact part is locked.
 For each regulator's output capacitor, use its exact datasheet's effective capacitance and any
 explicit ESR interval, then independently check the proposed cap's tolerance, bias and documented ESR.
 Do not infer compatibility from a regulator family name or capacitance alone; if no candidate supports
@@ -441,7 +447,9 @@ project_usage, when present, records checked connections for this block only. Ke
 Do not request missing_materials just to correct an application note on an already verified component.
 Start with required scope only; do not add optional power indicators unless the user/task needs one.
 For a required polarized indicator, match the exact manufacturer's polarity diagram to the imported
-numbered pads. Never substitute common package conventions for the exact pinout.
+numbered pads. Never substitute common package conventions for the exact pinout. When verified_led_pad_sources
+is present, use those exact A/K physical pin numbers; the renderer writes the visible pad note. Do not put
+an unverified note into the draft or change the value field to carry documentation.
 Use distinct nets for distinct supply, ground, output and flying terminals. Keep valid neighboring connections
 unchanged when correcting a pin mapping. Names such as J_PWR describe function only. The parts list gives
 orderable types, not quantity limits: use the same C-number with separate physical references as often as

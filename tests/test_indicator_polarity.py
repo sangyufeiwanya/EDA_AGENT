@@ -1,12 +1,15 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 from eda_agent import indicator_polarity, sexp
 from eda_agent.materials import ImportedPart, footprint_signature
-from eda_agent.schematic_drawing import CompactDrawing
+from eda_agent.schematic import blank_schematic
+from eda_agent.schematic_drawing import CompactDrawing, render_drawing
 from eda_agent.spec import DesignError
 
 
@@ -70,3 +73,63 @@ class IndicatorPolarityTests(unittest.TestCase):
         for node in xml.findall(".//node[@ref='D8']"):
             node.set("pin", "1" if node.get("pin") == "2" else "2")
         self.assertEqual(indicator_polarity.exported_issues(xml, library), [])
+
+
+    def test_visible_pad_note_uses_real_footprint_pin_mapping(self):
+        library = SimpleNamespace(parts={"C3": part("C3", "LED", ["K", "A"]),
+                                         "C4": part("C4", "R", ["1", "2"])})
+        base = drawing(led="C3").model_copy(update={"verified_pin_notes": {"D1": "fake claim"}})
+        witness = {"lcsc_part": "C3", "mpn": "SYNTHETIC", "roles": {"A": "2", "K": "1"}}
+        self.assertEqual(indicator_polarity.annotate(base, library, {}, required=False).verified_pin_notes, {})
+        for bad in ({}, {"C3": {**witness, "roles": {"A": "1", "K": "2"}}},
+                    {"C3": {**witness, "mpn": "OTHER"}}, {"C3": {**witness, "lcsc_part": "C44"}}):
+            with self.assertRaises(DesignError):
+                indicator_polarity.annotate(base, library, bad, required=True)
+        d = indicator_polarity.annotate(base, library, {"C3": witness}, required=True)
+        # Supply and ground become shared ports to keep the fixture compact.
+        d = d.model_copy(update={"nets": [n.model_copy(update={"shared": len(n.pins) == 1}) for n in d.nets]})
+        sheet = render_drawing(blank_schematic("fixture"), "fixture", d, library)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "fixture.kicad_sch"
+        xml = ET.fromstring('<export><components><comp ref="D1"><fields>'
+            '<field name="LCSC Part">C3</field><field name="MPN">SYNTHETIC</field></fields></comp>'
+            '</components></export>')
+        owners = {"D1": path.name}
+        path.write_text(sheet.source, encoding="utf-8")
+        indicator_polarity.check_visible(root, owners, xml, library, {"C3": witness})
+        raw = sexp.parse(sheet.source)
+        placed = next(s for s in sexp.children(raw, "symbol")
+                      if any(p[1:3] == ["Reference", "D1"] for p in sexp.children(s, "property")))
+        prop = next(p for p in sexp.children(placed, "property") if p[1] == "Physical pads")
+        prop[2] = "PAD A=1 K=2"
+        path.write_text(sexp.dumps(raw), encoding="utf-8")
+        with self.assertRaises(DesignError):
+            indicator_polarity.check_visible(root, owners, xml, library, {"C3": witness})
+        prop[2] = "PAD A=2 K=1"
+        sexp.child(prop, "effects").append(sexp.node("hide", sexp.Symbol("yes")))
+        path.write_text(sexp.dumps(raw), encoding="utf-8")
+        with self.assertRaises(DesignError):
+            indicator_polarity.check_visible(root, owners, xml, library, {"C3": witness})
+
+    def test_numbered_source_bound_to_exact_order_code(self):
+        from eda_agent.schematic_ai import PartCandidate
+        candidate = PartCandidate(refs=["D1"], mpn="ORDER-RED", lcsc_part="C77",
+          datasheet_url="https://example.org/spec.pdf", ratings="red", pin_mapping="fixture", package_and_pads="fixture")
+        linked = "https://datasheet.lcsc.com/datasheet/pdf/" + "cd"*16 + ".pdf?productCode=C77"
+        for text, accepted in (
+            ("ORDER-RED\nTerminal 1: Cathode   Terminal 2: Anode", True),
+            ("ORDER-RED\n1.Cathode\n2.Anode", True),
+            ("ORDER-RED\nTerminal 1: Cathode   Terminal 2: Anode\nPad 1: Anode", False),
+            ("ORDER-RED-TR\nTerminal 1: Cathode   Terminal 2: Anode", False),
+            ("ORDER-RED\nThe cathode side has a black mark.", False),
+        ):
+            with self.subTest(text=text), patch.object(indicator_polarity.load_envelope,"_download",return_value=b"%PDF-dummy"), \
+                    patch.object(indicator_polarity.load_envelope,"_pages",return_value=[
+                        SimpleNamespace(extract_text=lambda **kwargs: text)]):
+                if accepted:
+                    witness=indicator_polarity.manufacturer_witness(candidate,lambda _:linked)
+                    self.assertEqual(witness["roles"],{"A":"2","K":"1"})
+                    self.assertEqual(witness["page"],1)
+                else:
+                    with self.assertRaises(DesignError):
+                        indicator_polarity.manufacturer_witness(candidate,lambda _:linked)

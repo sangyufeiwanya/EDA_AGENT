@@ -452,6 +452,10 @@ def resolve_block_materials(state: State) -> dict:
         context["material_accessories"] = record["material_accessories"]
     require_load_proof = load_envelope.needed(inputs.task, block)
     required_vin = load_envelope.nominal_input(inputs.task)
+    require_led_proof = indicator_polarity.requested(inputs.task) and indicator_polarity.owns_indicator(block)
+    if require_led_proof:
+        context["require_led_pad_note"] = True
+        context["rejected_led_pad_sources"] = record.get("rejected_led_pad_sources", [])
     if require_load_proof:
         context["required_ldo_operating_conditions"] = {
             "minimum_possible_external_output_load_ma": 0, "specified_nominal_input_v": required_vin,
@@ -487,6 +491,7 @@ def resolve_block_materials(state: State) -> dict:
         problems = []
         failed = []
         envelope_problems = []
+        led_problems = []
         for candidate in reply.materials:
             try:
                 candidate = sourcing.with_catalog_number(candidate, catalog)
@@ -595,6 +600,28 @@ def resolve_block_materials(state: State) -> dict:
                             continue
                     local_evidence[part.lcsc_part] = {**proof.model_dump(mode="json"),
                         "datasheet_url": part.datasheet_url, "source_witness": witness}
+                if require_led_proof and properties(imported.symbol).get("Reference", "").upper() == "LED":
+                    rejected = record.setdefault("rejected_led_pad_sources", [])
+                    verified = record.setdefault("verified_led_pad_sources", {})
+                    candidate_key = {"code": part.lcsc_part, "mpn": part.mpn, "url": part.datasheet_url}
+                    if sourcing.mentions(inputs.task or "", part.mpn) or sourcing.mentions(inputs.task or "", part.lcsc_part):
+                        record["led_pad_locked_code"] = part.lcsc_part
+                    if record.get("led_pad_locked_code", part.lcsc_part) != part.lcsc_part:
+                        problems.append(f"原始任务已固定 {record['led_pad_locked_code']}，不能换 LED 来绕过焊盘证据")
+                        continue
+                    try:
+                        if candidate_key in rejected:
+                            raise load_envelope.NoAffirmativeEvidence("同一料号文档已核对且缺数字焊盘极性")
+                        check = verified.get(part.lcsc_part)
+                        if check is None:
+                            check = indicator_polarity.manufacturer_witness(part, resolve_lcsc_datasheet)
+                        indicator_polarity.text_for(imported, check)
+                        verified[part.lcsc_part] = check
+                    except DesignError as error:
+                        if isinstance(error, load_envelope.NoAffirmativeEvidence) and candidate_key not in rejected:
+                            rejected.append(candidate_key)
+                        led_problems.append(f"{part.lcsc_part} {part.mpn} · {error}；请提供可机器复核的准确数字引脚表，或选未锁定的可核验器件。")
+                        continue
                 materials.register(imported)
                 evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
                 codes.append(part.lcsc_part)
@@ -605,6 +632,10 @@ def resolve_block_materials(state: State) -> dict:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
             if code in evidence and code in materials.parts:
+                if (require_led_proof and properties(materials.parts[code].symbol).get("Reference", "").upper() == "LED"
+                        and code not in record.get("verified_led_pad_sources", {})):
+                    led_problems.append(f"{code} 已导入，但没有本块可复用的原厂数字焊盘证据，请重新提交同一准确料号和厂商文档。")
+                    continue
                 if require_load_proof and load_envelope.regulator_like(
                         materials.parts[code], PartEvidence.model_validate(evidence[code])):
                     local = record.get("ldo_operating_evidence", {})
@@ -617,6 +648,8 @@ def resolve_block_materials(state: State) -> dict:
                 problems.append(f"{code} 尚未通过来源核验")
         if require_load_proof and not any(row.get("source_witness") for row in record.get("ldo_operating_evidence", {}).values()):
             problems.extend(envelope_problems)
+        if require_led_proof and not set(codes).intersection(record.get("verified_led_pad_sources", {})):
+            problems.extend(led_problems or ["本页电源指示 LED 未取得原厂数字焊盘极性证据"])
         record["codes"] = list(dict.fromkeys(codes))
         fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
         if record.get("awaiting_drawing_materials") and fresh:
@@ -751,6 +784,8 @@ def draw_function_block(state: State) -> dict:
                    "material_confirmations": record.get("material_confirmations", [])}
         if operating := record.get("ldo_operating_evidence"):
             context["ldo_operating_evidence"] = operating
+        if record.get("verified_led_pad_sources"):
+            context["verified_led_pad_sources"] = record["verified_led_pad_sources"]
         material_usage.project_context(context, "part_evidence", record.get("material_usages"))
         if guard and guard["finding"] not in context["findings"]:
             context["findings"] = [guard["finding"], *context["findings"]]
@@ -836,6 +871,10 @@ def draw_function_block(state: State) -> dict:
             if not placed_regulators or (placed_regulators - witnessed):
                 raise DesignError("放置的稳压器没有本块已通过的连续轻载工况证据；须使用已验收料号，不能仅增加电容或上拉来代替")
         indicator_polarity.validate(reply.drawing, materials)
+        if indicator_polarity.requested(inputs.task) or reply.drawing.verified_pin_notes:
+            drawing = indicator_polarity.annotate(reply.drawing, materials, record.get("verified_led_pad_sources", {}),
+                        required=indicator_polarity.requested(inputs.task) and indicator_polarity.owns_indicator(block))
+            reply = reply.model_copy(update={"drawing": drawing})
         assembly.validate_drawing(record, reply.drawing)
         material_usage.validate_retained(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
@@ -1514,6 +1553,16 @@ def verify_schematic(state: State) -> dict:
                 return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                         "failed_stage": "verify_schematic",
                         "reason": "最终 KiCad 网表输出电容与原厂窗口不符：" + "；".join(conflicts)}
+    if indicator_polarity.requested(inputs.task) and not inputs.layout_only and "block_plan" in state:
+        verified_led = {code: proof for row in state["block_records"].values()
+                        for code, proof in row.get("verified_led_pad_sources", {}).items()}
+        try:
+            indicator_polarity.check_visible(inputs.output,
+                decoupling.component_owners(state["snapshot"], state["schematic_project"].name),
+                load_netlist_xml(netlist), state["materials"], verified_led)
+        except DesignError as error:
+            return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                    "failed_stage": "verify_schematic", "reason": str(error)}
     checks = pin_contracts.check_export(state["schematic_project"], state["snapshot"], state["materials"], netlist)
     if invalid := [pin_contracts.finding(check) for check in checks.values() if check["errors"]]:
         # A resumed verify stage may predate the reviewed pin tables. Do not

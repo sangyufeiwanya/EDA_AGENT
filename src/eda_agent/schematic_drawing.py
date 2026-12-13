@@ -39,6 +39,7 @@ class CompactDrawing(DrawingRecord):
     nets: list[Net]
     no_connects: list[tuple[str, str]]
     power_flags: list[str] = Field(default_factory=list)
+    verified_pin_notes: dict[str, str] = Field(default_factory=dict)
 
 
 def normalize_pin_edges(drawing: CompactDrawing, parts: dict, shared: list[str]) -> CompactDrawing:
@@ -230,6 +231,10 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
             ("Footprint", part.footprint_id, 0, True), ("MPN", part.mpn, 0, True),
         ):
             placed.append(node("property", field, value, node("at", x, mm(y + dy), 0), effects(hidden)))
+        if placement.unit == 1 and (note := drawing.verified_pin_notes.get(ref)):
+            # A visible part-bound field, kept separate from Value/BOM.
+            placed.append(node("property", "Physical pads", note, node("at", x, mm(y + value_y + 2.54), 0),
+                               effects()))
         placed.append(node("instances", node("project", project, node("path", instance or f"/{schematic.root_id}",
                                                                      node("reference", ref), node("unit", placement.unit)))))
         tree.append(placed)
