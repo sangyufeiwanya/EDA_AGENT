@@ -8,7 +8,7 @@ import re
 from hashlib import sha256
 from io import BytesIO
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -98,49 +98,120 @@ NO_MINIMUM = re.compile(r"(?:there is |has |with )?no (?:required )?minimum (?:e
                         r"load(?: current)?(?: requirement(?:s)?| (?:is )?(?:required|needed))")
 DOES_NOT_NEED = re.compile(r"(?:does|do) not require (?:a |any )?(?:minimum|external) "
                            r"(?:external )?(?:output )?load(?: current)?\b")
+REGULATED_WITHOUT_LOAD = re.compile(r"\bstable and in regulation (?:with no load|without (?:a )?load)\b")
 STABLE_AT_ZERO = re.compile(r"\bstable (?:at|with|down to) 0(?:[.,]0+)?\s*ma(?: of)? "
                             r"(?:external |output )?load current\b")
 
 
 def affirmative_excerpt(text):
     normalized = " ".join(text.casefold().split())
-    for pattern in (NO_MINIMUM, DOES_NOT_NEED, STABLE_AT_ZERO):
+    for pattern in (NO_MINIMUM, DOES_NOT_NEED, STABLE_AT_ZERO, REGULATED_WITHOUT_LOAD):
         for hit in pattern.finditer(normalized):
             prefix = normalized[max(0, hit.start() - 35):hit.start()]
-            if pattern is STABLE_AT_ZERO and re.search(r"(?:not|never|unstable|not guaranteed)\s*$", prefix):
+            if pattern in (STABLE_AT_ZERO, REGULATED_WITHOUT_LOAD) and re.search(r"(?:not|never|unstable|not guaranteed)\s*$", prefix):
                 continue
             return hit[0]
     return None
 
 
-def pdf_witness(part, resolver):
-    # Fetch the document bound by the vendor's exact SKU, not a model-supplied
-    # URL belonging to another manufacturer's device with a similar part name.
+
+class NoAffirmativeEvidence(DesignError):
+    """Document was read but had no admissible operating evidence."""
+
+
+class _SameHost(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        first, new = urlsplit(req.full_url), urlsplit(newurl)
+        if new.scheme != "https" or new.hostname != first.hostname or new.username or new.password or new.port not in {None, 443}:
+            raise DesignError("PDF 跳转出已核实发布者")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download(url):
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.lcsc.com/"})
+    with build_opener(_SameHost()).open(request, timeout=12) as response:
+        data = response.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024 or not data.startswith(b"%PDF-"):
+        raise DesignError("原厂文档非可读取的有界 PDF")
+    return data
+
+
+def _pages(data):
     from pypdf import PdfReader
-    from pypdf.errors import PdfReadError
+    pdf = PdfReader(BytesIO(data), strict=False)
+    if pdf.is_encrypted and not pdf.decrypt(""):
+        raise DesignError("原厂 PDF 需要密码，保持未核验")
+    return list(pdf.pages[:48])
+
+
+def recommended_zero_row(text):
+    rows = text.splitlines()
+    for i, line in enumerate(rows):
+        if not re.fullmatch(r"\s*(?:\d+(?:\.\d+)*\s+)?recommended operating conditions\s*", line, re.I):
+            continue
+        columns = False
+        for line in rows[i+1:i+23]:
+            if re.match(r"\s*\d+(?:\.\d+)+\s+\S", line):
+                break
+            if re.search(r"\bmin\b.*\bmax\b.*\bunit\b", line, re.I):
+                columns = True
+            m = re.fullmatch(r"\s*(?:i\s*(?:out|load)\s+)?(?:output|load) current\s+0(?:\.0+)?"
+                             r"\s+(?:[—–-]\s+)?([0-9]+(?:\.[0-9]+)?)\s+(m?a)\s*", line, re.I)
+            if columns and m and float(m[1]) > 0:
+                return " ".join(line.split())
+    return None
+
+
+def original_publisher(texts, url):
+    target = urlsplit(url)
+    host = target.hostname or ""
+    if (target.scheme != "https" or not re.fullmatch(r"www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
+            or host.endswith(".lcsc.com") or target.username or target.password
+            or target.port not in {None, 443} or not target.path.strip("/")):
+        return False
+    # A host stated by the Agent or an MPN shared by multiple vendors is not
+    # authority. Require a repeated imprint in the SKU-linked publisher PDF.
+    token = re.compile(r"(?<![.a-z0-9-])" + re.escape(host) + r"(?![.a-z0-9-])", re.I)
+    hits = [bool(token.search(text)) for text in texts[:5]]
+    return bool(hits and hits[0] and sum(hits) >= 2)
+
+
+def _extract(pages, texts):
+    for i, (page, text) in enumerate(zip(pages, texts, strict=True), 1):
+        if excerpt := affirmative_excerpt(text):
+            return i, excerpt, "explicit_statement"
+        if "recommended operating conditions" in text.casefold():
+            if excerpt := recommended_zero_row(page.extract_text(extraction_mode="layout") or ""):
+                return i, excerpt, "recommended_conditions"
+    return None
+
+
+def pdf_witness(part, resolver):
+    from pypdf.errors import DependencyError, PdfReadError
 
     code = part.lcsc_part
-    viewer = f"https://www.lcsc.com/datasheet/{code}.pdf"
-    linked = resolver(part.model_copy(update={"datasheet_url": viewer}))
+    linked = resolver(part.model_copy(update={"datasheet_url": f"https://www.lcsc.com/datasheet/{code}.pdf"}))
     if not re.fullmatch(r"https://datasheet\.lcsc\.com/datasheet/pdf/[a-f0-9]{32}\.pdf\?productCode="
                         + re.escape(code), linked):
         raise DesignError("供应商没有返回可核实的同料号原厂 PDF，不能采信零负载声明")
-    limit = 8 * 1024 * 1024
     try:
-        with urlopen(Request(linked, headers={"User-Agent": "Mozilla/5.0",
-                    "Referer": "https://www.lcsc.com/"}), timeout=12) as response:
-            if urlsplit(response.url).hostname != "datasheet.lcsc.com" or response.url != linked:
-                raise DesignError("同料号原厂 PDF 跳转目标不一致")
-            payload = response.read(limit + 1)
-        if len(payload) > limit or not payload.startswith(b"%PDF-"):
-            raise DesignError("同料号原厂文档非可核实的有界 PDF")
-        pdf = PdfReader(BytesIO(payload), strict=False)
-        for i, page in enumerate(pdf.pages):
-            if i == 48:
-                break
-            if excerpt := affirmative_excerpt(page.extract_text() or ""):
-                return {"source_pdf": linked, "pdf_sha256": sha256(payload).hexdigest(),
-                        "pdf_page": i + 1, "excerpt": excerpt}
-    except (OSError, ValueError, PdfReadError) as e:
-        raise DesignError(f"同料号原厂 PDF 无法读取：{type(e).__name__}") from e
-    raise DesignError("同料号原厂 PDF 未找到可复核的连续零负载肯定条款；不能以典型工况或 Agent 声明替代")
+        data = _download(linked)
+        pages = _pages(data)
+        texts = [page.extract_text() or "" for page in pages]
+        if match := _extract(pages, texts):
+            number, excerpt, method = match
+            return {"source_pdf": linked, "pdf_sha256": sha256(data).hexdigest(),
+                    "pdf_page": number, "excerpt": excerpt, "method": method}
+        if original_publisher(texts, part.datasheet_url):
+            direct = _download(part.datasheet_url)
+            new_pages = _pages(direct)
+            new_texts = [page.extract_text() or "" for page in new_pages]
+            order = re.compile(r"(?<![a-z0-9-])" + re.escape(part.mpn) + r"(?![a-z0-9-])", re.I)
+            if any(order.search(page) for page in new_texts) and (match := _extract(new_pages, new_texts)):
+                number, excerpt, method = match
+                return {"source_pdf": part.datasheet_url, "pdf_sha256": sha256(direct).hexdigest(),
+                        "pdf_page": number, "excerpt": excerpt, "method": method,
+                        "sku_linked_pdf": linked, "sku_linked_sha256": sha256(data).hexdigest()}
+    except (OSError, ValueError, PdfReadError, DependencyError, NotImplementedError) as error:
+        raise DesignError(f"同料号原厂 PDF 无法读取：{type(error).__name__}") from error
+    raise NoAffirmativeEvidence("同料号原厂 PDF 未找到可复核的连续零负载肯定条款或推荐范围")

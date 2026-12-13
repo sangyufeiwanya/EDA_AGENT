@@ -66,3 +66,38 @@ class LoadEnvelopeTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertIsNone(envelope.affirmative_excerpt(source))
+
+
+    def test_zero_lower_bound_requires_the_normative_table_and_labeled_columns(self):
+        row = "IOUT        Output current    0       300      mA"
+        heading = "6.3   Recommended Operating Conditions"
+        columns = "                         MIN     NOM      MAX  UNIT"
+        self.assertEqual(envelope.recommended_zero_row("\n".join((heading, columns, row))),
+                         "IOUT Output current 0 300 mA")
+        for bad in ("\n".join(("6.3 Electrical Characteristics", columns, row)),
+                    "\n".join((heading, row)), "\n".join((heading, columns, "6.4 Typical", row)),
+                    "\n".join((heading, columns, row.replace(" 0 ", " 10 ")))):
+            self.assertIsNone(envelope.recommended_zero_row(bad))
+
+    def test_newer_manufacturer_pdf_must_match_sku_pdf_repeated_imprint(self):
+        imprint = ["Source www.example.invalid", "www.example.invalid"]
+        self.assertTrue(envelope.original_publisher(imprint, "https://www.example.invalid/spec.pdf"))
+        self.assertFalse(envelope.original_publisher(imprint, "https://www.other.invalid/spec.pdf"))
+        self.assertFalse(envelope.original_publisher(imprint[:1], "https://www.example.invalid/spec.pdf"))
+        self.assertFalse(envelope.original_publisher(imprint, "http://www.example.invalid/spec.pdf"))
+
+
+    def test_pdf_parser_dependency_error_becomes_a_bounded_material_error(self):
+        from unittest.mock import patch
+        from pypdf.errors import DependencyError
+        from eda_agent.schematic_ai import PartEvidence
+        from eda_agent.spec import DesignError
+
+        p = PartEvidence(refs=["U1"], lcsc_part=self.part.lcsc_part, mpn=self.part.mpn,
+                         datasheet_url=self.source, ratings="Fixture regulator", pin_mapping="exact",
+                         package_and_pads="instrument fixture")
+        linked = f"https://datasheet.lcsc.com/datasheet/pdf/{'1' * 32}.pdf?productCode={p.lcsc_part}"
+        with patch.object(envelope, "_download", return_value=b"%PDF-mock"), \
+                patch.object(envelope, "_pages", side_effect=DependencyError("AES helper missing")):
+            with self.assertRaisesRegex(DesignError, "PDF 无法读取"):
+                envelope.pdf_witness(p, lambda _: linked)

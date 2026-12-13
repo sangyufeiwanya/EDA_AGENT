@@ -362,7 +362,7 @@ resistor values, quoted part numbers and failed Agent proposals are not user-fix
 When required_ldo_operating_conditions is present, provide one ldo_operating_evidence entry for the
 regulator with the exact same C-number, MPN and datasheet_url as its material evidence, numeric
 continuous minimum external load, recommended input limits and the paragraph/page of that guarantee.
-A typical test point or quiescent current is not a continuous guarantee. The workflow independently opens the manufacturer's PDF linked for the exact LCSC code. Prefer an explicit positive statement such as 'no minimum load current requirement' or 'stable with 0 mA of load current'; absence of a minimum-load row is not proof. If the provisional regulator
+A typical test point or quiescent current is not a continuous guarantee. The workflow independently opens the manufacturer's PDF linked for the exact LCSC code. Prefer an explicit zero-load statement or a Recommended Operating Conditions table listing 0 mA as the minimum. If a previous document failed, do not repeat its SKU and URL; cite an actual newer PDF from the same publisher or propose another independently documented type. Multiple verified alternatives are allowed; use brief source_locator values (section, page and key phrase only). If the provisional regulator
 can't meet the envelope, choose an unpinned alternative with verified specifications. Do not add a
 fictional fixed resistor or demand user approval for a value the user did not specify.
 For an LDO, select from the exact device specifications for the actual idle-to-maximum load, not

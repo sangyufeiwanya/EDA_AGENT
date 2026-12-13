@@ -456,6 +456,7 @@ def resolve_block_materials(state: State) -> dict:
         context["required_ldo_operating_conditions"] = {
             "minimum_possible_external_output_load_ma": 0, "specified_nominal_input_v": required_vin,
             "provenance": "engineering idle/startup floor, not an exact resistor value or named user part"}
+        context["rejected_ldo_documents"] = record.get("ldo_document_rejections", [])
     catalog = sourcing.catalog(materials)
     context.update(sourcing.recovery_context(record, context, catalog))
     stage_backend = state["agent_backends"]["schematic_design"]
@@ -485,6 +486,7 @@ def resolve_block_materials(state: State) -> dict:
             reply = source_block(stage_backend, source_context, folder, inputs.output, attempt)
         problems = []
         failed = []
+        envelope_problems = []
         for candidate in reply.materials:
             try:
                 candidate = sourcing.with_catalog_number(candidate, catalog)
@@ -563,17 +565,26 @@ def resolve_block_materials(state: State) -> dict:
                               if claim.datasheet_url == candidate.datasheet_url else claim
                               for claim in reply.ldo_operating_evidence]
                     if issue := load_envelope.validate(part, claims, required_vin):
-                        problems.append(f"{part.lcsc_part} {part.mpn} · LDO 工况证据未通过：{issue}；"
+                        envelope_problems.append(f"{part.lcsc_part} {part.mpn} · LDO 工况证据未通过：{issue}；"
                                         "这是器件工况，不是用户锁定的缺料或电阻值。")
                         continue
                     local_evidence = record.setdefault("ldo_operating_evidence", {})
                     witness = local_evidence.get(part.lcsc_part, {}).get("source_witness")
                     if witness is None:
+                        key = {"lcsc_part": part.lcsc_part, "mpn": part.mpn,
+                               "submitted_url": part.datasheet_url}
+                        rejected = record.setdefault("ldo_document_rejections", [])
+                        if key in rejected:
+                            envelope_problems.append(f"{part.lcsc_part} {part.mpn} · 同一文档已核验且未证明所需工况；"
+                                                     "须提供同料号的不同原厂版本或可验证的其他未锁定器件。")
+                            continue
                         try:
                             witness = load_envelope.pdf_witness(part, resolve_lcsc_datasheet)
                         except DesignError as error:
-                            problems.append(f"{part.lcsc_part} {part.mpn} · {error}；"
-                                            "这不是用户锁定缺料，须补证或重新选择符合工况的未锁定器件。")
+                            if isinstance(error, load_envelope.NoAffirmativeEvidence):
+                                rejected.append(key)
+                            envelope_problems.append(f"{part.lcsc_part} {part.mpn} · {error}；"
+                                                     "这不是用户锁定缺料，须补证或重新选择符合工况的未锁定器件。")
                             continue
                     local_evidence[part.lcsc_part] = {**proof.model_dump(mode="json"),
                         "datasheet_url": part.datasheet_url, "source_witness": witness}
@@ -597,6 +608,8 @@ def resolve_block_materials(state: State) -> dict:
                 codes.append(code)
             elif all(code != candidate.lcsc_part for candidate in reply.materials):
                 problems.append(f"{code} 尚未通过来源核验")
+        if require_load_proof and not any(row.get("source_witness") for row in record.get("ldo_operating_evidence", {}).values()):
+            problems.extend(envelope_problems)
         record["codes"] = list(dict.fromkeys(codes))
         fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
         if record.get("awaiting_drawing_materials") and fresh:
