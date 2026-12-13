@@ -10,7 +10,7 @@ from io import BytesIO
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .schematic_drawing import symbol_pins
 from .spec import DesignError
@@ -30,6 +30,19 @@ class OperatingEvidence(BaseModel):
     recommended_input_max_v: float = Field(gt=0, le=1000, allow_inf_nan=False)
     source_locator: str = Field(min_length=3, max_length=320)
     continuous_guarantee: bool
+
+    @field_validator("source_locator", mode="before")
+    @classmethod
+    def compact_display_locator(cls, value):
+        # An advisory display string, not the manufacturer witness. Keep the
+        # original response artifact and the independently verified excerpt.
+        if not isinstance(value, str) or len(value) > 4096:
+            return value
+        compact = " ".join(value.split())
+        if len(compact) <= 320:
+            return compact
+        end = compact.rfind(" ", 240, 319)
+        return compact[:end if end >= 240 else 319] + "…"
 
 
 def task_requires_proof(task):

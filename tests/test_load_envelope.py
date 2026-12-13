@@ -14,6 +14,18 @@ class LoadEnvelopeTests(unittest.TestCase):
             minimum_continuous_output_load_ma=0, recommended_input_min_v=3.5,
             recommended_input_max_v=5.5, source_locator="section 6.3", continuous_guarantee=True)
 
+    def test_advisory_locator_length_does_not_discard_electrical_claim(self):
+        from pydantic import ValidationError
+        source = self.proof.model_dump()
+        source["source_locator"] = "Chapter 5 / Table 1, p.12. " + "explanatory detail " * 23
+        proof = envelope.OperatingEvidence.model_validate(source)
+        self.assertLessEqual(len(proof.source_locator), 320)
+        self.assertTrue(proof.source_locator.endswith("…"))
+        self.assertIsNone(envelope.validate(self.part, [proof], 5))
+        self.assertIn("输入电压", envelope.validate(self.part, [proof], 6))
+        with self.assertRaises(ValidationError):
+            envelope.OperatingEvidence.model_validate({**source, "source_locator": "a" * 4100})
+
     def test_positive_exact_zero_load_and_input_headroom(self):
         self.assertIsNone(envelope.validate(self.part, [self.proof], 5))
         self.assertIn("输入电压", envelope.validate(self.part, [self.proof], 5.6))
