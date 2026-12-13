@@ -860,7 +860,8 @@ def draw_function_block(state: State) -> dict:
                                   + "；如必须迁移实体器件，请提交跨页接口修订。")
         if load_envelope.needed(inputs.task, block):
             if issues := list(load_envelope.explicit_cap_conflicts(placements, [n.pins for n in reply.drawing.nets],
-                    design["materials"], record.get("ldo_operating_evidence", {}), materials.parts)):
+                    design["materials"], record.get("ldo_operating_evidence", {}), materials.parts,
+                    [n.name for n in reply.drawing.nets])):
                 repeated = record.get("ldo_output_conflicts") == issues
                 record["ldo_output_conflicts"] = issues
                 if repeated and not record.get("ldo_output_sourcing_requested") and (

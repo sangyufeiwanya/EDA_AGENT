@@ -4,7 +4,10 @@ The conservative inlet is a zero external load. The source witness is a
 bounded PDF extraction, not a certificate of circuit accuracy, sufficient
 headroom across all corners, or permission to add a load resistor.
 """
+import json
+import math
 import re
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -264,7 +267,8 @@ def pdf_witness(part, resolver):
         if match := _extract(pages, texts):
             number, excerpt, method = match
             return {"source_pdf": linked, "pdf_sha256": sha256(data).hexdigest(),
-                    "pdf_page": number, "excerpt": excerpt, "method": method, "output_capacitor_limits": output_esr_limit(texts)}
+                    "pdf_page": number, "excerpt": excerpt, "method": method, "output_capacitor_limits": output_esr_limit(texts),
+                    "capacitance_floors": capacitance_floors(texts)}
         if original_publisher(texts, part.datasheet_url):
             direct = _download(part.datasheet_url)
             new_pages = _pages(direct)
@@ -274,7 +278,8 @@ def pdf_witness(part, resolver):
                 number, excerpt, method = match
                 return {"source_pdf": part.datasheet_url, "pdf_sha256": sha256(direct).hexdigest(),
                         "pdf_page": number, "excerpt": excerpt, "method": method,
-                        "sku_linked_pdf": linked, "sku_linked_sha256": sha256(data).hexdigest(), "output_capacitor_limits": output_esr_limit(new_texts)}
+                        "sku_linked_pdf": linked, "sku_linked_sha256": sha256(data).hexdigest(), "output_capacitor_limits": output_esr_limit(new_texts),
+                        "capacitance_floors": capacitance_floors(new_texts)}
     except (OSError, ValueError, PdfReadError, DependencyError, NotImplementedError) as error:
         raise DesignError(f"同料号原厂 PDF 无法读取：{type(error).__name__}") from error
     raise NoAffirmativeEvidence("同料号原厂 PDF 未找到可复核的连续零负载肯定条款或推荐范围")
@@ -299,6 +304,101 @@ def output_esr_limit(pages):
     return None
 
 
+def capacitance_floors(pages):
+    """Read affirmative stability requirements, not typical BOM or nominal examples."""
+    found = {}
+    value = r"(?P<value>\d+(?:\.\d+)?)\s*[μµu]f"
+    for n, page in enumerate(pages, 1):
+        text = " ".join(page.casefold().split())
+        for direction in ("input", "output"):
+            lead = rf"(?P<effective>effective\s+)?{direction}\s+capacit(?:or|ance)"
+            patterns = (
+                rf"{lead}\s+(?:of\s+)?{value}\s*(?:or greater\s*)?(?:is\s+)?required",
+                rf"requires?\s+an?\s+{lead}\s+(?:of\s+)?{value}\s+or greater\s+to maintain stability",
+                rf"{lead}\s+(?:of\s+)?{value}\s+minimum\s+required for stability",
+            )
+            for pattern in patterns:
+                for match in re.finditer(pattern, text):
+                    number = float(match["value"])
+                    if number <= 0:
+                        continue
+                    row = {"minimum_uf": number, "pdf_page": n, "explicit_effective": bool(match["effective"])}
+                    current = found.get(direction)
+                    if not current or (row["explicit_effective"], number) > (
+                            current["explicit_effective"], current["minimum_uf"]):
+                        found[direction] = row
+    return found
+
+
+def _rail_volts(name):
+    label = name.rsplit("/", 1)[-1].upper().strip().lstrip("+")
+    match = re.fullmatch(r"(?:(?:VDD|VCC|VIN|VOUT)_?)?(?:([0-9]{1,2})(?:\.([0-9]+))?V|([0-9]{1,2})V([0-9]+))", label)
+    if not match:
+        return None
+    a, b, c, d = match.groups()
+    return float(f"{a or c}.{b or d or '0'}")
+
+
+def _samsung_curve(data, mpn):
+    html = data.decode("utf-8")
+    if not re.search(r"(?<![A-Z0-9])" + re.escape(mpn) + r"(?![A-Z0-9])", html):
+        return None
+    matches = re.findall(
+        r'"graphType"\s*:\s*"DCBias"\s*,\s*"dsDcFre"\s*:\s*1000\s*,\s*"dsDcSign"\s*:\s*1\.0\s*,'
+        r'\s*"chartList"\s*:\s*\[\s*\{\s*"asixYOption"\s*:\s*"DeltaC"\s*,\s*"data"\s*:\s*(\[.*?\])',
+        html, re.S)
+    if len(matches) != 1:
+        return None
+    try:
+        points = [(float(row["x"]), float(row["y"])) for row in json.loads(matches[0])]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v >= 0 and math.isfinite(pct) and -100 <= pct <= 100 for v, pct in points):
+        return None
+    # Some publisher curves append selected or calculated samples after the grid.
+    # Sort the same documented series; conflicting duplicate voltages are ambiguous.
+    points = sorted(set(points))
+    if (len(points) < 2 or points[0] != (0.0, 0.0)
+            or any(left[0] >= right[0] for left, right in zip(points, points[1:]))):
+        return None
+    return points
+
+
+@lru_cache(maxsize=96)
+def _bias_curve(mpn):
+    # Do not follow Agent-provided URLs. Bind full, imported ordering code
+    # to the exact packaging variant on the manufacturer's product graph.
+    if not re.fullmatch(r"CL[0-9]{2}[A-Z][0-9]{3}[A-Z0-9]{7}", mpn):
+        return None
+    url = f"https://product.samsungsem.com/mlcc/{mpn[:-1]}.do"
+    try:
+        request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with build_opener(_SameHost()).open(request, timeout=8) as response:
+            data = response.read(3 * 1024 * 1024 + 1)
+        if len(data) <= 3 * 1024 * 1024 and (points := _samsung_curve(data, mpn)):
+            return {"url": url, "sha256": sha256(data).hexdigest(), "points": points}
+    except (OSError, ValueError, DesignError):
+        pass
+    return None
+
+
+def _typical_at_bias(mpn, nominal, volts):
+    curve = _bias_curve(mpn.upper())
+    if curve:
+        points = curve["points"]
+        for (lo, y1), (hi, y2) in zip(points, points[1:]):
+            if lo <= volts <= hi:
+                change = y1 + (volts - lo) * (y2 - y1) / (hi - lo)
+                return nominal * (1 + change / 100), curve["url"], curve["sha256"]
+    return None
+
+
+def _nominal_uf(ratings):
+    matches = {float(x) for x in re.findall(
+        r"(?<![.\w])(\d+(?:\.\d+)?)\s*[uμµ]f\b", ratings.casefold())}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def _cap_esr(ratings):
     # Capture only an explicit ESR number in the proposed evidence; a typical
     # number above the limit does not prove suitability either. Absence or a
@@ -309,7 +409,7 @@ def _cap_esr(ratings):
     return float(matches[0][0]) * (0.001 if matches[0][1] else 1) if len(matches) == 1 else None
 
 
-def explicit_cap_conflicts(placements, nets, source_parts, checked, known_parts):
+def explicit_cap_conflicts(placements, nets, source_parts, checked, known_parts, net_names=()):
     from collections import defaultdict
     from .materials import properties
 
@@ -327,38 +427,70 @@ def explicit_cap_conflicts(placements, nets, source_parts, checked, known_parts)
     for ref, code in placements.items():
         proof = checked.get(code, {}).get("source_witness", {})
         cap_window = proof.get("output_capacitor_limits")
+        floors = proof.get("capacitance_floors") or {}
         part = known_parts.get(code)
-        if not cap_window or not part:
+        if not (cap_window or floors) or not part:
             continue
         ground = role_nets(ref, part, {"GND", "GROUND", "VSS"})
         output = role_nets(ref, part, {"OUT", "VOUT", "OUTPUT"})
         if len(output) != 1 or len(ground) != 1 or output == ground:
             continue
-        capacitors = []
-        for other_ref, other_code in placements.items():
-            other = known_parts.get(other_code)
-            if not other or properties(other.symbol).get("Reference") != "C":
+        def direct_caps(rail):
+            result = []
+            for other_ref, other_code in placements.items():
+                other = known_parts.get(other_code)
+                if not other or properties(other.symbol).get("Reference") != "C":
+                    continue
+                pins = {str(p["number"]) for p in symbol_pins(other) if p["style"] <= 1}
+                hits = [connections[other_ref, pin] for pin in pins]
+                if len(hits) == 2 and all(len(h) == 1 for h in hits) and {h[0] for h in hits} == rail | ground:
+                    result.append((other_ref, other_code))
+            return result
+
+        for direction in ("input", "output"):
+            rail = output if direction == "output" else role_nets(ref, part, {"IN", "VIN", "INPUT"})
+            if len(rail) != 1 or rail == ground:
                 continue
-            pins = {str(p["number"]) for p in symbol_pins(other) if p["style"] <= 1}
-            hits = [connections[other_ref, pin] for pin in pins]
-            if len(hits) == 2 and all(len(h) == 1 for h in hits) and {h[0] for h in hits} == output | ground:
-                capacitors.append((other_ref, other_code))
-        # Do not infer equivalent network ESR where there is more than one
-        # direct parallel branch. Leave other topologies to page review.
-        if len(capacitors) != 1:
-            continue
-        cap, cap_code = capacitors[0]
-        observed = _cap_esr(source_parts.get(cap_code, {}).get("ratings", ""))
-        upper = cap_window["max_esr_ohm"]
-        if observed is not None and observed > upper:
-            yield f"{ref} {code} 的直接输出电容 {cap} {cap_code} 标注 ESR {observed:g} Ω，不能保证不超过原厂 {upper:g} Ω 上限（PDF 第 {cap_window['pdf_page']} 页）。须验证安全窗口内的支持器件，不要只增加电容量或改文字。"
+            capacitors = direct_caps(rail)
+            floor = floors.get(direction)
+            if floor:
+                index = next(iter(rail))
+                volts = _rail_volts(net_names[index]) if index < len(net_names) else None
+                if not capacitors:
+                    yield f"{ref} {code} 无本页直接跨接的 {direction} 稳定电容；原厂 PDF 第 {floor['pdf_page']} 页。"
+                elif volts is not None:
+                    observed = []
+                    for cap, cap_code in capacitors:
+                        nominal = _nominal_uf(source_parts.get(cap_code, {}).get("ratings", ""))
+                        if nominal is None:
+                            break
+                        witness = _typical_at_bias(known_parts[cap_code].mpn, nominal, volts)
+                        if witness is None:
+                            break
+                        observed.append((cap, cap_code, *witness))
+                    # Typical data alone can expose a conflict, not certify margin.
+                    if len(observed) == len(capacitors) and (total := sum(row[2] for row in observed)) < floor["minimum_uf"]:
+                        detail = "、".join(f"{name} {sku} {v:.3f} µF ({url}, SHA256 {digest[:12]})"
+                                          for name, sku, v, url, digest in observed)
+                        yield (f"{ref} {code} 的 {direction} 旁路在 {volts:g} V 典型合计 {total:.3f} µF，"
+                               f"低于原厂第 {floor['pdf_page']} 页 {floor['minimum_uf']:g} µF 稳定要求：{detail}。"
+                               "请按偏置、容差、温度核实更高余量，不要改写标称值。")
+            if direction != "output" or not cap_window or len(capacitors) != 1:
+                continue
+            cap, cap_code = capacitors[0]
+            observed = _cap_esr(source_parts.get(cap_code, {}).get("ratings", ""))
+            upper = cap_window["max_esr_ohm"]
+            if observed is not None and observed > upper:
+                yield f"{ref} {code} 的直接输出电容 {cap} {cap_code} 标注 ESR {observed:g} Ω，不能保证不超过原厂 {upper:g} Ω 上限（PDF 第 {cap_window['pdf_page']} 页）。须验证安全窗口内的支持器件，不要只增加电容量或改文字。"
 
 
 def exported_cap_conflicts(xml, owners, scopes, source_parts, materials):
+    entries = xml.findall("./nets/net")
     nets = [[(node.get("ref", ""), node.get("pin", "")) for node in entry.findall("node")
              if "no_connect" not in node.get("pintype", "").split("+")]
-            for entry in xml.findall("./nets/net")]
+            for entry in entries]
     for page, checked in scopes.items():
         physical = {node.get("ref"): node.findtext("./fields/field[@name='LCSC Part']")
                     for node in xml.findall("./components/comp") if owners.get(node.get("ref")) == page}
-        yield from explicit_cap_conflicts(physical, nets, source_parts, checked, materials.parts)
+        yield from explicit_cap_conflicts(physical, nets, source_parts, checked, materials.parts,
+                                          [entry.get("name", "") for entry in entries])

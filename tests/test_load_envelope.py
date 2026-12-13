@@ -155,6 +155,56 @@ class LoadEnvelopeTests(unittest.TestCase):
                 envelope.pdf_witness(p, lambda _: linked)
 
 
+    def test_effective_capacitance_contract_ignores_typical_bom_and_remote_bypass(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        floor = envelope.capacitance_floors([
+            "Typical Application BOM: example output capacitor 0.1 µF.",
+            "An input capacitor of 1 µF is required from the input to ground to provide stability. "
+            "This family requires an output capacitor of 1 µF or greater to maintain stability.",
+            "For stability, effective output capacitance of 0.5 µF minimum required for stability.",
+        ])
+        self.assertEqual(floor["input"]["minimum_uf"], 1)
+        self.assertEqual(floor["output"], {"minimum_uf": 0.5, "pdf_page": 3, "explicit_effective": True})
+        self.assertFalse(envelope.capacitance_floors(["Test configuration: 10 µF output capacitor"]))
+        row = {"source_witness": {"capacitance_floors": {
+            "output": {"minimum_uf": 1, "pdf_page": 10, "explicit_effective": False}}}}
+        parts = {code: SimpleNamespace(mpn=mpn, symbol=kind, pins=pins) for code, mpn, kind, pins in (
+            ("C1", "fixture-regulator", "U", {"1": "GND_1", "2": "OUT_2"}),
+            ("C2", "different-maker-cap", "C", {"1": "1_1", "2": "2_2"}),
+        )}
+        placements = {"U7": "C1", "C3": "C2"}
+        nets = [[("U7", "1"), ("C3", "2"), ("C9", "2")],
+                [("U7", "2"), ("C3", "1"), ("C9", "1")]]
+        ev = {"C2": {"ratings": "1 µF ±10%, 25 V X7R"}}
+        points = {"url": "fixture", "sha256": "1"*64, "points": [(0,0),(3,-8),(4,-10),(5,-20)]}
+        with (patch.object(envelope, "_bias_curve", return_value=points),
+              patch.object(envelope, "symbol_pins", side_effect=lambda p: [
+                  {"number": n, "name": name, "style": 1} for n, name in p.pins.items()]),
+              patch("eda_agent.materials.properties", side_effect=lambda s: {"Reference": s})):
+            issues = list(envelope.explicit_cap_conflicts(
+                placements, nets, ev, {"C1": row}, parts, ["GND", "/power/VDD_3V3"]))
+            self.assertIn("0.914", issues[0])
+            self.assertIn("低于原厂", issues[0])
+            self.assertFalse(list(envelope.explicit_cap_conflicts(
+                placements, nets, {"C2": {"ratings": "2.2 µF ±10%, X7R voltage 25 V"}},
+                {"C1": row}, parts, ["GND", "+3.3V"])))
+            self.assertFalse(list(envelope.explicit_cap_conflicts(
+                placements, nets, ev, {"C1": row}, parts, ["GND", "UNKNOWN"])))
+        body = ('CL10B105KA8NNNC "graphType":"DCBias","dsDcFre":1000,"dsDcSign":1.0,'
+                '"chartList":[{"asixYOption":"DeltaC","data":[{"x":"0","y":"0"},{"x":"5","y":"-17.5"}]}]}').encode()
+        self.assertEqual(envelope._samsung_curve(body, "CL10B105KA8NNNC"), [(0,0),(5,-17.5)])
+        unordered = body.replace(b'{"x":"5","y":"-17.5"}',
+                                 b'{"x":"5","y":"-17.5"},{"x":"3","y":"-8"}')
+        self.assertEqual(envelope._samsung_curve(unordered, "CL10B105KA8NNNC"),
+                         [(0,0),(3,-8),(5,-17.5)])
+        conflicting = unordered.replace(b'{"x":"3","y":"-8"}',
+                                        b'{"x":"3","y":"-8"},{"x":"3","y":"-7"}')
+        self.assertIsNone(envelope._samsung_curve(conflicting, "CL10B105KA8NNNC"))
+        self.assertIsNone(envelope._samsung_curve(body, "CL10B105KA8NNNE"))
+        self.assertIsNone(envelope._samsung_curve(body.replace(b'1000',b'100'), "CL10B105KA8NNNC"))
+
     def test_output_esr_uses_explicit_regulator_limits_and_actual_endpoints(self):
         from test_indicator_polarity import part
         source = ("Frequency compensation for the regulator is provided by capacitor C out and its use is "
