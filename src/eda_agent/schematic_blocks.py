@@ -11,6 +11,7 @@ from typing import Callable, Literal
 from pydantic import Field, ValidationError, model_validator
 
 from . import sexp
+from .load_envelope import OperatingEvidence
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import (BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, HGSEMI_OPA2322_CODE, HGSEMI_OPA2322_PDF,
                         VERIFIED_PINOUTS, MaterialLibrary, properties)
@@ -214,6 +215,7 @@ class MaterialReply(DrawingRecord):
     materials: list[PartCandidate]
     missing: list[MissingMaterial | Text]
     resolutions: list[MaterialResolution] = Field(default_factory=list)
+    ldo_operating_evidence: list[OperatingEvidence] = Field(default_factory=list)
     interface_issue: InterfaceIssue | None = None
 
     @model_validator(mode="after")
@@ -355,6 +357,14 @@ given evidence when it fits. Supplied material_accessories are verified loose as
 re-source them as board-mounted components. Before searching, check known_catalog_parts by exact MPN, suffix and package.
 These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
 local matches. Verify the manufacturer document and ratings; never use a storefront as a technical document.
+Only the original task and explicit user locks are user requirements: examples in feedback, tentative
+resistor values, quoted part numbers and failed Agent proposals are not user-fixed specifications.
+When required_ldo_operating_conditions is present, provide one ldo_operating_evidence entry for the
+regulator with the exact same C-number, MPN and datasheet_url as its material evidence, numeric
+continuous minimum external load, recommended input limits and the paragraph/page of that guarantee.
+A typical test point or quiescent current is not a continuous guarantee. If the provisional regulator
+can't meet the envelope, choose an unpinned alternative with verified specifications. Do not add a
+fictional fixed resistor or demand user approval for a value the user did not specify.
 For an LDO, select from the exact device specifications for the actual idle-to-maximum load, not
 just rated current or dropout. If idle load is unspecified and can approach zero, prefer an exact
 fixed-output device whose data sheet supports that condition with the specified capacitors.

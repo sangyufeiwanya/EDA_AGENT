@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -450,6 +450,12 @@ def resolve_block_materials(state: State) -> dict:
                "findings": record.get("materials_findings", []), "requested": record.get("requested", [])}
     if record.get("material_accessories"):
         context["material_accessories"] = record["material_accessories"]
+    require_load_proof = load_envelope.needed(inputs.task, block)
+    required_vin = load_envelope.nominal_input(inputs.task)
+    if require_load_proof:
+        context["required_ldo_operating_conditions"] = {
+            "minimum_possible_external_output_load_ma": 0, "specified_nominal_input_v": required_vin,
+            "provenance": "engineering idle/startup floor, not an exact resistor value or named user part"}
     catalog = sourcing.catalog(materials)
     context.update(sourcing.recovery_context(record, context, catalog))
     stage_backend = state["agent_backends"]["schematic_design"]
@@ -543,6 +549,25 @@ def resolve_block_materials(state: State) -> dict:
                         "pin_mapping": "同料号导入的符号和封装均为 1–32 脚。奇数焊盘 1、3、…、31 同排，偶数焊盘 2、4、…、32 同排。",
                         "package_and_pads": "BOOMELE 4PZ2542XXAW1491010。2×16 直角通孔，脚距和排距均为 2.54 mm，方针 0.64 mm，成品孔 Ø1.00 mm。",
                     })
+                if require_load_proof and load_envelope.regulator_like(imported, part):
+                    task = inputs.task or ""
+                    if sourcing.mentions(task, part.mpn) or sourcing.mentions(task, part.lcsc_part):
+                        record["ldo_user_locked_code"] = part.lcsc_part
+                    if record.get("ldo_user_locked_code", part.lcsc_part) != part.lcsc_part:
+                        problems.append(f"原始任务已固定 {record['ldo_user_locked_code']}，不得换稳压器")
+                        continue
+                    proof = next((claim for claim in reply.ldo_operating_evidence
+                                  if claim.lcsc_part == part.lcsc_part), None)
+                    # Resolve the same viewer link once for both representations.
+                    claims = [claim.model_copy(update={"datasheet_url": part.datasheet_url})
+                              if claim.datasheet_url == candidate.datasheet_url else claim
+                              for claim in reply.ldo_operating_evidence]
+                    if issue := load_envelope.validate(part, claims, required_vin):
+                        problems.append(f"{part.lcsc_part} {part.mpn} · LDO 工况证据未通过：{issue}；"
+                                        "这是器件工况，不是用户锁定的缺料或电阻值。")
+                        continue
+                    record.setdefault("ldo_operating_evidence", {})[part.lcsc_part] = {
+                        **proof.model_dump(mode="json"), "datasheet_url": part.datasheet_url}
                 materials.register(imported)
                 evidence[part.lcsc_part] = part.model_copy(update={"mpn": imported.mpn}).model_dump(mode="json")
                 codes.append(part.lcsc_part)
@@ -553,6 +578,12 @@ def resolve_block_materials(state: State) -> dict:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
             if code in evidence and code in materials.parts:
+                if require_load_proof and load_envelope.regulator_like(
+                        materials.parts[code], PartEvidence.model_validate(evidence[code])):
+                    local = record.get("ldo_operating_evidence", {})
+                    if record.get("ldo_user_locked_code", code) != code or code not in local:
+                        problems.append(f"{code} 是已验收物料，但本块没有可复用的连续轻载证据；先补同型号工况")
+                        continue
                 reused.add(code)
                 codes.append(code)
             elif all(code != candidate.lcsc_part for candidate in reply.materials):
@@ -742,6 +773,13 @@ def draw_function_block(state: State) -> dict:
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
+        if load_envelope.needed(inputs.task, block):
+            placed = {p.part for p in reply.drawing.placements}
+            validated = record.get("ldo_operating_evidence", {})
+            placed_regulators = {code for code in placed if load_envelope.regulator_like(
+                materials.parts[code], PartEvidence.model_validate(design["materials"][code]))}
+            if not placed_regulators or (placed_regulators - validated.keys()):
+                raise DesignError("放置的稳压器没有本块已通过的连续轻载工况证据；须使用已验收料号，不能仅增加电容或上拉来代替")
         indicator_polarity.validate(reply.drawing, materials)
         assembly.validate_drawing(record, reply.drawing)
         material_usage.validate_retained(record, reply.drawing)
@@ -1251,6 +1289,9 @@ def _review_current_schematic(state: State) -> dict:
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
                 "verified_spi_review": spi_witness, "verified_device_review": component_witness,
+                "ldo_operating_review": {file: rec["ldo_operating_evidence"]
+                    for rec in state.get("block_records", {}).values()
+                    if rec.get("ldo_operating_evidence") for file in rec.get("sheets", [])},
                 "assembly_accessories": assembly.assembly_bom(state.get("block_records", {})),
                 "material_usage": material_usage.by_sheet(state["block_records"], plan) if plan else {}},
         source_sheets=state.get("source_sheets", {}),
@@ -1400,6 +1441,18 @@ def verify_schematic(state: State) -> dict:
         return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
                                                 stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
+    if "block_plan" in state and not inputs.layout_only:
+        records = state["block_records"]
+        power_scopes = {file: records[block.id].get("ldo_operating_evidence", {})
+                        for block in BlockPlan.model_validate(state["block_plan"]).blocks
+                        if load_envelope.needed(inputs.task, block) and block.id in records
+                        for file in records[block.id].get("sheets", [])}
+        if power_scopes:
+            owners = decoupling.component_owners(state["snapshot"], state["schematic_project"].name)
+            if misses := load_envelope.export_missing(load_netlist_xml(netlist), owners, power_scopes):
+                return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                        "failed_stage": "verify_schematic",
+                        "reason": "最终 KiCad 网表未找到与连续轻载证据绑定的实际稳压器：" + "、".join(misses)}
     checks = pin_contracts.check_export(state["schematic_project"], state["snapshot"], state["materials"], netlist)
     if invalid := [pin_contracts.finding(check) for check in checks.values() if check["errors"]]:
         # A resumed verify stage may predate the reviewed pin tables. Do not

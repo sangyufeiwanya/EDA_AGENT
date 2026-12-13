@@ -316,6 +316,11 @@ Do not edit.
         if device_modes:
             context["verified_device_modes"] = device_modes
             report.setdefault("verified_device_modes", {})[file] = device_modes
+        if load := design.get("ldo_operating_review", {}).get(file):
+            context["ldo_operating_evidence"] = load
+            context["ldo_evidence_scope"] = ("Independently verify the source's exact manufacturer and SKU, "
+                "continuous load range, headroom and capacitors against actual pins. These are candidate "
+                "claims, not a pre-approved verdict. Do not turn a suggested fix into a user constraint.")
         context["authorized_board_checks"] = allowed
         project_context(context, "manufacturer_evidence", design.get("material_usage", {}).get(file))
         if revised := design.get("power_revision", {}).get(file):
