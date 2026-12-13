@@ -6,9 +6,10 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 from sexpdata import ExpectClosingBracket, ExpectNothing
 
+from . import sexp
 from .materials import LCSC_PATTERN, MaterialLibrary, properties
 from .schematic_ai import PartCandidate, PartEvidence, Text, check_document_url
-from .schematic_drawing import DrawingRecord
+from .schematic_drawing import DrawingRecord, symbol_pins
 from .spec import DesignError
 
 
@@ -160,11 +161,13 @@ class FailedCandidate(MissingMaterial):
     # Internal provenance only. The model cannot invent this field in reply.missing.
     candidate_refs: list[str]
     candidate_code: str
+    cad_failure_candidate: dict | None = None
 
 
-def candidate_failure(part: PartCandidate, reason: str) -> FailedCandidate:
+def candidate_failure(part: PartCandidate, reason: str, *, cad_failure: bool = False) -> FailedCandidate:
     return FailedCandidate(mpn=part.mpn, requirement=f"{', '.join(part.refs)} · {reason}",
-                           candidate_refs=part.refs if _refs(part.refs) else [], candidate_code=part.lcsc_part)
+                           candidate_refs=part.refs if _refs(part.refs) else [], candidate_code=part.lcsc_part,
+                           cad_failure_candidate=part.model_dump() if cad_failure else None)
 
 
 def _observe_alternative(record: dict, context: dict, original: dict, other: dict) -> bool:
@@ -297,6 +300,77 @@ def recovery_context(record: dict, context: dict, parts: dict) -> dict:
     return {"pending_materials": gaps, "catalog_candidates": {**known, **leads}}
 
 
+def _passive_header_contract(evidence: dict) -> tuple | None:
+    """Only a deliberately verifiable class of interchangeable, unkeyed headers."""
+    text = " ".join(evidence.get(key, "") for key in ("ratings", "package_and_pads")).casefold()
+    count = {int(v) for v in re.findall(r"(?<!\d)1\s*[x×*]\s*(\d{1,2})(?:p\b|\b)", text)}
+    pitch = {float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*mm\s*(?:pin\s*)?pitch", text)}
+    gender = {v for v in ("female", "male") if re.search(r"\b" + v + r"\b", text)}
+    if (len(count) != 1 or len(pitch) != 1 or len(gender) != 1 or
+            not re.search(r"\bthrough[ -]hole\b", text) or not re.search(r"\bheader\b", text) or
+            re.search(r"\b(?:keyed|shrouded|right.angle|locking|latch|differential)\b", text)):
+        return None
+    return next(iter(count)), next(iter(pitch)), next(iter(gender))
+
+
+def _header_pads(part, expected: tuple) -> bool:
+    count, pitch, _ = expected
+    if not 2 <= count <= 32 or not 0.5 <= pitch <= 12:
+        return False
+    numbers = [str(n) for n in range(1, count + 1)]
+    try:
+        pins = [p for p in symbol_pins(part) if p["style"] <= 1]
+        if sorted(p["number"] for p in pins) != sorted(numbers) or any(p["type"] != "passive" for p in pins):
+            return False
+        rows = [p for p in sexp.children(sexp.read(part.footprint_path), "pad") if p[1]]
+        pads = {str(p[1]): p for p in rows}
+        if len(rows) != count or set(pads) != set(numbers) or any(str(p[2]) != "thru_hole" for p in pads.values()):
+            return False
+        locations = [sexp.child(pads[n], "at")[1:3] for n in numbers]
+        x, y = locations[0]
+        dx, dy = locations[1][0] - x, locations[1][1] - y
+        return abs((dx*dx + dy*dy)**0.5 - pitch) <= 0.03 and all(
+            abs(a - (x + idx*dx)) <= 0.03 and abs(b - (y + idx*dy)) <= 0.03
+            for idx, (a, b) in enumerate(locations))
+    except (OSError, TypeError, ValueError, IndexError, KeyError, ExpectClosingBracket, ExpectNothing):
+        return False
+
+
+def _accept_cad_replacement(record, context, gap, candidates, claim) -> bool:
+    # Do not interpret ordinary missing evidence as change authority, and never
+    # use a pre-existing companion, a saved sheet, an exact user lock, or partial refs.
+    old = gap.get("cad_failure_candidate")
+    slot = _slot(gap)
+    code = claim.lcsc_part
+    task = context.get("task") or ""
+    if (not old or not slot or not all(ref.upper().startswith("J") for ref in slot) or
+            record.get("sheets") or _pinned(task, gap) or code == _candidate_code(gap) or
+            code in gap["already_accepted"] or code not in candidates or not claim.basis.strip()):
+        return False
+    evidence = context["verified_parts"].get(code, {})
+    part = candidates[code]
+    if (_refs(evidence.get("refs", [])) != slot or not isinstance(evidence.get("mpn"), str) or
+            part.mpn.casefold() != evidence["mpn"].casefold() or not evidence.get("datasheet_url") or
+            part.mpn.casefold() == gap["mpn"].casefold()):
+        return False
+    contract = _passive_header_contract(old)
+    if not contract or _passive_header_contract(evidence) != contract or not _header_pads(part, contract):
+        return False
+    ratings: dict[str, float] = {}
+    for v, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([av])\b", old.get("ratings", "").casefold()):
+        ratings[unit] = max(ratings.get(unit, 0), float(v))
+    for unit, minimum in ratings.items():
+        values = [float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*" + unit + r"\b", evidence.get("ratings", "").casefold())]
+        if len(values) != 1 or values[0] < minimum:
+            return False
+    record.setdefault("cad_candidate_replacements", []).append({
+        "refs": sorted(slot), "original_mpn": gap["mpn"], "original_code": _candidate_code(gap),
+        "original_failure": gap["requirement"], "lcsc_part": code, "mpn": part.mpn,
+        "datasheet_url": evidence["datasheet_url"], "contract": list(contract), "basis": claim.basis,
+    })
+    return True
+
+
 def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: MaterialLibrary,
                    failed: list[MissingMaterial], fresh: set[str]) -> list[str]:
     """Do not let an already accepted companion part or unrelated new import clear a missing item."""
@@ -329,7 +403,8 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
             claim = claims[0]
             prefix = {"resistor": "R", "capacitor": "C"}.get(gap["kind"])
             correct_kind = not prefix or properties(candidates[claim.lcsc_part].symbol).get("Reference") == prefix
-            if claim.lcsc_part in matches or (not mpn and correct_kind):
+            if (claim.lcsc_part in matches or (not mpn and correct_kind)
+                    or _accept_cad_replacement(record, context, gap, candidates, claim)):
                 record["material_resolutions"] = [*record.get("material_resolutions", []),
                                                   {"requirement": gap["requirement"], **claim.model_dump()}]
                 continue

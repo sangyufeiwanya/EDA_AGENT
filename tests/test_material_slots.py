@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from eda_agent import sourcing, workflow
@@ -110,6 +111,52 @@ class MaterialSlotTests(unittest.TestCase):
             sourcing.reconcile_gaps(record, context, reply(item), {}, None,
                                     [sourcing.candidate_failure(item, "failed")], set())
         self.assertEqual(len(record["pending_materials"]), 3)
+
+    def test_failed_cad_can_use_linked_unpinned_compatible_header_only(self):
+        from eda_agent.schematic_blocks import MaterialReply
+        shape = "1x5P single-row male through-hole header, 2 mm pitch"
+        old = candidate("C222", "OLD-HEADER-05", "https://example.org/old.pdf").model_copy(update={
+            "refs": ["J4", "J5"], "ratings": "2 A 100 V; " + shape, "package_and_pads": shape})
+        new = old.model_copy(update={"lcsc_part": "C333", "mpn": "NEW-HEADER-05",
+                                    "ratings": "3 A 150 V; " + shape})
+        response = MaterialReply.model_validate({"reuse": ["C333"], "materials": [], "missing": [],
+             "resolutions": [{"gap": 1, "lcsc_part": "C333", "basis": "same two unkeyed physical ports"}]})
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fp = root / "header.kicad_mod"
+        def write_fp(pitch):
+            fp.write_text("(footprint mock " + "".join(
+                f'(pad "{i+1}" thru_hole circle (at 0 {pitch*i}))' for i in range(5)) + ")", encoding="utf-8")
+        class Part(SimpleNamespace):
+            def matches_mpn(self, mpn):
+                return mpn == self.mpn
+        part = Part(mpn=new.mpn, footprint_path=fp, symbol=[])
+        pins = [dict(number=str(i+1), type="passive", style=0) for i in range(5)]
+        self.enterContext(patch.object(sourcing, "symbol_pins", return_value=pins))
+        for scenario in ("compatible", "task_mpn", "task_code", "partial_slot", "wrong_geometry",
+                         "wrong_gender", "low_rating", "already_accepted", "no_cad_failure", "saved"):
+            with self.subTest(scenario=scenario):
+                write_fp(2.5 if scenario == "wrong_geometry" else 2.0)
+                orig = sourcing.candidate_failure(old, "fixture: import validation failed",
+                                                  cad_failure=scenario != "no_cad_failure")
+                rec = {"codes": ["C333"], "pending_materials": sourcing.material_gaps(
+                       [orig], {}, ["C333"] if scenario == "already_accepted" else [])}
+                if scenario == "saved":
+                    rec["sheets"] = ["power.kicad_sch"]
+                ev = new.model_dump()
+                if scenario == "partial_slot":
+                    ev["refs"] = ["J4"]
+                if scenario == "wrong_gender":
+                    for key in ("ratings", "package_and_pads"):
+                        ev[key] = ev[key].replace("male", "female")
+                if scenario == "low_rating":
+                    ev["ratings"] = ev["ratings"].replace("3 A", "1 A")
+                ctx = dict(task={"task_mpn": "Use OLD-HEADER-05.", "task_code": "must use C222"}.get(scenario, ""),
+                           block={"scope":"same physical connectors"}, findings=[], requested=[],
+                           verified_parts={"C333": ev})
+                ctx.update(sourcing.recovery_context(rec, ctx, {}))
+                errs = sourcing.reconcile_gaps(rec, ctx, response, {}, SimpleNamespace(parts={"C333":part}), [], set())
+                self.assertEqual(not errs, scenario == "compatible")
+                self.assertEqual(bool(rec.get("cad_candidate_replacements")), scenario == "compatible")
 
     def test_ref_or_model_drift_cannot_confirm_or_clear_a_distinct_need(self):
         for patch_data in (dict(refs=REFS[:-1]), dict(refs=REFS + ["R9"]), dict(refs=REFS + ["R1"]),

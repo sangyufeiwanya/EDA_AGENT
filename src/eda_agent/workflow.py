@@ -513,6 +513,13 @@ def resolve_block_materials(state: State) -> dict:
                 continue
             try:
                 imported = materials.import_part(part.lcsc_part)
+            except DesignError as error:
+                # A recorded failed CAD import is distinct from a supplier lookup or
+                # identity mismatch. Only deterministic validation errors populate errors.
+                failed.append(sourcing.candidate_failure(part, str(error),
+                              cad_failure=part.lcsc_part in getattr(materials, "errors", {})))
+                continue
+            try:
                 if confirmation:
                     prefix = {"resistor": "R", "capacitor": "C"}.get(confirmation["kind"])
                     if (imported.code != part.lcsc_part or imported.mpn.casefold() != part.mpn.casefold()

@@ -405,7 +405,11 @@ On retry address pending_materials, findings and requested items only. If a veri
 complete set of template designators. Keep that set together with the original exact MPN; failed alternatives
 are not additional required parts. Each pending id requires a newly
 verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
-return a resolutions entry with gap=id, lcsc_part and the evidence basis. For a new unpinned passive, look
+return a resolutions entry with gap=id, lcsc_part and the evidence basis. For an unsaved, unpinned single-row
+through-hole header with a reported cad_failure_candidate, a separately verified compatible replacement may
+be linked in resolutions to the same gap. Preserve the complete original designator set, pitch, number of
+positions, gender, mounting and stated ratings. This is never permission to change a keyed interface or user
+part; include the comparison in the basis and don't re-submit the rejected catalog number. For a new unpinned passive, look
 for an orderable part by function, nominal value, package, technology, tolerance, ratings, temperature
 behavior and derating before committing to a model. Never substitute a selected MPN or user-specified part.
 A pending item with substitution is an explicit revision of a provisional choice: its from_mpn is withdrawn,
