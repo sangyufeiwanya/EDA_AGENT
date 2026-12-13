@@ -25,6 +25,14 @@ def _pins(part):
     return {str(p["number"]): str(p["name"]).strip().upper() for p in pins}
 
 
+def _diode_role(name):
+    if name in {"A", "ANODE", "+", "阳极"}:
+        return "A"
+    if name in {"K", "C", "CATHODE", "-", "阴极"}:
+        return "K"
+    return None
+
+
 def is_led(part, evidence=None):
     """Use CAD pin roles plus component evidence; vendor designators are not a type system."""
     if part is None:
@@ -32,8 +40,7 @@ def is_led(part, evidence=None):
     if properties(part.symbol).get("Reference", "").upper() == "LED":
         return True
     pins = _pins(part)
-    if (len(pins) != 2 or len([x for x in pins.values() if x in {"A", "ANODE"}]) != 1 or
-            len([x for x in pins.values() if x in {"K", "CATHODE"}]) != 1):
+    if len(pins) != 2 or {_diode_role(name) for name in pins.values()} != {"A", "K"}:
         return False
     if reviewed_documents.lookup(SimpleNamespace(lcsc_part=part.code, mpn=part.mpn), "indicator_pad_polarity"):
         return True
@@ -53,7 +60,7 @@ def _rail(name):
     if name in {"GND", "0V"}:
         return -1
     # Require an explicit positive, numeric supply; not arbitrary VCC/VOUT or LED net names.
-    if re.fullmatch(r"\+(?:[1-9]V[0-9]|[1-9][0-9]*(?:\.[0-9]+)?V)(?:_[A-Z0-9]+)*", name):
+    if re.fullmatch(r"(?:\+|V|VDD_|VCC_)(?:[1-9][0-9]*V[0-9]|[1-9][0-9]*(?:\.[0-9]+)?V)(?:_[A-Z0-9]+)*", name):
         return 1
     return 0
 
@@ -95,8 +102,8 @@ def reversed_indicators(drawing, materials, witnessed=()):
         if part is None or (part.code not in witnessed and not is_led(part)):
             continue
         pins = _pins(part)
-        anode = [p for p, name in pins.items() if name in {"A", "ANODE"}]
-        cathode = [p for p, name in pins.items() if name in {"K", "CATHODE"}]
+        anode = [p for p, name in pins.items() if _diode_role(name) == "A"]
+        cathode = [p for p, name in pins.items() if _diode_role(name) == "K"]
         if len(anode) != 1 or len(cathode) != 1:
             continue
         a, k = (ref, anode[0]), (ref, cathode[0])
@@ -158,7 +165,7 @@ PIN_NOTE = "Physical pads"
 
 
 def requested(task):
-    return bool(re.search(r"\bLED\b|发光二极管", task or "", re.I) and re.search(
+    return bool(re.search(r"(?<![A-Za-z0-9])LED(?![A-Za-z0-9])|发光二极管", task or "", re.I) and re.search(
         r"(?:原理图|图面).{0,30}(?:极性|阳极|阴极)|"
         r"(?:极性|阳极|阴极).{0,30}(?:原理图|图面)|"
         r"(?:schematic|drawing).{0,55}(?:pad polarity|anode|cathode)|"
@@ -167,9 +174,8 @@ def requested(task):
 
 
 def owns_indicator(block):
-    return bool(re.search(r"(?:indicator|指示).{0,16}(?:LED|发光二极管)|"
-                          r"(?:LED|发光二极管).{0,16}(?:indicator|指示)|"
-                          r"\bLED\b", f"{block.title} {block.scope}", re.I))
+    return bool(re.search(r"(?<![A-Za-z0-9])LED(?![A-Za-z0-9])|发光二极管|电源指示灯",
+                          f"{block.title} {block.scope}", re.I))
 
 
 def numbered_roles(text):
@@ -242,7 +248,7 @@ def text_for(part, witness):
     if (witness.get("lcsc_part") != part.code or witness.get("mpn") != part.mpn or
             set(roles) != {"A", "K"} or not all(isinstance(v, str) and v.isdigit() for v in roles.values()) or
             {roles.get("A"), roles.get("K")} != set(pins) or
-            pins[roles["A"]] not in {"A", "ANODE"} or pins[roles["K"]] not in {"K", "CATHODE"}):
+            _diode_role(pins[roles["A"]]) != "A" or _diode_role(pins[roles["K"]]) != "K"):
         raise DesignError(f"{part.code} 原厂数字焊盘极性与当前符号、物理封装或型号不一致")
     return f"PAD A={roles['A']} K={roles['K']}"
 

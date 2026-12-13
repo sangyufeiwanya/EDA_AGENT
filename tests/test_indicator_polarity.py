@@ -179,3 +179,17 @@ class IndicatorPolarityTests(unittest.TestCase):
         library=SimpleNamespace(parts={"C87":generic,"C4":part("C4","R",["1","2"])})
         d=indicator_polarity.annotate(drawing(led="C87"),library,{"C87":witness},required=True)
         self.assertEqual(d.verified_pin_notes,{"D1":"PAD A=2 K=1"})
+
+
+    def test_chinese_adjacent_led_roles_and_numeric_named_rails(self):
+        self.assertTrue(indicator_polarity.requested("红色LED接到供电，在原理图上写明物理焊盘极性。"))
+        self.assertTrue(indicator_polarity.owns_indicator(SimpleNamespace(title="电源",scope="本页放置红色LED：阳极经电阻接电源")))
+        self.assertFalse(indicator_polarity.owns_indicator(SimpleNamespace(title="控制器",scope="TLED0 GPIO only")))
+        lib=SimpleNamespace(parts={"C2":part("C2","LED",["C","A"]),"C4":part("C4","R",["1","2"])})
+        witnessed={"lcsc_part":"C2","mpn":"SYNTHETIC","roles":{"A":"2","K":"1"}}
+        self.assertEqual(indicator_polarity.text_for(lib.parts["C2"],witnessed),"PAD A=2 K=1")
+        for rail in ("VDD_3V3", "VCC_3.3V", "V3V3"):
+            with self.assertRaises(DesignError):
+                indicator_polarity.validate(drawing(swapped=True,positive=rail),lib)
+            indicator_polarity.validate(drawing(positive=rail),lib)
+        indicator_polarity.validate(drawing(swapped=True,positive="VDD"),lib)

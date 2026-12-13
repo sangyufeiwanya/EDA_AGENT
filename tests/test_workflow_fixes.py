@@ -49,6 +49,18 @@ class SchematicFirstTests(unittest.TestCase):
             self.assertEqual(calls[0]["page"], calls[1]["page"])
             self.assertIn("逐项且唯一", calls[1]["validation_findings"][0])
 
+    def test_native_review_export_reports_output_and_no_connect_separately(self):
+        from xml.etree import ElementTree as ET
+        from eda_agent.schematic_review import native_page_endpoints
+        xml=ET.fromstring('<export><components><comp ref="U4"><fields><field name="MPN">FIX-A</field>'
+            '</fields></comp></components><nets><net name="VDD_3V3">'
+            '<node ref="U4" pin="5" pinfunction="VOUT" pintype="power_out"/></net><net name="unused">'
+            '<node ref="U4" pin="4" pinfunction="NC" pintype="passive+no_connect"/></net></nets></export>')
+        hits=native_page_endpoints(xml,{"U4":"power.kicad_sch"})["power.kicad_sch"][0]
+        self.assertEqual(hits["pins"]["5"],[{"net":"VDD_3V3","pinfunction":"VOUT","no_connect":False}])
+        self.assertTrue(hits["pins"]["4"][0]["no_connect"])
+        self.assertEqual(native_page_endpoints(xml,{}),{})
+
     def test_review_retries_same_page_on_exact_pin_fact_conflict_only(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

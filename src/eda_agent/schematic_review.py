@@ -118,6 +118,26 @@ def observed_common_return(context):
             "qualification": "Verify return impedance, crosstalk and error at minimum input on the assembled board."}
 
 
+def native_page_endpoints(xml, owners):
+    """Physical netlist is connectivity evidence; drawing coordinates alone are not."""
+    pages = {}
+    entries = {}
+    for comp in xml.findall("./components/comp"):
+        ref = comp.get("ref", "")
+        if ref in owners:
+            record = {"ref": ref, "mpn": comp.findtext("./fields/field[@name='MPN']"), "pins": {}}
+            pages.setdefault(owners[ref], []).append(record)
+            entries[ref] = record
+    for net in xml.findall("./nets/net"):
+        for node in net.findall("node"):
+            if entry := entries.get(node.get("ref")):
+                kind = node.get("pintype", "")
+                entry["pins"].setdefault(node.get("pin"), []).append(
+                    {"net": net.get("name"), "pinfunction": node.get("pinfunction"),
+                     "no_connect": "no_connect" in kind.split("+")})
+    return pages
+
+
 def load_checklist() -> list[ChecklistItem]:
     data = files("eda_agent").joinpath("templates", "schematic_checklist.json").read_text(encoding="utf-8")
     return TypeAdapter(list[ChecklistItem]).validate_json(data)
@@ -229,7 +249,10 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
 the source of scope. Follow any reviewed pin_contract in library_pins over old narrative pin claims.
 verified_component_pin_facts carries an exact manufacturer source, checked physical pad assertions,
 and the actual native KiCad nets for the named component only. Apply that numbered pinout before evaluating
-the circuit; catalog suffixes, package conventions, and selection notes do not change it. Check the
+the circuit; catalog suffixes, package conventions, and selection notes do not change it.
+Use native_netlist_endpoints as the physical connectivity authority when present; pin functions and net
+names there come from actual KiCad XML. Do not infer a swapped output or open from symbol geometry or
+offsets if native confirms the intended endpoint. Report real missing/wrong native pins or power roles. Check the
 actual rails and branch topology independently and report every real defect. If you have conflicting
 manufacturer evidence cite the exact orderable identity, document and page, and do not recommend wiring
 changes merely based on a common package rule.
@@ -297,7 +320,8 @@ Do not edit.
         allowed = design.get("board_review_routes", {}).get(file, {})
         device_modes = design.get("verified_device_review", {}).get(file, [])
         led_facts = design.get("verified_led_review", {}).get(file, [])
-        if group in template_results and not allowed and not device_modes and not led_facts:
+        native_endpoints = design.get("native_endpoint_review", {}).get(file, [])
+        if group in template_results and not allowed and not device_modes and not led_facts and not native_endpoints:
             prior, checks, rejected = template_results[group]
             for item in technical:
                 check = checks[item.id]
@@ -365,6 +389,8 @@ Do not edit.
             context["schematic"] = drawing.source
         if (original := source_sheets.get(file)) and original != drawing.source:
             context["original_schematic"] = original
+        if native_endpoints:
+            context["native_netlist_endpoints"] = native_endpoints
         if led_facts:
             context["verified_component_pin_facts"] = led_facts
             report.setdefault("verified_component_pin_facts", {})[file] = led_facts
@@ -447,7 +473,7 @@ Do not edit.
                 **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
         if rejected and progress:
             progress(f"第 {page.number} 页 · {len(rejected)} 项无效实板验证回执保留为未解决，其余检查继续")
-        if not allowed and not device_modes and not led_facts:
+        if not allowed and not device_modes and not led_facts and not native_endpoints:
             template_results[group] = (file, checks, rejected)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)

@@ -33,7 +33,7 @@ from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
 from .schematic_replay import RENDERER_REVISION, replay_geometry
-from .schematic_review import REVIEW_REPORT, review_project
+from .schematic_review import REVIEW_REPORT, native_page_endpoints, review_project
 from .spec import AgentError, AgentUnavailable, BoardDesign, BoardRules, DesignError, Point
 
 
@@ -452,7 +452,8 @@ def resolve_block_materials(state: State) -> dict:
         context["material_accessories"] = record["material_accessories"]
     require_load_proof = load_envelope.needed(inputs.task, block)
     required_vin = load_envelope.nominal_input(inputs.task)
-    require_led_proof = indicator_polarity.requested(inputs.task) and indicator_polarity.owns_indicator(block)
+    require_led_anywhere = indicator_polarity.requested(inputs.task)
+    require_led_proof = require_led_anywhere and indicator_polarity.owns_indicator(block)
     if require_led_proof:
         context["require_led_pad_note"] = True
         context["rejected_led_pad_sources"] = record.get("rejected_led_pad_sources", [])
@@ -611,7 +612,7 @@ def resolve_block_materials(state: State) -> dict:
                             continue
                     local_evidence[part.lcsc_part] = {**proof.model_dump(mode="json"),
                         "datasheet_url": part.datasheet_url, "source_witness": witness}
-                if require_led_proof and indicator_polarity.is_led(imported, part):
+                if require_led_anywhere and indicator_polarity.is_led(imported, part):
                     rejected = record.setdefault("rejected_led_pad_sources", [])
                     verified = record.setdefault("verified_led_pad_sources", {})
                     candidate_key = {"code": part.lcsc_part, "mpn": part.mpn, "url": part.datasheet_url}
@@ -643,7 +644,7 @@ def resolve_block_materials(state: State) -> dict:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
             if code in evidence and code in materials.parts:
-                if (require_led_proof and indicator_polarity.is_led(materials.parts[code], evidence[code])
+                if (require_led_anywhere and indicator_polarity.is_led(materials.parts[code], evidence[code])
                         and code not in record.get("verified_led_pad_sources", {})):
                     led_problems.append(f"{code} 已导入，但没有本块可复用的原厂数字焊盘证据，请重新提交同一准确料号和厂商文档。")
                     continue
@@ -659,7 +660,7 @@ def resolve_block_materials(state: State) -> dict:
                 problems.append(f"{code} 尚未通过来源核验")
         if require_load_proof and not any(row.get("source_witness") for row in record.get("ldo_operating_evidence", {}).values()):
             problems.extend(envelope_problems)
-        if require_led_proof and not set(codes).intersection(record.get("verified_led_pad_sources", {})):
+        if (require_led_proof or led_problems) and not set(codes).intersection(record.get("verified_led_pad_sources", {})):
             problems.extend(led_problems or ["本页电源指示 LED 未取得原厂数字焊盘极性证据"])
         record["codes"] = list(dict.fromkeys(codes))
         fresh = {code for code in record["codes"] if evidence[code] != before.get(code)}
@@ -882,9 +883,12 @@ def draw_function_block(state: State) -> dict:
             if not placed_regulators or (placed_regulators - witnessed):
                 raise DesignError("放置的稳压器没有本块已通过的连续轻载工况证据；须使用已验收料号，不能仅增加电容或上拉来代替")
         indicator_polarity.validate(reply.drawing, materials, record.get("verified_led_pad_sources", {}))
-        if indicator_polarity.requested(inputs.task) or reply.drawing.verified_pin_notes:
+        led_note_requested = indicator_polarity.requested(inputs.task)
+        if led_note_requested or reply.drawing.verified_pin_notes:
+            actual_indicator = any(indicator_polarity.is_led(materials.parts.get(p.part),
+                                   design["materials"].get(p.part)) for p in reply.drawing.placements)
             drawing = indicator_polarity.annotate(reply.drawing, materials, record.get("verified_led_pad_sources", {}),
-                        required=indicator_polarity.requested(inputs.task) and indicator_polarity.owns_indicator(block))
+                        required=led_note_requested and (indicator_polarity.owns_indicator(block) or actual_indicator))
             reply = reply.model_copy(update={"drawing": drawing})
         assembly.validate_drawing(record, reply.drawing)
         material_usage.validate_retained(record, reply.drawing)
@@ -1384,23 +1388,28 @@ def _review_current_schematic(state: State) -> dict:
     drawings = review_block_drawings(inputs.output, plan, state["block_records"], state["snapshot"]) if plan else {}
     templates = {file: key for file, key in templates.items() if file in drawings}
     attempt = state.get("review_attempt", 0) + 1
-    spi_witness, component_witness, led_witness = {}, {}, {}
-    led_proofs = {code: proof for row in state.get("block_records", {}).values()
+    spi_witness, component_witness, led_witness, actual_endpoints = {}, {}, {}, {}
+    records = state.get("block_records", {})
+    led_proofs = {code: proof for row in records.values()
                   for code, proof in row.get("verified_led_pad_sources", {}).items()}
-    if plan and (led_proofs or spi_clock.applicable(state["materials"]) or device_witness.applicable(state["materials"])):
+    has_ldo_proof = any(r.get("ldo_operating_evidence") for r in records.values())
+    if plan and (led_proofs or has_ldo_proof or spi_clock.applicable(state["materials"])
+                 or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
         spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
         component_witness = device_witness.export_report(state, netlist)
-        if led_proofs:
-            led_witness = indicator_polarity.review_witnesses(
-                decoupling.component_owners(state["snapshot"], project.name), load_netlist_xml(netlist),
-                state["materials"], led_proofs)
+        if led_proofs or has_ldo_proof:
+            owners = decoupling.component_owners(state["snapshot"], project.name)
+            native = load_netlist_xml(netlist)
+            actual_endpoints = native_page_endpoints(native, owners)
+            if led_proofs:
+                led_witness = indicator_polarity.review_witnesses(owners, native, state["materials"], led_proofs)
     report = review_project(
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
                 "verified_spi_review": spi_witness, "verified_device_review": component_witness,
-                "verified_led_review": led_witness,
+                "verified_led_review": led_witness, "native_endpoint_review": actual_endpoints,
                 "ldo_operating_review": {file: rec["ldo_operating_evidence"]
                     for rec in state.get("block_records", {}).values()
                     if rec.get("ldo_operating_evidence") for file in rec.get("sheets", [])},
