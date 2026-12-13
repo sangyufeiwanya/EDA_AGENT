@@ -185,6 +185,24 @@ class IndicatorPolarityTests(unittest.TestCase):
         self.assertTrue(indicator_polarity.requested("红色LED接到供电，在原理图上写明物理焊盘极性。"))
         self.assertTrue(indicator_polarity.owns_indicator(SimpleNamespace(title="电源",scope="本页放置红色LED：阳极经电阻接电源")))
         self.assertFalse(indicator_polarity.owns_indicator(SimpleNamespace(title="控制器",scope="TLED0 GPIO only")))
+
+    def test_explicit_owner_roles_do_not_copy_peer_components_or_waive_actual_proof(self):
+        from eda_agent.schematic_blocks import BlockPlan, plan_findings
+        task = "放置红色LED并在原理图标注焊盘极性"
+        def page(key, text, role=None):
+            return dict(id=key, title=key, scope=text, indicator_role=role, shared=["GND"], copies=1,
+                        first_channel=1, channels_per_copy=1)
+        def plan(owner="local", peer="none"):
+            return BlockPlan.model_validate(dict(interface="GND", decisions=[], blocks=[
+                page("supply", "places red LED", owner), page("consumer", "LED physically on peer", peer)]))
+        good = plan()
+        self.assertTrue(indicator_polarity.owns_indicator(good.blocks[0]))
+        self.assertFalse(indicator_polarity.owns_indicator(good.blocks[1]))
+        self.assertFalse(plan_findings(task, good))
+        self.assertIn("indicator_role=local", plan_findings(task, plan("none", "none"))[0])
+        self.assertIn("indicator_role=none", plan_findings(task, plan("local", None))[0])
+        legacy_owner = plan(None, "none")
+        self.assertFalse(plan_findings(task, legacy_owner, saved_blocks=(legacy_owner.blocks[0],)))
         lib=SimpleNamespace(parts={"C2":part("C2","LED",["C","A"]),"C4":part("C4","R",["1","2"])})
         witnessed={"lcsc_part":"C2","mpn":"SYNTHETIC","roles":{"A":"2","K":"1"}}
         self.assertEqual(indicator_polarity.text_for(lib.parts["C2"],witnessed),"PAD A=2 K=1")

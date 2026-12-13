@@ -111,6 +111,13 @@ class PinEdgeTests(unittest.TestCase):
         self.assertEqual((self.folder / "drawing-04.json").read_text(encoding="utf-8"), raw.model_dump_json())
         canonical = accepted_drawing(self.output, self.plan.blocks[0], record)
         self.assertEqual(canonical.verified_pin_notes, {"U2": "PAD A=2 K=4"})
+        page, = record["sheets"]
+        placed_ref = record["references"][page]["U2"]
+        self.assertNotEqual(placed_ref, "U2")  # Exercises local-to-physical ref renumbering.
+        tree = sexp.read(self.output / page)
+        from eda_agent.materials import properties
+        placed = next(s for s in sexp.children(tree, "symbol") if properties(s)["Reference"] == placed_ref)
+        self.assertEqual(properties(placed)["Physical pads"], "PAD A=2 K=4")
         (self.folder / "drawing-04.canonical.json").write_text(raw.model_dump_json(), encoding="utf-8")
         self.assertIsNone(accepted_drawing(self.output, self.plan.blocks[0], record))
 

@@ -174,6 +174,8 @@ def requested(task):
 
 
 def owns_indicator(block):
+    if (role := getattr(block, "indicator_role", None)) is not None:
+        return role == "local"
     return bool(re.search(r"(?<![A-Za-z0-9])LED(?![A-Za-z0-9])|发光二极管|电源指示灯",
                           f"{block.title} {block.scope}", re.I))
 

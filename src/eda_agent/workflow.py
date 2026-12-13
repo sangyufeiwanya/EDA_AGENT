@@ -885,6 +885,8 @@ def draw_function_block(state: State) -> dict:
         if led_note_requested or reply.drawing.verified_pin_notes:
             actual_indicator = any(indicator_polarity.is_led(materials.parts.get(p.part),
                                    design["materials"].get(p.part)) for p in reply.drawing.placements)
+            if led_note_requested and block.indicator_role == "none" and actual_indicator:
+                raise DesignError("本页只消费其他图页的接口，不得重复放置 LED；如需迁移实体器件，先修订功能块归属。")
             drawing = indicator_polarity.annotate(reply.drawing, materials, record.get("verified_led_pad_sources", {}),
                         required=led_note_requested and (indicator_polarity.owns_indicator(block) or actual_indicator))
             reply = reply.model_copy(update={"drawing": drawing})

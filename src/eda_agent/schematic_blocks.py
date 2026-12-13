@@ -10,7 +10,7 @@ from typing import Callable, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
-from . import load_envelope, reviewed_documents, sexp
+from . import indicator_polarity, load_envelope, reviewed_documents, sexp
 from .load_envelope import OperatingEvidence
 from .agent_backends import QODER_FAST_MODEL, AgentBackend, QoderCLI, focused_backend, run_structured
 from .materials import (BOOMELE_HEADER_CODE, BOOMELE_HEADER_PDF, HGSEMI_OPA2322_CODE, HGSEMI_OPA2322_PDF,
@@ -81,6 +81,7 @@ class Block(DrawingRecord):
     channels_per_copy: int = Field(ge=1, le=CHANNEL_LIMIT)
     first_channel: int = Field(ge=1, le=CHANNEL_LIMIT)
     ldo_role: Literal["local", "none"] | None = None  # None only for old plans.
+    indicator_role: Literal["local", "none"] | None = None  # None only for old plans.
 
     @model_validator(mode="after")
     def validate_slots(self) -> "Block":
@@ -260,11 +261,18 @@ def acquisition_findings(task: str, plan: BlockPlan) -> list[str]:
             "Update ADC and controller interface together. Verify the input span, GPIO count and serial readout for eight samples per chip per trigger."]
 
 
-def plan_findings(task: str, plan: BlockPlan) -> list[str]:
+def plan_findings(task: str, plan: BlockPlan, *, saved_blocks: tuple[Block, ...] = ()) -> list[str]:
     findings = acquisition_findings(task, plan)
     if load_envelope.task_requires_proof(task) and not any(map(load_envelope.local_owner, plan.blocks)):
         findings.append("The task requests an LDO. Give at least one actual regulator placement sheet "
                         "ldo_role=local. Input protection and downstream loads are not regulator owners.")
+    if indicator_polarity.requested(task):
+        sealed = {b.id for b in saved_blocks}
+        if (not any(b.indicator_role == "local" or (b.id in sealed and indicator_polarity.owns_indicator(b))
+                    for b in plan.blocks)
+                or any(b.indicator_role is None and b.id not in sealed for b in plan.blocks)):
+            findings.append("Assign indicator_role=local to each sheet physically placing a requested LED, and "
+                            "indicator_role=none to every other sheet. Mentioning another sheet's LED does not own it.")
     return findings
 
 
@@ -292,7 +300,7 @@ def plan_blocks(backend: AgentBackend, task: str, output: Path, existing_materia
             findings = [f"{'.'.join(map(str, item['loc'])) or '$'}: {item['msg']}"
                         for item in error.errors(include_input=False, include_url=False)]
         else:
-            findings = plan_findings(task, plan)
+            findings = plan_findings(task, plan, saved_blocks=saved_blocks)
             if not saved_blocks_match(plan, saved_blocks):
                 findings.append("Keep the saved block definitions unchanged and at the beginning of the plan.")
             if not findings:
@@ -306,8 +314,11 @@ def plan_blocks(backend: AgentBackend, task: str, output: Path, existing_materia
 control blocks early. Include only functions required by the task. Give explicit compact electrical decisions and
 interface net names. A shared network must be listed on two or more sheets (real source and consumer).
 Give each physical connector or source one owner. Set ldo_role to "local" only on a sheet that physically
-mounts an LDO, or "none" on other sheets even when they feed or consume an LDO rail. Preserve this field
-on saved sheets. Use a separate net for each push-pull output unless the
+mounts an LDO, or "none" on other sheets even when they feed or consume an LDO rail. If the task asks to
+show LED pad polarity, set indicator_role for every block: "local" means actual physical LED placement,
+"none" means no LED here, even when the scope mentions another sheet's indicator. Do not duplicate a branch
+between pages or add an LED just to satisfy global context. Preserve roles on saved sheets.
+Use a separate net for each push-pull output unless the
 parts explicitly support a shared tri-state bus. For range conversion, calculate the output at each gain
 boundary, including the bias and sign, and check ADC span and amplifier headroom. For simultaneous multi-IC
 sampling, share the conversion trigger and assign separate completion signals and compatible bus controls.
@@ -340,7 +351,7 @@ Return the complete corrected plan.""",
     )
     if not saved_blocks_match(plan, saved_blocks):
         raise DesignError("功能块规划变更了已保存的图页定义")
-    if findings := plan_findings(task, plan):
+    if findings := plan_findings(task, plan, saved_blocks=saved_blocks):
         raise DesignError(findings[0])
     return plan
 
@@ -367,7 +378,8 @@ def source_block(backend: AgentBackend, context: dict, folder: Path, output: Pat
         """Source every distinct physical part needed for this block only, including bias, feedback, bypass,
 termination, protection, and connectors that the block scope requires. The task and interface supply global
 context, not a bill of materials for this sheet. A part mentioned only as a peer's input, output or load belongs
-to that peer and should not be sourced here; in particular, ldo_role=none does not place an LDO. Reuse a verified C-number from the
+to that peer and should not be sourced here; in particular, ldo_role=none does not place an LDO, and
+indicator_role=none does not place an LED or its series resistor. Reuse a verified C-number from the
 given evidence when it fits. Supplied material_accessories are verified loose assembly items; do not
 re-source them as board-mounted components. Before searching, check known_catalog_parts by exact MPN, suffix and package.
 These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
@@ -555,6 +567,7 @@ def instantiated_drawing(drawing: CompactDrawing, block: Block, copy: int, refs:
                  for net in drawing.nets],
         "no_connects": [(refs.get(ref, ref), pin) for ref, pin in drawing.no_connects],
         "power_flags": [concrete_net(name, block, copy) for name in drawing.power_flags],
+        "verified_pin_notes": {refs[ref]: note for ref, note in drawing.verified_pin_notes.items() if ref in refs},
     })
 
 
