@@ -355,6 +355,9 @@ given evidence when it fits. Supplied material_accessories are verified loose as
 re-source them as board-mounted components. Before searching, check known_catalog_parts by exact MPN, suffix and package.
 These are lookup leads, not accepted evidence: return a full materials entry for every new C-number, including
 local matches. Verify the manufacturer document and ratings; never use a storefront as a technical document.
+For an LDO, select from the exact device specifications for the actual idle-to-maximum load, not
+just rated current or dropout. If idle load is unspecified and can approach zero, prefer an exact
+fixed-output device whose data sheet supports that condition with the specified capacitors.
 Device-specific local settings in the plan are provisional. When the data sheet differs, record its actual
 setting and why it meets the user's requirements and the shared interface. If verified physical parts cannot
 implement a shared connection on each required physical copy, return interface_issue with the affected network
@@ -371,7 +374,7 @@ orderable suffix; do not infer a C-number from a search slug, adjacent part, or 
 When only the C-number is unknown and all manufacturer evidence is complete, use lcsc_part="" so the program
 can try a unique local MPN match. Otherwise put each unresolved part once in missing as an object with mpn
 (empty only if unknown), kind and requirement (function, refs, exact ratings/package and missing evidence).
-On retry address pending_materials, findings and requested items only. Nonempty candidate_refs names one
+On retry address pending_materials, findings and requested items only. If a verified CAD import reports an exact, longer model name, retain the same C-number and copy the complete CAD identity; independently verify the same manufacturer's linked document and do not return a shortened title. Nonempty candidate_refs names one
 complete set of template designators. Keep that set together with the original exact MPN; failed alternatives
 are not additional required parts. Each pending id requires a newly
 verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
@@ -405,6 +408,9 @@ designators such as J1, U1 and R1 in placements, nets and no_connects. Each part
 is a reviewed manufacturer table. Use its physical numbers over conflicting free text or a prior draft.
 project_usage, when present, records checked connections for this block only. Keep them at the given refs.
 Do not request missing_materials just to correct an application note on an already verified component.
+Start with required scope only; do not add optional power indicators unless the user/task needs one.
+For a required polarized indicator, match the exact manufacturer's polarity diagram to the imported
+numbered pads. Never substitute common package conventions for the exact pinout.
 Use distinct nets for distinct supply, ground, output and flying terminals. Keep valid neighboring connections
 unchanged when correcting a pin mapping. Names such as J_PWR describe function only. The parts list gives
 orderable types, not quantity limits: use the same C-number with separate physical references as often as

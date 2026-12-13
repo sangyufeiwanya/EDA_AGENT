@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import (assembly, decoupling, design_revision, device_witness, feedback, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -511,16 +511,32 @@ def resolve_block_materials(state: State) -> dict:
                             or (prefix and properties(imported.symbol).get("Reference") != prefix)):
                         raise DesignError(f"补证的料号、型号或类型不一致：实际为 {imported.code} {imported.mpn}")
                 if not imported.matches_mpn(part.mpn):
-                    # An unverified typo can be corrected from the same imported item. Never change
-                    # an MPN fixed by the user or an existing pending requirement.
-                    fixed = part.mpn.casefold() in (inputs.task or "").casefold() or sourcing.exact_codes(catalog, part.mpn)
-                    target = part.mpn if fixed else imported.mpn
-                    if not any(gap["mpn"].casefold() == part.mpn.casefold() for gap in context["pending_materials"]):
-                        failed.append(sourcing.MissingMaterial(mpn=target,
-                            requirement=f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}"))
+                    # Do not infer an alias from a prefix. Corroborate the source and CAD
+                    # spellings against the same independently bound SKU/document.
+                    scoped = [gap for gap in context["pending_materials"]
+                              if sourcing._slot(gap) == sourcing._refs(part.refs)]
+                    protected = (confirmation or record.get("material_substitutions")
+                                 or any(sourcing._candidate_code(gap) not in {"", part.lcsc_part}
+                                        or gap["mpn"].casefold() not in {part.mpn.casefold(), imported.mpn.casefold()}
+                                        for gap in scoped))
+                    alias = (None if protected else
+                             catalog_identity.corroborate(part, imported, inputs.task or "", catalog))
+                    if alias:
+                        history = record.setdefault("catalog_identity_corrections", [])
+                        if alias not in history:
+                            history.append(alias)
+                        if inputs.review_progress:
+                            inputs.review_progress(f"{part.lcsc_part} · 同一目录料号补证完整 CAD 型号 {imported.mpn}")
+                        part = part.model_copy(update={"mpn": imported.mpn})
                     else:
-                        problems.append(f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}")
-                    continue
+                        fixed = part.mpn.casefold() in (inputs.task or "").casefold() or sourcing.exact_codes(catalog, part.mpn)
+                        target = part.mpn if fixed else imported.mpn
+                        message = f"{part.lcsc_part} 对应 {imported.mpn}，回执给出 {part.mpn}；须核对同一料号的完整型号和原始文档"
+                        if not any(gap["mpn"].casefold() == part.mpn.casefold() for gap in context["pending_materials"]):
+                            failed.append(sourcing.candidate_failure(part.model_copy(update={"mpn": target}), message))
+                        else:
+                            problems.append(message)
+                        continue
                 if part.lcsc_part == BOOMELE_HEADER_CODE:
                     part = part.model_copy(update={
                         "datasheet_url": BOOMELE_HEADER_PDF,
@@ -726,6 +742,7 @@ def draw_function_block(state: State) -> dict:
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"drawing-{attempt:02d}.canonical.json").write_text(reply.model_dump_json(indent=2), encoding="utf-8")
             record["normalized_pin_edges"] = attempt
+        indicator_polarity.validate(reply.drawing, materials)
         assembly.validate_drawing(record, reply.drawing)
         material_usage.validate_retained(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):
@@ -1389,6 +1406,21 @@ def verify_schematic(state: State) -> dict:
         # promote its artifacts or treat an ERC pass as proof of this topology.
         return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                 "failed_stage": "verify_schematic", "reason": "导出网表引脚校核未通过：" + "；".join(invalid)}
+    if not inputs.layout_only and any(properties(part.symbol).get("Reference", "").upper() == "LED"
+                                      for part in state["materials"].parts.values()):
+        if reversed_leds := indicator_polarity.exported_issues(load_netlist_xml(netlist), state["materials"]):
+            stage = "verify_schematic"
+            reason = "导出网表电源指示支路校核未通过"
+            messages = [message for _, message in reversed_leds]
+            if "block_plan" in state and not design_revision.locked(state) and not any(
+                    row.get("rail_revision") for row in state["block_records"].values()):
+                owners = decoupling.component_owners(state["snapshot"], state["schematic_project"].name)
+                if all(ref in owners for ref, _ in reversed_leds):
+                    # Electrical endpoints, not component procurement. Do not trigger a full-project fallback.
+                    repairs = [(owners[ref], message, False) for ref, message in reversed_leds]
+                    return {**result, **repair_saved_blocks(state, stage, reason + "：" + "；".join(messages), repairs)}
+            return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
+                    "failed_stage": stage, "reason": reason + "：" + "；".join(messages)}
     if bypass := decoupling.export_report(state, netlist):
         report = "reports/decoupling-review.json"
         (inputs.output / report).write_text(json.dumps(bypass, ensure_ascii=False, indent=2), encoding="utf-8")
