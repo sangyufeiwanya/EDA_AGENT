@@ -162,12 +162,15 @@ class FailedCandidate(MissingMaterial):
     candidate_refs: list[str]
     candidate_code: str
     cad_failure_candidate: dict | None = None
+    document_failure_candidate: dict | None = None
 
 
-def candidate_failure(part: PartCandidate, reason: str, *, cad_failure: bool = False) -> FailedCandidate:
+def candidate_failure(part: PartCandidate, reason: str, *, cad_failure: bool = False,
+                      document_failure: bool = False) -> FailedCandidate:
     return FailedCandidate(mpn=part.mpn, requirement=f"{', '.join(part.refs)} · {reason}",
                            candidate_refs=part.refs if _refs(part.refs) else [], candidate_code=part.lcsc_part,
-                           cad_failure_candidate=part.model_dump() if cad_failure else None)
+                           cad_failure_candidate=part.model_dump() if cad_failure else None,
+                           document_failure_candidate=part.model_dump() if document_failure else None)
 
 
 def _observe_alternative(record: dict, context: dict, original: dict, other: dict) -> bool:
@@ -375,7 +378,7 @@ def _header_pads(part, expected: tuple) -> bool:
 def _accept_cad_replacement(record, context, gap, candidates, claim) -> bool:
     # Do not interpret ordinary missing evidence as change authority, and never
     # use a pre-existing companion, a saved sheet, an exact user lock, or partial refs.
-    old = gap.get("cad_failure_candidate")
+    old = gap.get("cad_failure_candidate") or gap.get("document_failure_candidate")
     slot = _slot(gap)
     code = claim.lcsc_part
     task = context.get("task") or ""
@@ -401,7 +404,9 @@ def _accept_cad_replacement(record, context, gap, candidates, claim) -> bool:
             return False
     record.setdefault("cad_candidate_replacements", []).append({
         "refs": sorted(slot), "original_mpn": gap["mpn"], "original_code": _candidate_code(gap),
-        "original_failure": gap["requirement"], "lcsc_part": code, "mpn": part.mpn,
+        "original_failure": gap["requirement"],
+        "failed_gate": "cad_import" if gap.get("cad_failure_candidate") else "manufacturer_document",
+        "lcsc_part": code, "mpn": part.mpn,
         "datasheet_url": evidence["datasheet_url"], "contract": list(contract), "basis": claim.basis,
     })
     return True

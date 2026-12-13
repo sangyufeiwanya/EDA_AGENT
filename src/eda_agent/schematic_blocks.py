@@ -417,7 +417,7 @@ retry that number or adopt its short CAD name. Use an exact_candidates alternati
 MPN and full manufacturer evidence. A lookup lead still needs normal source/footprint/operating checks. Each pending id requires a newly
 verified or corrected part. An exact MPN closes that gap automatically. If no MPN was previously selected,
 return a resolutions entry with gap=id, lcsc_part and the evidence basis. For an unsaved, unpinned single-row
-through-hole header with a reported cad_failure_candidate, a separately verified compatible replacement may
+through-hole header with a reported CAD import or manufacturer-document failure, a separately verified replacement may
 be linked in resolutions to the same gap. Preserve the complete original designator set, pitch, number of
 positions, gender, mounting and stated ratings. This is never permission to change a keyed interface or user
 part; include the comparison in the basis and don't re-submit the rejected catalog number. For a new unpinned passive, look

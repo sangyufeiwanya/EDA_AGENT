@@ -164,3 +164,18 @@ class IndicatorPolarityTests(unittest.TestCase):
                 self.assertEqual(indicator_polarity.text_for(fixture, proof), expected)
                 with self.assertRaises(DesignError):
                     indicator_polarity.text_for(part(code, "LED", names[::-1]), proof)
+
+
+    def test_catalog_symbol_can_be_default_u_but_signal_diode_is_not_led(self):
+        from dataclasses import replace
+        generic = part("C87", "U", ["K", "A"])
+        witness = {"lcsc_part":"C87", "mpn":"SYNTHETIC", "roles":{"A":"2","K":"1"}}
+        self.assertFalse(indicator_polarity.is_led(generic))
+        self.assertFalse(indicator_polarity.is_led(generic, {"lcsc_part":"C87","mpn":"SYNTHETIC","ratings":"signal Schottky diode"}))
+        self.assertFalse(indicator_polarity.is_led(generic, {"lcsc_part":"C88","mpn":"SYNTHETIC","ratings":"red LED"}))
+        self.assertTrue(indicator_polarity.is_led(generic, {"lcsc_part":"C87","mpn":"SYNTHETIC","ratings":"red LED"}))
+        reviewed=replace(part("C5875718","U",["K","A"]),mpn="KP-1608SURCK")
+        self.assertTrue(indicator_polarity.is_led(reviewed))
+        library=SimpleNamespace(parts={"C87":generic,"C4":part("C4","R",["1","2"])})
+        d=indicator_polarity.annotate(drawing(led="C87"),library,{"C87":witness},required=True)
+        self.assertEqual(d.verified_pin_notes,{"D1":"PAD A=2 K=1"})

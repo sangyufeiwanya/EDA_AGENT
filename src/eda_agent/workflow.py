@@ -520,7 +520,9 @@ def resolve_block_materials(state: State) -> dict:
                                                     "datasheet_url": resolve_lcsc_datasheet(candidate)})
             except ValidationError as error:
                 reason = error.errors(include_url=False, include_input=False, include_context=False)[0]["msg"]
-                failed.append(sourcing.candidate_failure(candidate, f"{candidate.lcsc_part} · {reason}"))
+                failed.append(sourcing.candidate_failure(candidate, f"{candidate.lcsc_part} · {reason}",
+                              document_failure=any(item["loc"] == ("datasheet_url",)
+                                                   for item in error.errors(include_url=False))))
                 continue
             try:
                 imported = materials.import_part(part.lcsc_part)
@@ -609,7 +611,7 @@ def resolve_block_materials(state: State) -> dict:
                             continue
                     local_evidence[part.lcsc_part] = {**proof.model_dump(mode="json"),
                         "datasheet_url": part.datasheet_url, "source_witness": witness}
-                if require_led_proof and properties(imported.symbol).get("Reference", "").upper() == "LED":
+                if require_led_proof and indicator_polarity.is_led(imported, part):
                     rejected = record.setdefault("rejected_led_pad_sources", [])
                     verified = record.setdefault("verified_led_pad_sources", {})
                     candidate_key = {"code": part.lcsc_part, "mpn": part.mpn, "url": part.datasheet_url}
@@ -641,7 +643,7 @@ def resolve_block_materials(state: State) -> dict:
             exact = re.fullmatch(r"(C[0-9]+)(?:\s+\([^()]*\))?", entry.strip())
             code = exact[1] if exact else entry
             if code in evidence and code in materials.parts:
-                if (require_led_proof and properties(materials.parts[code].symbol).get("Reference", "").upper() == "LED"
+                if (require_led_proof and indicator_polarity.is_led(materials.parts[code], evidence[code])
                         and code not in record.get("verified_led_pad_sources", {})):
                     led_problems.append(f"{code} 已导入，但没有本块可复用的原厂数字焊盘证据，请重新提交同一准确料号和厂商文档。")
                     continue
@@ -879,7 +881,7 @@ def draw_function_block(state: State) -> dict:
             witnessed = {code for code, row in validated.items() if row.get("source_witness")}
             if not placed_regulators or (placed_regulators - witnessed):
                 raise DesignError("放置的稳压器没有本块已通过的连续轻载工况证据；须使用已验收料号，不能仅增加电容或上拉来代替")
-        indicator_polarity.validate(reply.drawing, materials)
+        indicator_polarity.validate(reply.drawing, materials, record.get("verified_led_pad_sources", {}))
         if indicator_polarity.requested(inputs.task) or reply.drawing.verified_pin_notes:
             drawing = indicator_polarity.annotate(reply.drawing, materials, record.get("verified_led_pad_sources", {}),
                         required=indicator_polarity.requested(inputs.task) and indicator_polarity.owns_indicator(block))
@@ -1562,9 +1564,9 @@ def verify_schematic(state: State) -> dict:
                 return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                         "failed_stage": "verify_schematic",
                         "reason": "最终 KiCad 网表输出电容与原厂窗口不符：" + "；".join(conflicts)}
+    verified_led = {code: proof for row in state.get("block_records", {}).values()
+                    for code, proof in row.get("verified_led_pad_sources", {}).items()}
     if indicator_polarity.requested(inputs.task) and not inputs.layout_only and "block_plan" in state:
-        verified_led = {code: proof for row in state["block_records"].values()
-                        for code, proof in row.get("verified_led_pad_sources", {}).items()}
         try:
             indicator_polarity.check_visible(inputs.output,
                 decoupling.component_owners(state["snapshot"], state["schematic_project"].name),
@@ -1578,9 +1580,9 @@ def verify_schematic(state: State) -> dict:
         # promote its artifacts or treat an ERC pass as proof of this topology.
         return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                 "failed_stage": "verify_schematic", "reason": "导出网表引脚校核未通过：" + "；".join(invalid)}
-    if not inputs.layout_only and any(properties(part.symbol).get("Reference", "").upper() == "LED"
-                                      for part in state["materials"].parts.values()):
-        if reversed_leds := indicator_polarity.exported_issues(load_netlist_xml(netlist), state["materials"]):
+    if not inputs.layout_only and (verified_led or any(indicator_polarity.is_led(part)
+                                                        for part in state["materials"].parts.values())):
+        if reversed_leds := indicator_polarity.exported_issues(load_netlist_xml(netlist), state["materials"], verified_led):
             stage = "verify_schematic"
             reason = "导出网表电源指示支路校核未通过"
             messages = [message for _, message in reversed_leds]

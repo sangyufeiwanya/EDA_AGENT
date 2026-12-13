@@ -132,12 +132,13 @@ class MaterialSlotTests(unittest.TestCase):
         part = Part(mpn=new.mpn, footprint_path=fp, symbol=[])
         pins = [dict(number=str(i+1), type="passive", style=0) for i in range(5)]
         self.enterContext(patch.object(sourcing, "symbol_pins", return_value=pins))
-        for scenario in ("compatible", "task_mpn", "task_code", "partial_slot", "wrong_geometry",
+        for scenario in ("compatible", "document_failure", "document_locked", "task_mpn", "task_code", "partial_slot", "wrong_geometry",
                          "wrong_gender", "low_rating", "already_accepted", "no_cad_failure", "saved"):
             with self.subTest(scenario=scenario):
                 write_fp(2.5 if scenario == "wrong_geometry" else 2.0)
                 orig = sourcing.candidate_failure(old, "fixture: import validation failed",
-                                                  cad_failure=scenario != "no_cad_failure")
+                                                  cad_failure=scenario not in {"no_cad_failure", "document_failure", "document_locked"},
+                                                  document_failure=scenario in {"document_failure", "document_locked"})
                 rec = {"codes": ["C333"], "pending_materials": sourcing.material_gaps(
                        [orig], {}, ["C333"] if scenario == "already_accepted" else [])}
                 if scenario == "saved":
@@ -150,13 +151,16 @@ class MaterialSlotTests(unittest.TestCase):
                         ev[key] = ev[key].replace("male", "female")
                 if scenario == "low_rating":
                     ev["ratings"] = ev["ratings"].replace("3 A", "1 A")
-                ctx = dict(task={"task_mpn": "Use OLD-HEADER-05.", "task_code": "must use C222"}.get(scenario, ""),
+                ctx = dict(task={"task_mpn": "Use OLD-HEADER-05.", "task_code": "must use C222", "document_locked":"must use C222"}.get(scenario, ""),
                            block={"scope":"same physical connectors"}, findings=[], requested=[],
                            verified_parts={"C333": ev})
                 ctx.update(sourcing.recovery_context(rec, ctx, {}))
                 errs = sourcing.reconcile_gaps(rec, ctx, response, {}, SimpleNamespace(parts={"C333":part}), [], set())
-                self.assertEqual(not errs, scenario == "compatible")
-                self.assertEqual(bool(rec.get("cad_candidate_replacements")), scenario == "compatible")
+                accepted = scenario in {"compatible", "document_failure"}
+                self.assertEqual(not errs, accepted)
+                self.assertEqual(bool(rec.get("cad_candidate_replacements")), accepted)
+                if scenario == "document_failure":
+                    self.assertEqual(rec["cad_candidate_replacements"][0]["failed_gate"], "manufacturer_document")
 
     def test_ref_or_model_drift_cannot_confirm_or_clear_a_distinct_need(self):
         for patch_data in (dict(refs=REFS[:-1]), dict(refs=REFS + ["R9"]), dict(refs=REFS + ["R1"]),

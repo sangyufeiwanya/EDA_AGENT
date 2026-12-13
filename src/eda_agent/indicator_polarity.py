@@ -25,6 +25,29 @@ def _pins(part):
     return {str(p["number"]): str(p["name"]).strip().upper() for p in pins}
 
 
+def is_led(part, evidence=None):
+    """Use CAD pin roles plus component evidence; vendor designators are not a type system."""
+    if part is None:
+        return False
+    if properties(part.symbol).get("Reference", "").upper() == "LED":
+        return True
+    pins = _pins(part)
+    if (len(pins) != 2 or len([x for x in pins.values() if x in {"A", "ANODE"}]) != 1 or
+            len([x for x in pins.values() if x in {"K", "CATHODE"}]) != 1):
+        return False
+    if reviewed_documents.lookup(SimpleNamespace(lcsc_part=part.code, mpn=part.mpn), "indicator_pad_polarity"):
+        return True
+    if not evidence:
+        return False
+    if not isinstance(evidence, dict):
+        evidence = evidence.model_dump()
+    if evidence.get("mpn", "").casefold() != part.mpn.casefold() or evidence.get("lcsc_part") != part.code:
+        return False
+    descriptions = " ".join(evidence.get(field, "") for field in ("ratings", "package_and_pads"))
+    return bool(re.search(r"\b(?:chip LED|light[- ]emitting diode|(?:red|blue|green|yellow|white|amber) LED)\b|发光二极管",
+                          descriptions, re.I))
+
+
 def _rail(name):
     name = name.rsplit("/", 1)[-1].upper()
     if name in {"GND", "0V"}:
@@ -35,7 +58,7 @@ def _rail(name):
     return 0
 
 
-def reversed_indicators(drawing, materials):
+def reversed_indicators(drawing, materials, witnessed=()):
     by_ref = defaultdict(list)
     for placed in drawing.placements:
         by_ref[placed.ref].append(placed)
@@ -69,7 +92,7 @@ def reversed_indicators(drawing, materials):
         if len(placed) != 1:
             continue
         part = materials.parts.get(placed[0].part)
-        if part is None or properties(part.symbol).get("Reference", "").upper() != "LED":
+        if part is None or (part.code not in witnessed and not is_led(part)):
             continue
         pins = _pins(part)
         anode = [p for p, name in pins.items() if name in {"A", "ANODE"}]
@@ -89,12 +112,12 @@ def reversed_indicators(drawing, materials):
                    "不要改变共享接口、邻居或料号。若证据冲突，明确返回具体证据缺口，不得按通用脚序猜测。")
 
 
-def validate(drawing, materials):
-    if issues := [message for _, message in reversed_indicators(drawing, materials)]:
+def validate(drawing, materials, witnessed=()):
+    if issues := [message for _, message in reversed_indicators(drawing, materials, witnessed)]:
         raise DesignError("电源指示支路物理引脚不符：" + "；".join(issues))
 
 
-def exported_issues(xml, materials):
+def exported_issues(xml, materials, witnessed=()):
     # Use XML instance references and physical endpoints, never the agent's report prose.
     components = defaultdict(list)
     for comp in xml.findall("./components/comp"):
@@ -128,7 +151,7 @@ def exported_issues(xml, materials):
                 nodes.append(endpoint)
         nets.append(SimpleNamespace(name=name, pins=nodes, shared=not name.startswith("/")))
     drawing = SimpleNamespace(placements=placements, nets=nets, no_connects=no_connects)
-    return list(reversed_indicators(drawing, materials))
+    return list(reversed_indicators(drawing, materials, witnessed))
 
 
 PIN_NOTE = "Physical pads"
@@ -229,7 +252,7 @@ def annotate(drawing, materials, verified, *, required):
     if required:
         for placed in drawing.placements:
             part = materials.parts.get(placed.part)
-            if part and properties(part.symbol).get("Reference", "").upper() == "LED":
+            if placed.part in verified or is_led(part):
                 if placed.part not in verified:
                     raise DesignError(f"{placed.ref} 缺少原厂数字焊盘极性，不能只在摘要填入极性")
                 notes[placed.ref] = text_for(part, verified[placed.part])
@@ -244,7 +267,7 @@ def check_visible(project, owners, native, materials, verified):
         ref = comp.get("ref", "")
         code = comp.findtext("./fields/field[@name='LCSC Part']")
         part = materials.parts.get(code)
-        if not part or properties(part.symbol).get("Reference", "").upper() != "LED":
+        if not part or (code not in verified and not is_led(part)):
             continue
         if code not in verified or comp.findtext("./fields/field[@name='MPN']") != part.mpn:
             raise DesignError(f"{ref} 最终网表缺少准确型号的极性证据")
