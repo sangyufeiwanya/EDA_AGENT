@@ -199,6 +199,37 @@ class SourcingTests(unittest.TestCase):
         self.assertTrue(sourcing.reconcile_gaps(record, context, reply(reuse=accepted), catalog, self.materials, [], set()))
         self.assertEqual(record["pending_materials"], [gap])
 
+    def test_recheck_imported_candidate_only_at_its_exact_pending_slot(self):
+        old, new, code = "OLD-60R4", "NEW-60R4", "C23090"
+        url = "https://example.org/resistor.pdf"
+        refs = ["R1", "R2", "R3", "R4"]
+        sub = dict(block="comm_io", from_mpn=old, mpn=new, lcsc_part=code,
+                   datasheet_url=url, basis="60.4 ohm 1% 0603, same split terminations", refs=refs)
+        from copy import deepcopy
+        gap = dict(mpn=old, requirement=f"R1, R2, R3, R4 · {old} 缺少立创料号",
+                   kind="resistor", candidate_refs=refs, candidate_code="", already_accepted=["C111"])
+        record = dict(codes=["C111", code], pending_materials=[gap],
+                      material_resolution_rejections=[dict(original=old, candidate=code, refs=refs)])
+        part = candidate(code, new, url).model_copy(update={"refs": refs})
+        prior = dict(status="failed", failed_stage="resolve_block_materials", block_queue=["comm_io"],
+                     block_records={"comm_io": record},
+                     schematic_design={"materials": {code:part.model_dump()}})
+        for mismatch in ("subset", "wrong_document", "older_companion", "no_prior_claim", "wrong_stored_slot", "locked"):
+            with self.subTest(mismatch=mismatch), self.assertRaises(DesignError):
+                state, spec = deepcopy(prior), deepcopy(sub)
+                local = state["block_records"]["comm_io"]
+                if mismatch == "subset": spec["refs"].pop()
+                if mismatch == "wrong_document": spec["datasheet_url"] += "?other"
+                if mismatch == "older_companion": local["pending_materials"][0]["already_accepted"].append(code)
+                if mismatch == "no_prior_claim": local.pop("material_resolution_rejections")
+                if mismatch == "wrong_stored_slot": state["schematic_design"]["materials"][code]["refs"] = ["R9"]
+                sourcing.bind_substitution(state, spec, old if mismatch == "locked" else "双 CAN")
+        sourcing.bind_substitution(prior, sub, "双 CAN")
+        sourcing.check_substitution_claim(record, part)
+        with self.assertRaisesRegex(DesignError,"完整位号"):
+            sourcing.check_substitution_claim(record, part.model_copy(update={"refs": ["R1"]}))
+        self.assertEqual(record["pending_materials"][0]["substitution"]["refs"], refs)
+
     def test_timeout_echo_and_other_new_part_cannot_discharge_required_resistor(self):
         with patch("eda_agent.materials.subprocess.run", side_effect=supplier_export(mpn="CC0603KRX7R9BB103")):
             self.source(reply(candidate("C100042", "CC0603KRX7R9BB103", "https://example.org/c.pdf")))

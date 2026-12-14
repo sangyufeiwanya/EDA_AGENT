@@ -492,7 +492,17 @@ def resolve_block_materials(state: State) -> dict:
         else:
             source_context = dict(context)
             material_usage.project_context(source_context, "verified_parts", record.get("material_usages"))
-            reply = source_block(stage_backend, source_context, folder, inputs.output, attempt)
+            scoped = [g["substitution"] for g in context["pending_materials"]
+                      if g.get("substitution", {}).get("refs") and g["substitution"]["lcsc_part"] in accepted]
+            if len(scoped) == 1 and len(context["pending_materials"]) == 1 and block_rounds(record, "materials") == 1:
+                sub = scoped[0]
+                material = PartEvidence.model_validate(evidence.get(sub["lcsc_part"]))
+                sourcing.check_substitution_claim(record, material)
+                reply = MaterialReply(reuse=[], missing=[], materials=[material])
+                if inputs.review_progress:
+                    inputs.review_progress(f"{block.id} · 按已核准位号重验原候选 {material.lcsc_part}")
+            else:
+                reply = source_block(stage_backend, source_context, folder, inputs.output, attempt)
             # An eligible exact candidate is retried at most once per
             # allowance, without requiring the Agent to repeat it verbatim.
             # Ordinary document, CAD, identity and suitability checks follow.
@@ -930,6 +940,12 @@ def draw_function_block(state: State) -> dict:
             drawing = indicator_polarity.annotate(reply.drawing, materials, record.get("verified_led_pad_sources", {}),
                         required=led_note_requested and (indicator_polarity.owns_indicator(block) or actual_indicator))
             reply = reply.model_copy(update={"drawing": drawing})
+        for substitution in record.get("material_substitutions", []):
+            if refs := substitution.get("refs"):
+                approved = substitution["lcsc_part"]
+                placements = {p.ref: p.part for p in reply.drawing.placements}
+                if any(placements.get(ref) != approved for ref in refs):
+                    raise DesignError(f"换型 {approved} 必须保留并覆盖已核准位号：" + "、".join(refs))
         assembly.validate_drawing(record, reply.drawing)
         material_usage.validate_retained(record, reply.drawing)
         if findings := ads8588s_findings(block, reply.drawing, context["parts"]):

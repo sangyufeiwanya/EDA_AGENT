@@ -38,6 +38,7 @@ class MaterialSubstitution(DrawingRecord):
     lcsc_part: str = Field(pattern=LCSC_PATTERN, max_length=32)
     datasheet_url: Text = Field(max_length=2048)
     basis: Text = Field(max_length=4000)
+    refs: list[Text] | None = None
 
     @model_validator(mode="after")
     def check_source(self) -> "MaterialSubstitution":
@@ -194,11 +195,27 @@ def bind_substitution(saved: dict, proposal: dict, task: str) -> None:
     if compact(sub.from_mpn) in compact(task) or re.search(r"(?<![a-z0-9])C[0-9]+(?![a-z0-9])", task, re.I | re.ASCII):
         raise DesignError("用户明确指定型号或立创编号时，不能通过缺料重试换型")
     evidence = saved.get("schematic_design", {}).get("materials", {})
-    if (sub.lcsc_part in record.get("codes", []) or any(
-            evidence.get(code, {}).get("mpn", "").casefold() == sub.from_mpn.casefold()
-            for code in record.get("codes", []))):
-        raise DesignError("缺料换型不能更改已核验物料或用已验收的其他器件抵消缺件")
-    data = {**sub.model_dump(), "original_requirement": gap["requirement"]}
+    slot = _slot(gap)
+    supplied_refs = _refs(sub.refs) if sub.refs is not None else frozenset()
+    if sub.refs is not None and (not supplied_refs or supplied_refs != slot):
+        raise DesignError("换型必须明确对应原缺件的完整位号，不得漏项、增项或重复")
+    reused = sub.lcsc_part in record.get("codes", [])
+    stored = evidence.get(sub.lcsc_part, {})
+    if any(evidence.get(code, {}).get("mpn", "").casefold() == sub.from_mpn.casefold()
+           for code in record.get("codes", [])):
+        raise DesignError("缺料换型不能更改已核验原件")
+    if reused:
+        # Later-imported evidence can be rechecked only for the exact pending
+        # slot to which it was offered, never an already accepted companion.
+        found = any(row["candidate"] == sub.lcsc_part and row["original"] in {_candidate_code(gap), gap["mpn"]}
+                    and _refs(row["refs"]) == slot for row in record.get("material_resolution_rejections", []))
+        if (not supplied_refs or not all(ref.startswith(("R", "C")) for ref in supplied_refs)
+                or not found or sub.lcsc_part in gap.get("already_accepted", [])
+                or _refs(stored.get("refs", [])) != supplied_refs
+                or stored.get("mpn", "").casefold() != sub.mpn.casefold()
+                or stored.get("datasheet_url") != sub.datasheet_url):
+            raise DesignError("不能用已验收器件抵消缺件；只可复核较晚导入且与完整无源器件位号和原厂文档一致的候选")
+    data = {**sub.model_dump(exclude_none=True), "original_requirement": gap["requirement"]}
     record.setdefault("material_substitutions", []).append(data)
     gap.update(mpn=sub.mpn, substitution=data, requirement=sub.basis)
     # The old failure remains available in parent history. It describes a superseded
@@ -346,8 +363,11 @@ def check_substitution_claim(record: dict, candidate: PartCandidate) -> None:
             raise DesignError(f"请勿重新提交已撤回的初选型号 {candidate.mpn}")
         if (candidate.lcsc_part == sub["lcsc_part"]) != (mpn == sub["mpn"].casefold()):
             raise DesignError(f"换型须使用配对的立创编号和完整型号：{sub['lcsc_part']} {sub['mpn']}")
-        if candidate.lcsc_part == sub["lcsc_part"] and candidate.datasheet_url.strip() != sub["datasheet_url"]:
-            raise DesignError(f"换型须核实并引用指定的厂家文档：{sub['datasheet_url']}")
+        if candidate.lcsc_part == sub["lcsc_part"]:
+            if candidate.datasheet_url.strip() != sub["datasheet_url"]:
+                raise DesignError(f"换型须核实并引用指定的厂家文档：{sub['datasheet_url']}")
+            if sub.get("refs") and _refs(candidate.refs) != _refs(sub["refs"]):
+                raise DesignError("换型回执没有覆盖已核准的完整位号")
 
 
 def material_gaps(missing: list, parts: dict, accepted: list[str], *, legacy: bool = False) -> list[dict]:
@@ -517,6 +537,7 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
             if (code in matches and any(p.mpn.casefold() == mpn.casefold() for p in reply.materials)
                     and candidates[code].mpn.casefold() == sub["mpn"].casefold()
                     and evidence.get("datasheet_url") == sub["datasheet_url"]
+                    and (not sub.get("refs") or _refs(evidence.get("refs", [])) == _refs(sub["refs"]))
                     and (not prefix or properties(candidates[code].symbol).get("Reference") == prefix)):
                 continue
             outstanding.append(record["pending_materials"][gap["id"] - 1])
