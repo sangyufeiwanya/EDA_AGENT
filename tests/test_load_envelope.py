@@ -205,6 +205,21 @@ class LoadEnvelopeTests(unittest.TestCase):
         self.assertIsNone(envelope._samsung_curve(body, "CL10B105KA8NNNE"))
         self.assertIsNone(envelope._samsung_curve(body.replace(b'1000',b'100'), "CL10B105KA8NNNC"))
 
+    def test_effective_stability_floor_requires_affirmative_bound_on_explicit_endpoint(self):
+        parse = envelope.capacitance_floors
+        self.assertEqual(parse(["The regulator is stable with an effective capacitance of "
+                                "0.25 uF or greater on the output."]), {
+            "output": {"minimum_uf": 0.25, "pdf_page": 1, "explicit_effective": True}})
+        self.assertEqual(parse(["It is stable with effective capacitance of 0.2 uF or larger at the input. "
+                                "An output capacitor of 1 uF is recommended."]), {
+            "input": {"minimum_uf": 0.2, "pdf_page": 1, "explicit_effective": True}})
+        for text in ("It is not stable with effective capacitance of 1 uF or larger at the output.",
+                     "Only if BIAS is enabled, it is stable with effective capacitance of 1 uF or larger at the output.",
+                     "It is stable with effective capacitance of 1 uF or larger on the output only if MODE is high.",
+                     "It is stable with effective capacitance of 1 uF or larger.",
+                     "It is stable with effective capacitance of 1 uF at the output."):
+            self.assertEqual(parse([text]), {}, text)
+
     def test_output_esr_uses_explicit_regulator_limits_and_actual_endpoints(self):
         from test_indicator_polarity import part
         source = ("Frequency compensation for the regulator is provided by capacitor C out and its use is "

@@ -317,8 +317,24 @@ def capacitance_floors(pages):
                 rf"requires?\s+an?\s+{lead}\s+(?:of\s+)?{value}\s+or greater\s+to maintain stability",
                 rf"{lead}\s+(?:of\s+)?{value}\s+minimum\s+required for stability",
             )
+            # A normative stability statement can put the I/O endpoint after
+            # the numerical floor. Require affirmative stable wording and an
+            # explicit "or larger" lower bound; a typical BOM is not evidence.
+            patterns += (
+                rf"\bstable with (?:an?\s+)?(?P<effective>effective)\s+capacitance\s+"
+                rf"(?:of\s+)?{value}\s+or (?:larger|greater|more|higher)\s+"
+                rf"(?:at|on|across)\s+(?:the\s+)?{direction}\b",
+            )
             for pattern in patterns:
                 for match in re.finditer(pattern, text):
+                    # Avoid reading an explicitly negative or conditional
+                    # stable-with statement as an unconditional floor.
+                    if match.group().startswith("stable with"):
+                        before = re.split(r"[.!?;](?!\d)", text[:match.start()])[-1]
+                        after = re.split(r"[.!?;](?!\d)", text[match.end():], maxsplit=1)[0]
+                        if (re.search(r"\b(?:not|never|if|unless|provided that)\b", before)
+                                or re.search(r"\b(?:if|unless|provided that)\b", after)):
+                            continue
                     number = float(match["value"])
                     if number <= 0:
                         continue
