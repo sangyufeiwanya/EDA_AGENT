@@ -29,7 +29,8 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
-from .schematic_clearance import recover_clearance, replay_clearance_reply
+from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
+from . import bus_straps, frozen_geometry
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -817,6 +818,7 @@ def draw_function_block(state: State) -> dict:
     guard = record.get("feedback_guard") or record.get("spi_clock_guard", {})
     strap = record.pop("pending_strap_repair", None)
     usage = record.get("pending_usage_redraw")
+    seal_record = record.get("frozen_geometry")
     if previous := guard.get("response") or record.get("drawing_response"):
         try:
             reply_path = folder / f"drawing-{previous:02d}.json"
@@ -866,6 +868,15 @@ def draw_function_block(state: State) -> dict:
             reply, audit = strap_repair.recover(state, plan, block, record, strap, context)
             if inputs.review_progress:
                 inputs.review_progress(reply.summary)
+        elif seal_record:
+            sealed = frozen_geometry.read_frozen(folder, block, plan, context["parts"], seal_record)
+            if inputs.review_progress:
+                inputs.review_progress(f"{block.id} · 已冻结电路，只重排图元，并重新核验 KiCad 网表")
+            locked = set(inputs.placement_overrides)
+            locked.update(local for mapping in record.get("references", {}).values()
+                          for local, actual in mapping.items() if actual in inputs.placement_overrides)
+            reply = frozen_geometry.propose_geometry(state["agent_backends"]["schematic_design"], context,
+                                                     folder, inputs.output, attempt, sealed, locked)
         elif (not updates and not record.get("retry_drawing_feedback")
                and inputs.schematic is None and not inputs.layout_only
               and (replayed := replay_clearance_reply(record, folder, attempt)) is not None):
@@ -967,9 +978,23 @@ def draw_function_block(state: State) -> dict:
             if drawn is not None and (ref, pin) not in drawn.pins:
                 raise DesignError(f"{net} 须连接修订确认的真实端点 {ref}.{pin}，不能仅添标签或换接其他引脚。")
 
+        if seal_record and frozen_geometry.electrical_digest(reply.drawing) != seal_record["electrical"]:
+            raise DesignError("排版改变了冻结电路的物料或引脚，未保存图页")
+        fresh_seal = None
+        if (not seal_record and not (strap or usage) and inputs.schematic is None and not inputs.layout_only
+                and state.get("kicad") and frozen_geometry.electrical_ready(block, reply.drawing, materials)):
+            # Lock the electrical input independently of the positions used for the first render.
+            pin_contracts.validate_drawing(reply.drawing, materials)
+            fresh_seal = frozen_geometry.seal(folder, block, plan, context["parts"], reply.drawing, attempt)
         changed = drawing_digest(reply.drawing) != source_digest
 
         def preflight(candidate, refs):
+            if seal_record:
+                if not state.get("kicad"):
+                    raise DesignError("冻结电路排版须使用 KiCad 原生网表核验")
+                verification = {"verified_sheets": []}
+                verify_candidate_pages(state["kicad"], candidate, refs, block, reply.drawing, verification)
+                record["frozen_geometry_verified"] = verification["verified_sheets"]
             if usage:
                 material_usage.verify_redraw(state, block, record, usage, reply, candidate, refs)
             elif strap:
@@ -989,10 +1014,14 @@ def draw_function_block(state: State) -> dict:
         try:
             snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
                                                 previous_refs=record.get("references"),
-                                                before_write=preflight if strap or usage or changed else None)
+                                                before_write=preflight if strap or usage or changed or seal_record else None)
         except StubConflict as conflict:
             if strap or usage:
                 raise  # A selected historical draft does not authorize unrelated movement.
+            # By the time the real renderer raises StubConflict, all physical pins
+            # and NCs have been validated. Do not send the circuit to a new design call.
+            if fresh_seal:
+                record["frozen_geometry"] = fresh_seal
             reply, snapshot, references = recover_clearance(state, plan, block, reply, record, conflict)
         if strap:
             record.update(drawing_response=attempt, strap_repairs=[audit])
@@ -1058,6 +1087,9 @@ def draw_function_block(state: State) -> dict:
     record.pop("feedback_guard", None)
     record.pop("spi_clock_guard", None)
     record.pop("drawing_reuse", None)
+    if previous_seal := record.pop("frozen_geometry", None) or fresh_seal:
+        record["geometry_contract"] = {**previous_seal, "sheets": list(references),
+                                       "native_preflight": bool(seal_record or record.get("placement_preflight", {}).get("attempt") == attempt)}
     record.pop("retry_drawing_feedback", None)
     record.update(status="saved", sheets=list(references), references=references, renderer_revision=RENDERER_REVISION,
                   drawing_digest=drawing_digest(reply.drawing),
@@ -1220,6 +1252,7 @@ def repair_block_interface(state: State) -> dict:
         # blocks, not a full reset; the interface attempt count remains bounded.
         minimum = min(limit, 2 if key in changed else 1)
         item["drawing_revision_start"] = max(item.get("drawing_revision_start", 0), used - limit + minimum)
+        item.pop("frozen_geometry", None)  # An accepted interface change starts a new design.
         item.pop("retry_drawing_feedback", None)  # The underlying contract changed.
         item["drawing_findings"] = [f"共享接口已修订 · {issue.reason}"]
         if key in edits and edits[key].missing_materials:
@@ -1494,12 +1527,32 @@ def _review_current_schematic(state: State) -> dict:
     led_proofs = {code: proof for row in records.values()
                   for code, proof in row.get("verified_led_pad_sources", {}).items()}
     has_ldo_proof = any(r.get("ldo_operating_evidence") for r in records.values())
-    if plan and (led_proofs or has_ldo_proof or spi_clock.applicable(state["materials"])
+    bus_known = bool(plan and bus_straps.applicable(state["materials"]))
+    if plan and (bus_known or led_proofs or has_ldo_proof or spi_clock.applicable(state["materials"])
                  or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
+        if bus_known:
+            checked = bus_straps.inspect(load_netlist_xml(netlist), state["materials"],
+                                           decoupling.component_owners(state["snapshot"], project.name))
+            bus_report = "reports/i2c-straps.json"
+            (inputs.output / bus_report).write_text(json.dumps(checked, ensure_ascii=False, indent=2), encoding="utf-8")
+            artifacts["i2c_straps"] = bus_report
+            if collisions := checked["collisions"]:
+                texts = [f'{", ".join(dev["ref"] for dev in hit["devices"])} 同接 '
+                         f'{hit["scl"]}/{hit["sda"]} 且使用同一 7 位地址 {hit["address_7bit"]}'
+                         for hit in collisions]
+                reason = "I²C 跨页电气检查未通过：" + "；".join(texts) + "。须先修订地址分配，不能仅改排版。"
+                if inputs.review_progress:
+                    inputs.review_progress(reason)
+                return {"status": "needs_human_review", "failed_stage": "review_schematic", "reason": reason,
+                        "artifacts": {k: v for k, v in artifacts.items() if k != "schematic_review"},
+                        "schematic_review": None}
         spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
         component_witness = device_witness.export_report(state, netlist)
+        if bus_known:
+            for device in checked["devices"]:
+                component_witness.setdefault(device["sheet"], []).append({"kind": "i2c_address_straps", **device})
         if led_proofs or has_ldo_proof:
             owners = decoupling.component_owners(state["snapshot"], project.name)
             native = load_netlist_xml(netlist)

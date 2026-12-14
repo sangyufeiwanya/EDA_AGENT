@@ -554,7 +554,7 @@ def block_library(materials: MaterialLibrary, codes: list[str]) -> dict:
         part = materials.parts[code]
         pins = symbol_pins(part)
         required_units = sorted({pin["unit"] for pin in pins if pin["unit"] and pin["style"] <= 1}) or [1]
-        result[code] = {"mpn": part.mpn, "pins": pins, "required_units": required_units}
+        result[code] = {"mpn": part.mpn, "footprint": part.footprint_id, "pins": pins, "required_units": required_units}
         if (contract := CONTRACTS.get(code)) and part.mpn.casefold() == contract.mpn.casefold():
             result[code]["pin_contract"] = {"source": contract.source, "mapping": contract.mapping()}
         if code in DATASHEET_FACTS:

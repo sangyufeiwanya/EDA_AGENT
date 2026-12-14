@@ -6,6 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from eda_agent import frozen_geometry
+from pydantic import ValidationError
+
 from eda_agent import schematic_clearance as clearance, sexp, workflow
 from eda_agent.agent_backends import QoderCLI
 from eda_agent.kicad import KiCad, find_tools
@@ -191,6 +194,63 @@ class ClearanceTests(unittest.TestCase):
         self.assertEqual(move, clearance.move_passive(other, self.materials, collision, {"R2"})[1])
         self.assertTrue(all(20 <= n <= 175 and abs(n/1.27-round(n/1.27)) < 1e-8 for n in move["to_mm"]))
         commit_block(self.project, self.project.snapshot(), self.plan, self.block, adjusted, self.materials)
+
+    def test_geometry_only_agent_retries_on_exact_circuit_then_revalidates_each_copy(self):
+        state = self.state()
+        with patch.object(workflow, "recover_clearance", side_effect=DesignError("geometry has no safe local space")):
+            partial, row = self.run_reply(state)
+        self.assertIn("frozen_geometry", row)
+        self.assertNotIn("geometry_contract", row)
+        self.assertFalse(any((self.out/f).exists() for f in self.paths))
+        exact, movement = clearance.move_passive(self.raw, self.materials, self.conflict(self.raw), set())
+        dx, dy = movement["to_mm"]
+        official = frozen_geometry.GeometryReply(moves=[dict(ref="C9", unit=1, x=dx, y=dy, rotation=0)])
+        with (patch.object(workflow, "draw_block", side_effect=AssertionError("must not call design agent")),
+              patch.object(frozen_geometry, "block_call", return_value=official) as only_geometry):
+            result = workflow.draw_function_block({**state, **partial})
+        second = result["block_records"]["adc"]
+        self.assertEqual(second.get("status"), "saved", result.get("reason"))
+        self.assertNotIn("frozen_geometry", second)
+        self.assertEqual(second["geometry_contract"]["electrical"], frozen_geometry.electrical_digest(self.raw))
+        self.assertEqual(second["frozen_geometry_verified"], self.paths)
+        self.assertEqual(accepted_drawing(self.out, self.block, second), exact)
+        self.assertIs(only_geometry.call_args.args[2], frozen_geometry.GeometryReply)
+        xml = state["kicad"].export_netlist(self.out/self.project.primary)
+        self.assertEqual(exported_partition_findings({**state, **result}, xml), [])
+
+    def test_frozen_geometry_schema_and_source_do_not_allow_electrical_mutations(self):
+        state = self.state()
+        with patch.object(workflow, "recover_clearance", side_effect=DesignError("geometry blocked")):
+            partial, row = self.run_reply(state)
+        with self.assertRaises(ValidationError):
+            frozen_geometry.GeometryReply.model_validate({"moves": [{"ref":"C9","unit":1,"x":102,"y":110,
+                     "rotation":0,"part":"C123","pins":[["C9","1"]]}]})
+        with self.assertRaises(DesignError):
+            frozen_geometry.apply_geometry(self.raw, frozen_geometry.GeometryReply(moves=[
+                dict(ref="C9", unit=1, x=100,y=120,rotation=0)]), {"C9"})
+        frozen_path = self.out/"reports/blocks/adc/frozen-design-06.json"
+        frozen_path.write_text(frozen_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        with (patch.object(workflow, "draw_block", side_effect=AssertionError("must not call design agent")),
+              patch.object(frozen_geometry, "block_call", side_effect=AssertionError("must not use corrupt draft"))):
+            after = workflow.draw_function_block({**state, **partial})
+        self.assertIn("拒绝自动重绘", after["block_records"]["adc"]["drawing_findings"][0])
+        self.assertFalse(any((self.out/f).exists() for f in self.paths))
+
+    def test_signature_distinguishes_real_pin_swap_but_not_order_or_rotation(self):
+        first = frozen_geometry.electrical_digest(self.raw)
+        permuted = self.raw.model_copy(deep=True)
+        permuted.nets.reverse()
+        permuted.nets[0].pins.reverse()
+        permuted.no_connects.reverse()
+        permuted.placements.reverse()
+        permuted.placements[0].rotation = 90
+        self.assertEqual(frozen_geometry.electrical_digest(permuted), first)
+        permuted.nets[0].pins[0] = ("C9", "2")
+        self.assertNotEqual(frozen_geometry.electrical_digest(permuted), first)
+        geometry = frozen_geometry.GeometryReply(moves=[dict(ref="C9", unit=1, x=90, y=120, rotation=90)])
+        moved = frozen_geometry.apply_geometry(self.raw, geometry)
+        moved.nets[0].pins.clear()
+        self.assertEqual(frozen_geometry.electrical_digest(self.raw), first)
 
     def test_existing_source_is_not_eligible_for_new_draft_adjustment(self):
         state = self.state()
