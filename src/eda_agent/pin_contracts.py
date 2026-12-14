@@ -27,6 +27,7 @@ class PinContract:
     reference: str
     pins: dict[str, tuple[str, str]]  # physical number -> (function, required connection)
     flying_caps: tuple[tuple[str, str], ...] = ()
+    footprint_pattern: str | None = None
 
     def mapping(self) -> str:
         rows = [f"{number} {name} ({role})" for number, (name, role) in self.pins.items()]
@@ -35,6 +36,13 @@ class PinContract:
 
 
 CONTRACTS = {
+    "C2872557": PinContract(
+        "OPA4197ID", "https://www.ti.com/lit/ds/symlink/opa4197.pdf#page=4",
+        "TI SBOS737C §5, OPA4197 D (SOIC-14) 列",
+        {str(n): (name, {4: "正电源", 11: "低侧电源"}.get(n, "信号功能"))
+         for n, name in enumerate(("OUT A", "−IN A", "+IN A", "V+", "+IN B", "−IN B", "OUT B", "OUT C",
+                                   "−IN C", "+IN C", "V−", "+IN D", "−IN D", "OUT D"), 1)},
+        footprint_pattern=r"SOIC-14(?:[_-].*)?"),
     "C11338": PinContract(
         "TPS60403DBVR", "https://www.ti.com/lit/ds/symlink/tps60403.pdf",
         "TI SLVS324C, DBV, Table 6-1 and §9.2",
@@ -117,7 +125,8 @@ def _checks(parts: dict, nets: list[tuple[str, list[tuple[str, str]]]]) -> dict:
         numbers = Counter(key[-1] for key in pin_signature(part.symbol).elements())
         pads = Counter(k[1] for k in part.footprint_geometry.elements() if str(k[0]) == "pad" and k[1])
         if (part.mpn.casefold() != contract.mpn.casefold() or numbers != Counter(contract.pins.keys())
-                or pads != numbers):
+                or pads != numbers or (contract.footprint_pattern and not re.fullmatch(
+                    contract.footprint_pattern, part.footprint_id.split(":")[-1]))):
             errors.append("导入型号、符号引脚或实物焊盘与已核验引脚表不一致")
         for pin, (function, role) in contract.pins.items():
             names = by_pin[ref, pin]
@@ -126,20 +135,22 @@ def _checks(parts: dict, nets: list[tuple[str, list[tuple[str, str]]]]) -> dict:
                 if names:
                     errors.append(f"{label} 禁止接线，实际为 {', '.join(names)}")
                 continue
-            if role in {"可选", "无内部连接"}:
+            if role in {"可选", "无内部连接", "信号功能"}:
                 continue
             if len(names) != 1:
                 errors.append(f"{label} 应连接唯一的{role}网络，实际为 {', '.join(names) or '未连接'}")
                 continue
             name = connected[pin] = names[0]
             actual = _role(name)
-            if actual == "标记冲突" or (actual is None and role in {"正电源", "负电源", "地"}):
+            if actual == "标记冲突" or (actual is None and role in {"正电源", "负电源", "低侧电源", "地"}):
                 issue = (f"{label} 无法确认{role}角色（{name}）"
                          + ("：网名含互相矛盾的极性标记" if actual else "：网名未声明可识别的电源角色"))
                 evidence_gaps.append(issue)
                 continue
             if role in {"飞跨正端", "飞跨负端"}:
                 matches = actual in {None, role}
+            elif role == "低侧电源":
+                matches = actual in {"负电源", "地"}
             elif role == "基准输出":
                 matches = actual not in {"负电源", "地", "飞跨正端", "飞跨负端"}
             else:
@@ -232,3 +243,39 @@ def check_export(project: SchematicProject, snapshot: SchematicSnapshot, materia
         if components[ref] != [check["lcsc_part"]]:
             check["errors"].append(f"{ref} 在导出网表中缺失、位号重复或料号不一致")
     return checks
+
+def supply_witnesses(checks: dict) -> dict:
+    """No narrative claim can override a measured native number/rail pair."""
+    result = defaultdict(list)
+    for check in checks.values():
+        contract = CONTRACTS.get(check["lcsc_part"])
+        if not contract or not contract.footprint_pattern or check["errors"]:
+            continue
+        roles = {pin: {"function": name, "net": check["connections"][pin]}
+                 for pin, (name, role) in contract.pins.items() if role in {"正电源", "低侧电源"}}
+        result[check["file"]].append({"ref": check["ref"], "mpn": check["mpn"], "source": check["source"],
+                                     "reference": contract.reference, "actual_power_pins": roles})
+    return dict(result)
+
+
+def review_supply_conflicts(checks, witnesses):
+    """Detect explicit backwards manufacturer pin claims; never erase the rest of a finding."""
+    results = []
+    for row in checks:
+        if row.verdict not in {"unresolved", "error"} or row.check_id not in {
+                "component_values", "symbols_footprints", "power_ground", "pin_mapping"}:
+            continue
+        text = row.finding.upper().replace("−", "-").replace("＋", "+").replace("－", "-")
+        for proof in witnesses:
+            if proof["mpn"].upper() not in text and not re.search(rf"\b{re.escape(proof['ref'].upper())}\b", text):
+                continue
+            for pin, item in proof["actual_power_pins"].items():
+                inverse = "V-" if item["function"] == "V+" else "V+"
+                # Require a nearby explicit assignment. A general polarity warning alone is not discarded.
+                pattern = (rf"(?:\bPIN\s*{pin}\b|\b{pin}\s*脚)"
+                           rf"\s*(?:=|IS\b|为|是|\()\s*{re.escape(inverse)}(?![A-Z0-9])")
+                if re.search(pattern, text):
+                    results.append({"check": row.check_id, "ref": proof["ref"], "source": proof["source"],
+                                    "pin": pin, "manufacturer_function": item["function"],
+                                    "native_net": item["net"], "unverified_claim": inverse})
+    return results

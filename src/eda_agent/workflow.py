@@ -790,6 +790,45 @@ def resolve_block_materials(state: State) -> dict:
     return save_block(state, block.id, record, action="drawing", schematic_design=design)
 
 
+def recheck_queued_review(state: State, key: str, record: dict) -> dict:
+    """Historical free-text queue items contradicted by native proof go to review, never drawing."""
+    if (state["block_queue"] != [key] or not record.get("drawing_digest")
+            or not record.get("drawing_findings") or record.get("requested")
+            or any(record.get(flag) for flag in ("pending_materials", "pending_usage_redraw",
+                     "retry_drawing_feedback", "pending_strap_repair", "pin_repair_parts", "feedback_guard", "spi_clock_guard"))):
+        return {}
+    inputs, project, snapshot, materials = (state[k] for k in ("inputs", "schematic_project", "snapshot", "materials"))
+    files = set(record["sheets"])
+    if (not files or any(file not in record.get("sheet_digests", {}) or Path(file) not in snapshot.files
+            or sha256(snapshot.files[Path(file)].source.encode()).hexdigest() != record["sheet_digests"][file]
+            for file in files)):
+        return {}
+    try:
+        prior = json.loads((inputs.output / REVIEW_REPORT).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    from types import SimpleNamespace
+    matched = []
+    for message in record["drawing_findings"]:
+        hits = [row for row in prior.get("results", []) if row.get("file") in files and row.get("verdict") in {"unresolved", "error"}
+                and (base := f"第 {row['number']} 页 · {row['check_title']} · {row['finding']}")
+                and (message == base or message.startswith(base + "（草稿位号 "))]
+        if len(hits) != 1:
+            return {}
+        matched.append(SimpleNamespace(**hits[0]))
+    netlist = state["kicad"].export_netlist(inputs.output / project.primary, name="queued-review-physical")
+    proof = pin_contracts.supply_witnesses(pin_contracts.check_export(project, snapshot, materials, netlist))
+    if not all(pin_contracts.review_supply_conflicts([row], proof.get(row.file, [])) for row in matched):
+        return {}
+    message = f"{key} · 旧审核与原厂及实际供电引脚相矛盾，保留原图，重新审核整套电路"
+    if inputs.review_progress:
+        inputs.review_progress(message)
+    updated = dict(record, status="saved", drawing_findings=[], superseded_review_findings=record["drawing_findings"])
+    return save_block(state, key, updated, action=next_block_action(state["block_records"], []),
+                      block_queue=[], schematic_review=None, erc=None, revise_schematic=False,
+                      artifacts=unverified_artifacts(state.get("artifacts", {})))
+
+
 def draw_function_block(state: State) -> dict:
     key = state["block_queue"][0]
     current = state["block_records"].get(key, {})
@@ -833,6 +872,10 @@ def draw_function_block(state: State) -> dict:
         reason = material_usage.design_hold(current)
         return save_block(state, key, current, action="drawing", status="needs_human_review",
                           failed_stage="draw_function_block", reason=reason, ai_summary=reason)
+    if state.get("materials") is not None and any(c.footprint_pattern and code in state["materials"].parts
+            for code, c in pin_contracts.CONTRACTS.items()):
+        if recheck := recheck_queued_review(state, key, current):
+            return recheck
     inputs, plan, block, record, attempt, folder = block_state(state, "drawing")
     record["drawing_attempt"] = attempt
     project, materials = state["schematic_project"], state["materials"]
@@ -1567,8 +1610,11 @@ def _review_current_schematic(state: State) -> dict:
     led_proofs = {code: proof for row in records.values()
                   for code, proof in row.get("verified_led_pad_sources", {}).items()}
     has_ldo_proof = any(r.get("ldo_operating_evidence") for r in records.values())
+    supply_facts = {}
+    has_supply_profile = bool(plan) and any(contract.footprint_pattern and code in state["materials"].parts
+                             for code, contract in pin_contracts.CONTRACTS.items())
     bus_known = bool(plan and bus_straps.applicable(state["materials"]))
-    if plan and (bus_known or led_proofs or has_ldo_proof or spi_clock.applicable(state["materials"])
+    if plan and (bus_known or led_proofs or has_ldo_proof or has_supply_profile or spi_clock.applicable(state["materials"])
                  or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
@@ -1588,6 +1634,9 @@ def _review_current_schematic(state: State) -> dict:
                 return {"status": "needs_human_review", "failed_stage": "review_schematic", "reason": reason,
                         "artifacts": {k: v for k, v in artifacts.items() if k != "schematic_review"},
                         "schematic_review": None}
+        if has_supply_profile:
+            supply_facts = pin_contracts.supply_witnesses(
+                pin_contracts.check_export(project, state["snapshot"], state["materials"], netlist))
         spi_witness = spi_clock.review_witness(state, netlist, inputs.task)
         component_witness = device_witness.export_report(state, netlist)
         if bus_known:
@@ -1603,6 +1652,7 @@ def _review_current_schematic(state: State) -> dict:
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
                 "verified_spi_review": spi_witness, "verified_device_review": component_witness,
+                "verified_supply_review": supply_facts,
                 "verified_led_review": led_witness, "native_endpoint_review": actual_endpoints,
                 "ldo_operating_review": {file: rec["ldo_operating_evidence"]
                     for rec in state.get("block_records", {}).values()

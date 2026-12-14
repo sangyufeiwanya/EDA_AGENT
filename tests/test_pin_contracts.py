@@ -66,6 +66,36 @@ class PinContractTests(unittest.TestCase):
         self.evidence = {c: dict(lcsc_part=c, mpn=p.mpn, pin_mapping="8 VIN; 2 NC", datasheet_url="https://old.invalid")
                          for c, p in self.materials.parts.items()}
 
+    def test_exact_quad_power_table_and_no_rewire_for_wrong_review(self):
+        from types import SimpleNamespace
+        part = replace(fixture_part(self.output, "C2872557", "OPA4197ID", "U", 14),
+                       footprint_id="lcsc_C2872557:SOIC-14_L8.7")
+        self.materials.parts[part.code] = part
+        def opamp(low="NEG5V", swap=False):
+            return CompactDrawing.model_validate({"placements":[{"ref":"U7","part":part.code,"value":part.mpn,
+                "x":80,"y":80,"rotation":0}], "nets":[{"name":"+5VA","pins":[["U7","11" if swap else "4"]]},
+                {"name":low,"pins":[["U7","4" if swap else "11"]]}], "no_connects":[]})
+        pc.validate_drawing(opamp(), self.materials)
+        pc.validate_drawing(opamp("GND"), self.materials)
+        for value in (opamp(swap=True),opamp("CLK")):
+            with self.assertRaises(DesignError):
+                pc.validate_drawing(value,self.materials)
+        with patch.dict(self.materials.parts, {part.code:replace(part,footprint_id="lib:TSSOP-14")}):
+            with self.assertRaises(DesignError):
+                pc.validate_drawing(opamp(),self.materials)
+        good = pc.check_drawing(opamp(), self.materials)
+        good["U7"]["file"] = "front"
+        witness = pc.supply_witnesses(good)["front"]
+        self.assertEqual(witness[0]["actual_power_pins"],
+                         {"4":{"function":"V+","net":"+5VA"}, "11":{"function":"V−","net":"NEG5V"}})
+        row = SimpleNamespace(verdict="unresolved", check_id="power_ground",
+            finding="U7 OPA4197ID TI datasheet says pin 4 = V− and pin 11 is V+. Also check decoupling.")
+        self.assertEqual(len(pc.review_supply_conflicts([row], witness)),2)
+        row.finding = "U7 OPA4197ID: pin 4 = V+ and pin 11 is V−; capacitor C2 missing."
+        self.assertEqual(pc.review_supply_conflicts([row], witness),[])
+        row.finding = "U77 pin 4 = V− and pin 11 is V+ for an unrelated device."
+        self.assertEqual(pc.review_supply_conflicts([row], witness),[])
+
     def test_exact_windows_permutation_is_rejected_before_any_write(self):
         before = (self.output/self.project.primary).read_bytes()
         with self.assertRaisesRegex(DesignError, "OUT.*负电源.*IN.*正电源.*GND.*TI SLVS324C"):

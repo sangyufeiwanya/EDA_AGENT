@@ -247,6 +247,8 @@ def review_project(project: SchematicProject, snapshot: SchematicSnapshot, task:
             page["references"] = sorted({part["ref"] for part in compact["placements"]})
     prompt = """Review this KiCad sheet instance with the provided checklist. Treat the user's explicit task as
 the source of scope. Follow any reviewed pin_contract in library_pins over old narrative pin claims.
+verified_supply_pins binds exact package, manufacturer pin functions and native rail endpoint. Do not use
+a single- or dual-channel family pin table for the quad package, or vice versa.
 verified_component_pin_facts carries an exact manufacturer source, checked physical pad assertions,
 and the actual native KiCad nets for the named component only. Apply that numbered pinout before evaluating
 the circuit; catalog suffixes, package conventions, and selection notes do not change it.
@@ -321,7 +323,8 @@ Do not edit.
         device_modes = design.get("verified_device_review", {}).get(file, [])
         led_facts = design.get("verified_led_review", {}).get(file, [])
         native_endpoints = design.get("native_endpoint_review", {}).get(file, [])
-        if group in template_results and not allowed and not device_modes and not led_facts and not native_endpoints:
+        supply_facts = design.get("verified_supply_review", {}).get(file, [])
+        if group in template_results and not allowed and not device_modes and not led_facts and not native_endpoints and not supply_facts:
             prior, checks, rejected = template_results[group]
             for item in technical:
                 check = checks[item.id]
@@ -351,6 +354,9 @@ Do not edit.
         if device_modes:
             context["verified_device_modes"] = device_modes
             report.setdefault("verified_device_modes", {})[file] = device_modes
+        if supply_facts:
+            context["verified_supply_pins"] = supply_facts
+            report.setdefault("verified_supply_pins", {})[file] = supply_facts
         if load := design.get("ldo_operating_review", {}).get(file):
             context["ldo_operating_evidence"] = load
             context["ldo_evidence_scope"] = ("Independently verify the source's exact manufacturer and SKU, "
@@ -415,7 +421,10 @@ Do not edit.
                 if len(checks) != len(response.checks) or checks.keys() != {item.id for item in technical}:
                     raise DesignError("逐页审核回执必须逐项且唯一对应检查表")
                 checks, rejected = resolve_board_dispositions(response.checks, allowed)
-                if led_facts and (conflicts := indicator_polarity.review_contradictions(response.checks, led_facts)):
+                from .pin_contracts import review_supply_conflicts
+                conflicts = [*indicator_polarity.review_contradictions(response.checks, led_facts),
+                             *review_supply_conflicts(response.checks, supply_facts)]
+                if conflicts:
                     report.setdefault("review_evidence_conflicts", []).append(
                         {"file": file, "response": response_file.relative_to(project.output).as_posix(), "conflicts": conflicts})
                     if not evidence_retry and round_number < max_rounds:
@@ -473,7 +482,7 @@ Do not edit.
                 **({"rejected_board_disposition": rejected[item.id]} if item.id in rejected else {}))
         if rejected and progress:
             progress(f"第 {page.number} 页 · {len(rejected)} 项无效实板验证回执保留为未解决，其余检查继续")
-        if not allowed and not device_modes and not led_facts and not native_endpoints:
+        if not allowed and not device_modes and not led_facts and not native_endpoints and not supply_facts:
             template_results[group] = (file, checks, rejected)
         if checks.get("component_values") and checks["component_values"].verdict == "pass":
             checked_sources.update(evidence)
