@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from .failure_control import RecoverableStageError, StageFinding, recovery_decision
-from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, final_bom, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -292,7 +292,7 @@ def unverified_artifacts(artifacts: dict) -> dict:
     return {key: value for key, value in artifacts.items()
             if key not in {"erc_report", "netlist", "schematic_review", "schematic_pdf", "schematic_previews",
                            "visual_review", "board", "drc_report", "net_partition", "feedback_review", "spi_clock_review",
-                           "decoupling_review"}}
+                           "decoupling_review", "verified_bom", "verified_bom_audit"}}
 
 
 def write_library_tables(state: State, snapshot: SchematicSnapshot) -> None:
@@ -2015,6 +2015,14 @@ def verify_schematic(state: State) -> dict:
         if audit["errors"]:
             return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                     "failed_stage": "verify_schematic", "reason": f"导出网表直流反馈检查未通过：{audit['errors'][0]}，见 {report}"}
+    if "block_plan" in state and not inputs.layout_only:
+        try:
+            artifacts.update(final_bom.export(kicad, path, netlist))
+        except (DesignError, OSError, ValueError) as error:
+            artifacts.pop("verified_bom", None)
+            artifacts.pop("verified_bom_audit", None)
+            return {**result, "status": "needs_human_review", "failed_stage": "verify_schematic",
+                    "reason": f"原理图的采购BOM未通过原生实例校对：{error}"}
     artifacts["netlist"] = netlist.relative_to(inputs.output).as_posix()
     if inputs.layout_only:
         try:
