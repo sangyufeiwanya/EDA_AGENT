@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reference_power_revision, reviewed_led_repair
+from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reference_power_application, reference_power_revision, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -97,6 +97,7 @@ class State(TypedDict, total=False):
     review_attempt: int
     pending_address_revision: dict | None
     pending_power_topology_revision: dict | None
+    pending_power_application_revision: dict | None
     review_retries: int
     review_retry: bool
     schematic_design: dict
@@ -1541,6 +1542,20 @@ def review_schematic(state: State) -> dict:
                 "failed_stage": "review_schematic", "reason": reason, "snapshot": snapshot, "block_records": records,
                 "artifacts": {**artifacts, "reference_power_revision": report}, "erc": None, "schematic_review": None}
     address_update = {}
+    if proposal := state.get("pending_power_application_revision"):
+        try:
+            snapshot, records, report = reference_power_application.complete(state, proposal)
+        except (DesignError, OSError, ValueError, KeyError) as error:
+            return {"pending_power_application_revision": None, "status": "needs_human_review",
+                    "failed_stage": "review_schematic", "reason": f"参考应用修订未通过：{error}"}
+        address_update = {"pending_power_application_revision": None, "snapshot": snapshot, "block_records": records,
+                          "artifacts": {**unverified_artifacts(state["artifacts"]), "reference_power_application": report},
+                          "erc": None, "schematic_review": None}
+        state = {**state, **address_update}
+        inputs = state["inputs"]
+        if inputs.review_progress:
+            inputs.review_progress("参考反馈与电容支路已按原生网表局部核对，开始整图复审")
+        write_block_report(inputs.output, state["block_plan"], records, None, state["schematic_design"]["materials"])
     if proposal := state.get("pending_address_revision"):
         try:
             snapshot, records, report = i2c_address_revision.complete(state, proposal)
@@ -1649,6 +1664,7 @@ def _review_current_schematic(state: State) -> dict:
                   for code, proof in row.get("verified_led_pad_sources", {}).items()}
     has_ldo_proof = any(r.get("ldo_operating_evidence") for r in records.values())
     supply_facts = {}
+    application_witness = {}
     has_supply_profile = bool(plan) and any(contract.footprint_pattern and code in state["materials"].parts
                              for code, contract in pin_contracts.CONTRACTS.items())
     bus_known = bool(plan and bus_straps.applicable(state["materials"]))
@@ -1660,6 +1676,12 @@ def _review_current_schematic(state: State) -> dict:
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
         if reference_power_known and (failure := check_reference_power(state, netlist, artifacts, "review_schematic")):
             return failure
+        if reference_power_known:
+            try:
+                application_witness = reference_power_application.witness(state, load_netlist_xml(netlist))
+            except (DesignError, OSError, ValueError, KeyError) as error:
+                return {"status": "needs_human_review", "failed_stage": "review_schematic",
+                        "reason": f"参考应用回执核对失败：{error}"}
         if bus_known:
             checked = bus_straps.inspect(load_netlist_xml(netlist), state["materials"],
                                            decoupling.component_owners(state["snapshot"], project.name))
@@ -1694,7 +1716,7 @@ def _review_current_schematic(state: State) -> dict:
         state["schematic_project"], state["snapshot"], inputs.task,
         design={**design, "board_review_routes": _verified_board_review_routes(state, design),
                 "verified_spi_review": spi_witness, "verified_device_review": component_witness,
-                "verified_supply_review": supply_facts,
+                "verified_supply_review": supply_facts, "verified_power_application": application_witness,
                 "verified_led_review": led_witness, "native_endpoint_review": actual_endpoints,
                 "ldo_operating_review": {file: rec["ldo_operating_evidence"]
                     for rec in state.get("block_records", {}).values()

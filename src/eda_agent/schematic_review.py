@@ -357,6 +357,12 @@ Do not edit.
         if supply_facts:
             context["verified_supply_pins"] = supply_facts
             report.setdefault("verified_supply_pins", {})[file] = supply_facts
+        if application := design.get("verified_power_application", {}).get(file):
+            context["verified_power_application"] = application
+            context["power_application_scope"] = ("These are verified schematic topology and nominal component values. "
+                "Do not treat them as measured ripple, effective capacitance under bias, PCB placement or board qualification. "
+                "Evaluate actual supply loops independently and retain genuine unrelated findings.")
+            report.setdefault("verified_power_application", {})[file] = application
         if load := design.get("ldo_operating_review", {}).get(file):
             context["ldo_operating_evidence"] = load
             context["ldo_evidence_scope"] = ("Independently verify the source's exact manufacturer and SKU, "
