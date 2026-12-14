@@ -656,6 +656,21 @@ def run_workflow_job(job: Job, inputs: RunInputs) -> None:
     job.add_event(f"运行结束：{job.status}")
 
 
+def bind_drawing_feedback(saved: dict, *, proposal: dict) -> None:
+    if not isinstance(proposal, dict) or set(proposal) != {"block", "attempt", "notes"}:
+        raise DesignError("绘图复核意见须指定功能块、失败回合和意见")
+    block, attempt, notes = (proposal[k] for k in ("block", "attempt", "notes"))
+    if (not isinstance(block, str) or type(attempt) is not int or attempt < 1
+            or not isinstance(notes, str) or not notes.strip() or len(notes) > 2400):
+        raise DesignError("绘图复核意见参数无效")
+    queue = saved.get("block_queue") or []
+    record = saved.get("block_records", {}).get(block, {})
+    if (saved.get("status") != "failed" or saved.get("failed_stage") != "draw_function_block"
+            or not queue or queue[0] != block or record.get("drawing_attempt") != attempt):
+        raise DesignError("绘图复核意见与失败检查点不匹配")
+    record["retry_drawing_feedback"] = {"attempt": attempt, "notes": notes.strip()}
+
+
 class JobManager:
     def __init__(self, runner: Callable[[Job, RunInputs], None] | None = None, *, history_path: Path | None = None):
         self._jobs: dict[str, Job] = {}
@@ -739,7 +754,8 @@ class JobManager:
               output: str | Path | None = None, material_substitution: dict | None = None,
               material_confirmation: dict | None = None, material_accessory: dict | None = None,
               strap_repair: dict | None = None, material_usage: dict | None = None,
-              design_revision: dict | None = None, rail_revision: dict | None = None) -> Job:
+              design_revision: dict | None = None, rail_revision: dict | None = None,
+              drawing_feedback: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -751,7 +767,7 @@ class JobManager:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
             options = (material_substitution, material_confirmation, material_accessory, strap_repair,
-                       material_usage, design_revision, rail_revision)
+                       material_usage, design_revision, rail_revision, drawing_feedback)
             if sum(item is not None for item in options) > 1:
                 raise DesignError("换型、补证、附件、固定模式修复、双页修订和负轨修订只能提交一项")
             prepare = None
@@ -787,6 +803,12 @@ class JobManager:
                     raise DesignError("固定模式修复参数无效：" + error.errors(include_input=False)[0]["msg"]) from error
                 prepare = partial(bind_repair, proposal=proposal, task=request.task or "")
                 required_file = (proposal.source, proposal.sha256)
+            if drawing_feedback is not None:
+                if not (stage == previous.failed_stage == "draw_function_block" and previous.status == "failed"
+                        and request.mode == "new" and request.schematic_only and agent_config is None
+                        and "summarize" in previous.retry_stages):
+                    raise DesignError("仅允许从原配置的原理图绘制失败检查点携带复核意见续跑")
+                prepare = partial(bind_drawing_feedback, proposal=drawing_feedback)
             if agent_config is not None:
                 read_config(agent_config)
                 request = replace(request, agent_config=agent_config)
@@ -1025,6 +1047,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                                                      design_revision=payload.get("design_revision"),
                                                      rail_revision=payload.get("rail_revision"),
                                                      strap_repair=payload.get("strap_repair"),
+                                                      drawing_feedback=payload.get("drawing_feedback"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

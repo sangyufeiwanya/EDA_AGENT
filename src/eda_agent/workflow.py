@@ -858,13 +858,16 @@ def draw_function_block(state: State) -> dict:
                 context["previous_drawing"] = prior.model_dump(mode="json")
             except DesignError:
                 pass  # Preserve the finding, not an ambiguous failed draft as an example to copy.
+        if feedback_note := record.get("retry_drawing_feedback"):
+            context["retry_drawing_feedback"] = feedback_note
         if usage:
             reply = material_usage.redraw(state, block, record, usage)
         elif strap:
             reply, audit = strap_repair.recover(state, plan, block, record, strap, context)
             if inputs.review_progress:
                 inputs.review_progress(reply.summary)
-        elif (not updates and inputs.schematic is None and not inputs.layout_only
+        elif (not updates and not record.get("retry_drawing_feedback")
+               and inputs.schematic is None and not inputs.layout_only
               and (replayed := replay_clearance_reply(record, folder, attempt)) is not None):
             reply = replayed
             if inputs.review_progress:
@@ -1055,6 +1058,7 @@ def draw_function_block(state: State) -> dict:
     record.pop("feedback_guard", None)
     record.pop("spi_clock_guard", None)
     record.pop("drawing_reuse", None)
+    record.pop("retry_drawing_feedback", None)
     record.update(status="saved", sheets=list(references), references=references, renderer_revision=RENDERER_REVISION,
                   drawing_digest=drawing_digest(reply.drawing),
                   sheet_digests={file: sha256(snapshot.files[Path(file)].source.encode("utf-8")).hexdigest()
@@ -1210,7 +1214,13 @@ def repair_block_interface(state: State) -> dict:
         item = dict(records.get(key, {}))
         item.pop("redraw_ports", None)
         used = item.get("drawing_attempt", 0)
-        item["drawing_revision_start"] = max(item.get("drawing_revision_start", 0), used - state["max_schematic_rounds"] + 1)
+        limit = state["max_schematic_rounds"]
+        # A validated change of contract needs an initial draft AND a chance to
+        # act on its validation result. Only give the minimum credit to changed
+        # blocks, not a full reset; the interface attempt count remains bounded.
+        minimum = min(limit, 2 if key in changed else 1)
+        item["drawing_revision_start"] = max(item.get("drawing_revision_start", 0), used - limit + minimum)
+        item.pop("retry_drawing_feedback", None)  # The underlying contract changed.
         item["drawing_findings"] = [f"共享接口已修订 · {issue.reason}"]
         if key in edits and edits[key].missing_materials:
             item["requested"] = list(dict.fromkeys([*item.get("requested", []), *edits[key].missing_materials]))

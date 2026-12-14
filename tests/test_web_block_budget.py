@@ -9,13 +9,28 @@ from unittest.mock import patch
 
 from eda_agent import workflow
 from eda_agent.agent_backends import QoderCLI
+from eda_agent.kicad import DesignError
 from eda_agent.materials import MaterialLibrary
 from eda_agent.schematic_blocks import BlockPlan, InterfaceRepair
 from eda_agent.schematic_project import stage_schematic_project
-from eda_agent.web import Job, JobManager, parse_run_request
+from eda_agent.web import Job, JobManager, bind_drawing_feedback, parse_run_request
 
 
 class WebBlockBudgetTests(unittest.TestCase):
+    def test_feedback_is_bound_to_only_the_failed_block_and_attempt(self):
+        records = {"open": {"drawing_attempt": 7}, "saved": {"drawing_attempt": 7}}
+        checkpoint = {"block_queue": ["open", "saved"], "block_records": records,
+                      "status": "failed", "failed_stage": "draw_function_block"}
+        valid = {"block": "open", "attempt": 7, "notes": " Verify pin A. "}
+        for invalid in (dict(valid, block="saved"), dict(valid, attempt=6), dict(valid, attempt=True),
+                        dict(valid, notes=" "), dict(valid, notes="a" * 2401)):
+            with self.assertRaises(DesignError):
+                bind_drawing_feedback(checkpoint, proposal=invalid)
+        self.assertNotIn("retry_drawing_feedback", records["open"])
+        bind_drawing_feedback(checkpoint, proposal=valid)
+        self.assertEqual(records["open"]["retry_drawing_feedback"], {"attempt": 7, "notes": "Verify pin A."})
+        self.assertEqual(records["saved"], {"drawing_attempt": 7})
+
     def test_exhausted_final_checkpoint_grants_full_manual_budget_once_only(self):
         self._exercise_exhausted_retry(had_candidate=True)
 

@@ -219,6 +219,7 @@ class SchematicFirstTests(unittest.TestCase):
                 block = next(item for item in plan.blocks if item.id == key)
                 snapshot, refs = commit_block(project, snapshot, plan, block, draft, materials)
                 records[key] = {"sheets": list(refs), "references": refs, "codes": ["C1"], "drawing_attempt": 1}
+            records["source"].update(drawing_attempt=2, drawing_revision_start=0)
             existing = (output / "blocks/local-01.kicad_sch").read_bytes()
             records["load"] = {"codes": ["C1"], "drawing_attempt": 1,
                                "drawing_findings": ["unrelated previous error"]}
@@ -228,7 +229,11 @@ class SchematicFirstTests(unittest.TestCase):
                      "max_schematic_rounds": 2, "block_plan": plan.model_dump(mode="json"), "block_records": records,
                      "block_queue": ["load"], "schematic_design": {"materials": {"C1": {"mpn": "fixture"}}}}
 
-            def draw(_backend, _context, _folder, _destination, _attempt):
+            def draw(_backend, context, _folder, _destination, attempt):
+                if context["block"]["id"] == "source" and attempt == 3:
+                    raise DesignError("first draft of the new interface omitted a required endpoint")
+                if context["block"]["id"] == "source":
+                    self.assertIn("required endpoint", context["findings"][0])
                 return BlockReply(drawing=drawing("DATA"), missing_materials=[], summary="drawn")
 
             def revise(_backend, context, _folder, _destination, attempt):
@@ -245,7 +250,9 @@ class SchematicFirstTests(unittest.TestCase):
                 ])
 
             def review_schematic(state):
-                self.assertEqual(state["block_records"]["source"]["drawing_attempt"], 2)
+                source = state["block_records"]["source"]
+                self.assertEqual((source["drawing_attempt"], source["drawing_revision_start"]), (4, 2))
+                self.assertEqual(state["block_records"]["local"]["drawing_attempt"], 1)
                 self.assertEqual(state["block_records"]["load"]["drawing_attempt"], 3)
                 return {"status": "passed"}
 
