@@ -518,6 +518,15 @@ def _next_audit(output, snapshot, approved):
             return candidate.as_posix(), proof["source_digests"]
 
 
+def _carry_proof(previous, changes):
+    """Store each verified marker/role once, and retain earlier proofs on the same sheet."""
+    records={}
+    for a in [*previous,*changes]:
+        key=(a["action"],a["file"],a["ref"],tuple(a["pins"]),a["network"])
+        records[key]=a
+    return list(records.values())
+
+
 def _stage(state, stage, plan, actions):
     original, output = state["snapshot"], state["inputs"].output
     tool = KiCad(state["kicad"].executable, stage.output, state["kicad"].library_root)
@@ -584,11 +593,12 @@ def _stage(state, stage, plan, actions):
                                    "drawing_digest": drawing_digest(candidate)}
         switches=[a for a in changes if a["action"]=="switch_output"]
         if switches:
-            row["erc_switch_roles"]=switches
+            row["erc_switch_roles"]=_carry_proof(old.get("erc_switch_roles",[]),switches)
         if flags != drawing.power_flags:
             row["erc_response"] = old.get("drawing_response") or old["drawing_attempt"]
             row["erc_receipt_tag"] = Path(report).stem.removeprefix("erc-reconciliation-")
-            row["erc_markers"] = [a for a in changes if a["action"] not in SYMBOL_OUTPUTS]
+            row["erc_markers"] = _carry_proof(old.get("erc_markers", []),
+                                               [a for a in changes if a["action"] not in SYMBOL_OUTPUTS])
             receipt = drawing_report(stage.output, block, row)
             receipt.parent.mkdir(parents=True, exist_ok=True)
             reply = BlockReply(summary="仅按实际供电路径修订 ERC 标记；器件和所有网络不变", missing_materials=[],
@@ -652,7 +662,7 @@ def reconcile(state):
                 _require(any(all(old[k]==a[k] for k in ("action","ref","file","pins","network"))
                              for a in check.actions),
                          "原开关脚输出标注缺少继续使用的实际功率回路证据")
-        if not record.get("erc_markers") or record.get("erc_response") != record.get("drawing_response"):
+        if not record.get("erc_markers"):
             continue
         check = _Circuit(pages, state["materials"])
         for marker in record["erc_markers"]:
