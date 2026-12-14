@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reference_power_application, reference_power_revision, reviewed_led_repair
+from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reference_power_application, reference_power_revision, resistor_order_revision, resistor_order_values, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -98,6 +98,7 @@ class State(TypedDict, total=False):
     pending_address_revision: dict | None
     pending_power_topology_revision: dict | None
     pending_power_application_revision: dict | None
+    pending_resistor_order_revision: dict | None
     review_retries: int
     review_retry: bool
     schematic_design: dict
@@ -1542,6 +1543,20 @@ def review_schematic(state: State) -> dict:
                 "failed_stage": "review_schematic", "reason": reason, "snapshot": snapshot, "block_records": records,
                 "artifacts": {**artifacts, "reference_power_revision": report}, "erc": None, "schematic_review": None}
     address_update = {}
+    if proposal := state.get("pending_resistor_order_revision"):
+        try:
+            snapshot, records, design, report = resistor_order_revision.complete(state, proposal)
+        except (DesignError, OSError, ValueError, KeyError) as error:
+            return {"pending_resistor_order_revision": None, "status": "needs_human_review",
+                    "failed_stage": "review_schematic", "reason": f"订货码修订未通过：{error}"}
+        address_update = {"pending_resistor_order_revision": None, "snapshot": snapshot, "block_records": records,
+                          "schematic_design": design, "erc": None, "schematic_review": None,
+                          "artifacts": {**unverified_artifacts(state["artifacts"]), "resistor_order_revision": report}}
+        state = {**state, **address_update}
+        inputs = state["inputs"]
+        if inputs.review_progress:
+            inputs.review_progress("原生网表核实订货码已修正，整套接线不变，开始复审")
+        write_block_report(inputs.output, state["block_plan"], records, None, design["materials"])
     if proposal := state.get("pending_power_application_revision"):
         try:
             snapshot, records, report = reference_power_application.complete(state, proposal)
@@ -1644,6 +1659,25 @@ def check_reference_power(state: State, netlist: Path, artifacts: dict, stage: s
             "schematic_review": None}
 
 
+def check_resistor_order_values(state: State, netlist: Path, artifacts: dict, stage: str) -> dict:
+    inputs, project = state["inputs"], state["schematic_project"]
+    native = load_netlist_xml(netlist)
+    owners = decoupling.component_owners(state["snapshot"], project.name)
+    findings = resistor_order_values.inspect(native, state["materials"].parts, owners)
+    witness = {"netlist_sha256": sha256(netlist.read_bytes()).hexdigest(), "mismatches": findings}
+    (inputs.output / resistor_order_values.REPORT).write_text(
+        json.dumps(witness, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    artifacts["resistor_order_values"] = resistor_order_values.REPORT
+    if not findings:
+        return {}
+    reason = "原生BOM与原厂订货码阻值不一致：" + "；".join(
+        f"{a['ref']} {a['code']} 图示 {a['drawn']}、实际订货 {a['order_ohm']} Ω" for a in findings)
+    if inputs.review_progress:
+        inputs.review_progress(reason)
+    return {"status": "needs_human_review", "failed_stage": stage, "reason": reason,
+            "artifacts": {k: v for k, v in artifacts.items() if k != "schematic_review"}, "schematic_review": None}
+
+
 def _review_current_schematic(state: State) -> dict:
     inputs, artifacts = state["inputs"], {**state["artifacts"], "schematic_review": REVIEW_REPORT}
     previous = state.get("schematic_design", {})
@@ -1669,11 +1703,14 @@ def _review_current_schematic(state: State) -> dict:
                              for code, contract in pin_contracts.CONTRACTS.items())
     bus_known = bool(plan and bus_straps.applicable(state["materials"]))
     reference_power_known = bool(plan and reference_power.applicable(state["materials"]))
-    if plan and (bus_known or led_proofs or has_ldo_proof or has_supply_profile or reference_power_known
+    resistor_values_known = bool(plan and resistor_order_values.applicable(state["materials"]))
+    if plan and (bus_known or led_proofs or has_ldo_proof or has_supply_profile or reference_power_known or resistor_values_known
                  or spi_clock.applicable(state["materials"])
                  or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
+        if resistor_values_known and (failure := check_resistor_order_values(state, netlist, artifacts, "review_schematic")):
+            return failure
         if reference_power_known and (failure := check_reference_power(state, netlist, artifacts, "review_schematic")):
             return failure
         if reference_power_known:
@@ -1870,6 +1907,9 @@ def verify_schematic(state: State) -> dict:
         return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
                                                 stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
+    if "block_plan" in state and not inputs.layout_only and resistor_order_values.applicable(state["materials"]):
+        if failure := check_resistor_order_values(state, netlist, artifacts, "verify_schematic"):
+            return {**result, **failure}
     if "block_plan" in state and not inputs.layout_only and reference_power.applicable(state["materials"]):
         if failure := check_reference_power(state, netlist, artifacts, "verify_schematic"):
             return {**result, **failure}
