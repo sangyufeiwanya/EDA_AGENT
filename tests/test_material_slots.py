@@ -191,6 +191,63 @@ class MaterialSlotTests(unittest.TestCase):
                 if scenario == "document_failure":
                     self.assertEqual(rec["cad_candidate_replacements"][0]["failed_gate"], "manufacturer_document")
 
+    def test_exact_recovery_retains_original_sku_and_checks_full_slot(self):
+        original = candidate("C6186", "AMS1117-3.3", "http://ams.invalid/ds1117.pdf").model_copy(update={"refs": ["U2"]})
+        swd = candidate("C999", "SWD-ORIGINAL", "https://manufacturer.invalid/swd.pdf").model_copy(
+            update={"refs": ["CN_SWD"]})
+        gaps = sourcing.material_gaps([
+            sourcing.candidate_failure(original, "insecure document", document_failure=True),
+            sourcing.candidate_failure(swd, "CAD unavailable", cad_failure=True),
+        ], {}, [])
+        direct = sourcing.exact_recovery_candidates(gaps)
+        self.assertEqual([p.lcsc_part for p in direct], ["C6186"])
+        self.assertIn("productCode=C6186", direct[0].datasheet_url)
+        self.assertEqual(direct[0].refs, ["U2"])
+        self.assertEqual([p.lcsc_part for p in sourcing.exact_recovery_candidates(gaps, retry_import=True)],
+                         ["C6186", "C999"])
+        self.assertFalse(sourcing.exact_recovery_candidates([*gaps, gaps[0]]))
+
+        from eda_agent.schematic_blocks import MaterialReply
+        response = MaterialReply.model_validate({
+            "reuse": ["C999"], "materials": [], "missing": [],
+            "resolutions": [{"gap": 1, "lcsc_part": "C999", "basis": "same supplier SKU"}]})
+        for refs, code, passes in ((["CN_SWD"], "C999", True), (["CN_BOOT"], "C999", False),
+                                   (["CN_SWD", "CN_SWD"], "C999", False), (["CN_SWD"], "C998", False)):
+            class Part(SimpleNamespace):
+                def matches_mpn(self, mpn):
+                    return mpn == self.mpn
+            rec = {"codes": [code], "pending_materials": [gaps[1]]}
+            ctx = dict(task="", block={"scope":"fixture"}, requested=[], findings=[],
+                       verified_parts={code: {**swd.model_dump(), "refs": refs}})
+            ctx.update(sourcing.recovery_context(rec, ctx, {}))
+            findings = sourcing.reconcile_gaps(rec, ctx, response, {},
+                                            SimpleNamespace(parts={code: Part(mpn=swd.mpn)}), [], set())
+            self.assertEqual(not findings, passes)
+            self.assertEqual(not rec["pending_materials"], passes)
+            if passes:
+                self.assertEqual(rec["material_resolutions"][0]["resolution_type"], "exact_identity")
+
+    def test_imported_alternative_explains_nonacceptance_instead_of_missing(self):
+        old = candidate("C200", "OLD-LDO", "https://manufacturer.invalid/old.pdf").model_copy(update={"refs": ["U2"]})
+        new = old.model_copy(update={"lcsc_part": "C201", "mpn": "NEW-LDO"})
+        from eda_agent.schematic_blocks import MaterialReply
+        response = MaterialReply.model_validate({
+            "reuse": ["C201"], "materials": [], "missing": [],
+            "resolutions": [{"gap": 1, "lcsc_part": "C201", "basis": "electrical role claim without proof"}]})
+        rec = {"codes": ["C201"], "pending_materials": sourcing.material_gaps([
+            sourcing.candidate_failure(old, "document", document_failure=True)], {}, [])}
+        ctx = dict(task="", block={"scope": "fixture"}, requested=[], findings=[], verified_parts={"C201": new.model_dump()})
+        ctx.update(sourcing.recovery_context(rec, ctx, {}))
+        class Part(SimpleNamespace):
+            def matches_mpn(self, mpn):
+                return mpn == self.mpn
+        messages = sourcing.reconcile_gaps(rec, ctx, response, {},
+            SimpleNamespace(parts={"C201": Part(mpn="NEW-LDO")}), [], set())
+        self.assertIn("候选 C201 未验收", messages[0])
+        self.assertIn("器件工况", messages[0])
+        self.assertTrue(rec["pending_materials"])
+        self.assertFalse(rec.get("material_resolutions"))
+
     def test_ref_or_model_drift_cannot_confirm_or_clear_a_distinct_need(self):
         for patch_data in (dict(refs=REFS[:-1]), dict(refs=REFS + ["R9"]), dict(refs=REFS + ["R1"]),
                            dict(refs=["R1-R8"]), dict(mpn=ALTS[0][0], lcsc_part=ALTS[0][1])):

@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from .failure_control import RecoverableStageError, recovery_decision
+from .failure_control import RecoverableStageError, StageFinding, recovery_decision
 from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
@@ -493,6 +493,23 @@ def resolve_block_materials(state: State) -> dict:
             source_context = dict(context)
             material_usage.project_context(source_context, "verified_parts", record.get("material_usages"))
             reply = source_block(stage_backend, source_context, folder, inputs.output, attempt)
+            # An eligible exact candidate is retried at most once per
+            # allowance, without requiring the Agent to repeat it verbatim.
+            # Ordinary document, CAD, identity and suitability checks follow.
+            exact = sourcing.exact_recovery_candidates(context["pending_materials"],
+                retry_import=record.get("materials_revision_start", 0) > 0)
+            revision = record.get("materials_revision_start", 0)
+            history = record.setdefault("exact_material_recovery", [])
+            attempted = {row["code"] for row in history if row["revision"] == revision}
+            submitted = {part.lcsc_part for part in reply.materials}
+            exact = [part for part in exact if part.lcsc_part not in submitted | attempted]
+            if exact:
+                history.extend({"code": part.lcsc_part, "revision": revision, "attempt": attempt}
+                               for part in exact)
+                if inputs.review_progress:
+                    inputs.review_progress(f"{block.id} · 复核原料而非擅自换型：" +
+                                           "、".join(part.lcsc_part for part in exact))
+                reply = reply.model_copy(update={"materials": [*exact, *reply.materials]})
         problems = []
         failed = []
         envelope_problems = []
@@ -686,6 +703,27 @@ def resolve_block_materials(state: State) -> dict:
                 return save_block(state, block.id, record, action="materials", schematic_design=design)
         else:
             problems.extend(sourcing.reconcile_gaps(record, context, reply, catalog, materials, failed, fresh))
+        if rejected := record.get("material_resolution_rejections"):
+            # Bounded by stable typed rejections, not by how often the model
+            # rephrases its claim. Do not stop on new acceptance or live transport errors.
+            stalled = RecoverableStageError("候选物料未验收", [
+                StageFinding("material_resolution", "candidate_defect", f"{row['original']}:{row['refs']}",
+                             f"{row['candidate']}:{row['reason']}")
+                for row in rejected
+            ])
+            progress_key = sorted(record["codes"])
+            prior = record.get("materials_recovery")
+            decision = recovery_decision(stalled, prior if prior and prior.get("codes") == progress_key else None,
+                revision=record.get("materials_revision_start", 0), attempt=attempt)
+            record["materials_recovery"] = {**decision, "codes": progress_key}
+            if not failed and not fresh and decision["route"] == "check_stalled_repair":
+                reason = "同一已导入候选仍不满足缺件验收，停止重复选型：" + "；".join(dict.fromkeys(problems))
+                record["materials_findings"] = [reason]
+                return save_block(state, block.id, record, action="materials", schematic_design=design,
+                                   status="failed" if inputs.autonomy == 3 else "needs_human_review",
+                                   failed_stage="resolve_block_materials", reason=f"{block.id}：{reason}")
+        else:
+            record.pop("materials_recovery", None)
         if problems:
             raise DesignError("；".join(dict.fromkeys(problems)))
         if reply.interface_issue:

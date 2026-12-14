@@ -15,6 +15,12 @@ from .spec import DesignError
 
 # Leads, not accepted design evidence. Never infer a C-number from a value or series.
 CATALOG = {
+    "C6186": {
+        "mpn": "AMS1117-3.3",
+        "catalog": "https://www.lcsc.com/product-detail/C6186.html",
+        "datasheet": "https://datasheet.lcsc.com/datasheet/pdf/e6935943fc6b1bbf350a1a0f3e90dc4a.pdf?productCode=C6186",
+        "reference": "Advanced Monolithic Systems DS1117, p.1: AMS1117-3.3 SOT-223 ordering and physical pins; does not establish light-load stability",
+    },
     "C185323": {
         "mpn": "RC0603FR-0752K3L",
         "catalog": "https://www.lcsc.com/zh-CN/product-detail/C185323.html",
@@ -67,6 +73,56 @@ def _slot(gap: dict) -> frozenset[str]:
     if sep and (reason.startswith(gap["mpn"] + " 缺少立创料号") or re.match(r"C[0-9]+ (?:导入|· )", reason)):
         return _refs(prefix.split(", "))
     return frozenset()
+
+
+def exact_recovery_candidates(gaps: list[dict], *, retry_import: bool = False) -> list[PartCandidate]:
+    """Recover the same rejected SKU/evidence, never synthesize a replacement or waive gates."""
+    output = []
+    counts = {}
+    for gap in gaps:
+        code = _candidate_code(gap)
+        counts[code] = counts.get(code, 0) + 1
+    for gap in gaps:
+        code = _candidate_code(gap)
+        old = gap.get("document_failure_candidate") or gap.get("cad_failure_candidate")
+        if not old or not code or counts[code] != 1 or gap.get("substitution"):
+            continue
+        if old["lcsc_part"] != code or old["mpn"].casefold() != gap["mpn"].casefold():
+            continue
+        if gap.get("document_failure_candidate"):
+            # Only an independently reviewed, part-bound lead. Vendor inventory
+            # URLs and HTTP-to-HTTPS rewrites are not manufacturer evidence.
+            lead = CATALOG.get(code, {})
+            if lead.get("mpn", "").casefold() != old["mpn"].casefold():
+                continue
+            url = lead.get("datasheet", "")
+        elif retry_import:
+            url = old["datasheet_url"]
+        else:
+            continue
+        try:
+            check_document_url(url, code)
+            output.append(PartCandidate.model_validate({**old, "datasheet_url": url}))
+        except (ValidationError, ValueError):
+            continue
+    return output
+
+
+def _exact_slot(gap: dict) -> frozenset[str]:
+    refs = _slot(gap)
+    if refs:
+        return refs
+    # A historical structured logical slot (e.g. CN_SWD) can pin a recheck
+    # of the original exact SKU, but it is not substitution authority.
+    old = gap.get("cad_failure_candidate") or gap.get("document_failure_candidate") or {}
+    refs = old.get("refs", [])
+    if (old.get("lcsc_part") == _candidate_code(gap) and old.get("mpn", "").casefold() == gap["mpn"].casefold()
+            and isinstance(refs, list) and refs
+            and all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", ref) for ref in refs)
+            and len(set(refs)) == len(refs)):
+        return frozenset(refs)
+    return frozenset()
+
 
 
 def _candidate_code(gap: dict) -> str:
@@ -382,19 +438,33 @@ def _accept_cad_replacement(record, context, gap, candidates, claim, diagnostics
     slot = _slot(gap)
     code = claim.lcsc_part
     task = context.get("task") or ""
-    if (not old or not slot or not all(ref.upper().startswith("J") for ref in slot) or
-            record.get("sheets") or _pinned(task, gap) or code == _candidate_code(gap) or
-            code in gap["already_accepted"] or code not in candidates or not claim.basis.strip()):
+    def reject(reason):
+        diagnostics.append(f"缺件 {gap['id']} · 候选 {code} 未验收：{reason}")
+        record.setdefault("material_resolution_rejections", []).append({
+            "original": _candidate_code(gap) or gap["mpn"], "refs": sorted(_exact_slot(gap)),
+            "candidate": code, "reason": reason,
+        })
         return False
+
+    if record.get("sheets") or _pinned(task, gap):
+        return reject("原料由用户锁定或已用于已保存图页；须补同型号证据或走经确认的换型")
+    if not old:
+        return reject("未保存原候选的失败证据，不能将型号变化当作同件补证")
+    if not slot:
+        return reject("原挂起项没有可唯一核对的完整物理位号，须补位号及实际接口约束")
+    if code == _candidate_code(gap) or code in gap["already_accepted"] or code not in candidates or not claim.basis.strip():
+        return reject("缺少独立的替代件或明确的替代依据")
     evidence = context["verified_parts"].get(code, {})
     part = candidates[code]
     if (_refs(evidence.get("refs", [])) != slot or not isinstance(evidence.get("mpn"), str) or
             part.mpn.casefold() != evidence["mpn"].casefold() or not evidence.get("datasheet_url") or
             part.mpn.casefold() == gap["mpn"].casefold()):
-        return False
+        return reject("完整位号集合、目录型号或原厂文档未匹配")
     contract = _passive_header_contract(old)
-    if not contract or _passive_header_contract(evidence) != contract or not _header_pads(part, contract):
-        return False
+    if not contract:
+        return reject("不属于可自动验证的单排无键排针；须核实实际器件工况、引脚或机械接口后走换型")
+    if _passive_header_contract(evidence) != contract or not _header_pads(part, contract):
+        return reject("排针结构、间距、性别或实际焊盘布局与原接口不一致")
     ratings: dict[str, float] = {}
     for v, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([av])\b", old.get("ratings", "").casefold()):
         ratings[unit] = max(ratings.get(unit, 0), float(v))
@@ -423,14 +493,23 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
                    failed: list[MissingMaterial], fresh: set[str]) -> list[str]:
     """Do not let an already accepted companion part or unrelated new import clear a missing item."""
     outstanding, errors = [], []
+    record.pop("material_resolution_rejections", None)
     gaps = context["pending_materials"]
     for gap in gaps:
         mpn = gap["mpn"]
         candidates = {code: materials.parts[code] for code in record["codes"]
                       if (code not in gap["already_accepted"] or code in fresh) and code in materials.parts}
         slot = _slot(gap)
+        exact_slot = _exact_slot(gap)
+        exact_sku = _candidate_code(gap) if exact_slot and not slot else None
+        def matching_refs(code):
+            refs = context["verified_parts"].get(code, {}).get("refs", [])
+            if not exact_slot:
+                return True
+            return len(refs) == len(exact_slot) and frozenset(refs) == exact_slot
+
         matches = [code for code, part in candidates.items() if mpn and part.matches_mpn(mpn)
-                   and (not slot or slot == _refs(context["verified_parts"].get(code, {}).get("refs", [])))]
+                   and (not exact_sku or code == exact_sku) and matching_refs(code)]
         if sub := gap.get("substitution"):
             code = sub["lcsc_part"]
             evidence = context["verified_parts"].get(code, {})
@@ -444,10 +523,20 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
             errors.append(f"换型缺件须核验 {code} {mpn} 并提供指定文档 {sub['datasheet_url']}")
             continue
         if len(matches) == 1:
+            part = matches[0]
+            record.setdefault("material_resolutions", []).append({
+                "gap": gap["id"], "requirement": gap["requirement"], "lcsc_part": part,
+                "basis": "同一订货型号及完整位号已通过文档和 CAD 核验",
+                "resolution_type": "exact_identity",
+            })
             continue
         # For a need without a selected MPN require explicit assignment, not any new code.
-        claims = [r for r in reply.resolutions if r.gap == gap["id"] and r.lcsc_part in candidates]
-        if len(claims) == 1:
+        claims = [r for r in reply.resolutions if r.gap == gap["id"]]
+        if len(claims) > 1:
+            errors.append(f"缺件 {gap['id']} 有多条互斥的候选指派，须明确唯一候选")
+        elif len(claims) == 1 and claims[0].lcsc_part not in candidates:
+            errors.append(f"缺件 {gap['id']} · 候选 {claims[0].lcsc_part} 尚未通过本块物料/导入核验，不能关闭缺件")
+        elif len(claims) == 1:
             claim = claims[0]
             prefix = {"resistor": "R", "capacitor": "C"}.get(gap["kind"])
             correct_kind = not prefix or properties(candidates[claim.lcsc_part].symbol).get("Reference") == prefix
@@ -457,7 +546,11 @@ def reconcile_gaps(record: dict, context: dict, reply, parts: dict, materials: M
                                                   {"requirement": gap["requirement"], **claim.model_dump()}]
                 continue
         outstanding.append(record["pending_materials"][gap["id"] - 1])
-        errors.append(f"缺件 {gap['id']} 未收到对应的新增或修正物料证据：{mpn or gap['requirement']}")
+        if not claims:
+            errors.append(f"缺件 {gap['id']} 未收到对应的新增或修正物料证据：{mpn or gap['requirement']}")
+        elif len(claims) == 1 and not any(message.startswith((f"缺件 {gap['id']} ", claims[0].lcsc_part + "："))
+                                          for message in errors):
+            errors.append(f"缺件 {gap['id']} · 候选 {claims[0].lcsc_part} 类型与缺件要求不符")
     # Generic retry prose is not another part; structured missing items remain independent.
     new = [*reply.missing, *failed]
     observed = set()
