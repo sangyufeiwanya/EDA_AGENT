@@ -380,6 +380,22 @@ def _samsung_curve(data, mpn):
     return points
 
 
+def _samsung_cap_source(data, mpn):
+    points = _samsung_curve(data, mpn)
+    if not points:
+        return None
+    nominal = re.findall(
+        r"<th\b[^>]*>\s*Capacitance\s*</th>\s*<td\b[^>]*>\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*([µμunp])F\s*</td>", data.decode("utf-8"), re.I)
+    if len(nominal) != 1:
+        return None
+    value, unit = nominal[0]
+    uf = float(value) * {"µ": 1, "μ": 1, "u": 1, "n": 0.001, "p": 0.000001}[unit.lower()]
+    if not math.isfinite(uf) or uf <= 0:
+        return None
+    return {"points": points, "nominal_uf": uf}
+
+
 def _bias_curve(mpn):
     # Do not follow Agent-provided URLs. Match the complete imported order code.
     if not re.fullmatch(r"CL[0-9]{2}[A-Z][0-9]{3}[A-Z0-9]{7}", mpn):
@@ -394,28 +410,23 @@ def _bias_curve(mpn):
         except (ValueError, DesignError):
             return b""
 
-    snapshot = source_snapshot("samsung-mlcc-dcbias-1khz-1v", mpn, lambda data: _samsung_curve(data, mpn), fetch)
+    snapshot = source_snapshot("samsung-mlcc-dcbias-1khz-1v", mpn, lambda data: _samsung_cap_source(data, mpn), fetch)
     if snapshot:
-        points, digest = snapshot
-        return {"url": url, "sha256": digest, "points": points}
+        evidence, digest = snapshot
+        return {"url": url, "sha256": digest, **evidence}
     return None
 
 
-def _typical_at_bias(mpn, nominal, volts):
+def _typical_at_bias(mpn, volts):
     curve = _bias_curve(mpn.upper())
     if curve:
         points = curve["points"]
         for (lo, y1), (hi, y2) in zip(points, points[1:]):
             if lo <= volts <= hi:
                 change = y1 + (volts - lo) * (y2 - y1) / (hi - lo)
-                return nominal * (1 + change / 100), curve["url"], curve["sha256"]
+                nominal = curve["nominal_uf"]
+                return nominal * (1 + change / 100), curve["url"], curve["sha256"], nominal
     return None
-
-
-def _nominal_uf(ratings):
-    matches = {float(x) for x in re.findall(
-        r"(?<![.\w])(\d+(?:\.\d+)?)\s*[uμµ]f\b", ratings.casefold())}
-    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def _cap_esr(ratings):
@@ -494,21 +505,20 @@ def explicit_cap_conflicts(placements, nets, source_parts, checked, known_parts,
                 else:
                     for cap, cap_code in capacitors:
                         mpn = known_parts[cap_code].mpn
-                        nominal = _nominal_uf(source_parts.get(cap_code, {}).get("ratings", ""))
-                        entry = {"ref": cap, "lcsc_part": cap_code, "mpn": mpn, "nominal_uf": nominal}
+                        entry = {"ref": cap, "lcsc_part": cap_code, "mpn": mpn}
                         row["capacitors"].append(entry)
-                        if volts is None or nominal is None:
+                        if volts is None:
                             continue
-                        key = (mpn, nominal, volts)
+                        key = (mpn, volts)
                         if key not in bias_checks:
                             bias_checks[key] = _typical_at_bias(*key)
                         if witness := bias_checks[key]:
-                            value, url, digest = witness
-                            entry.update(typical_uf=value, source_url=url, source_sha256=digest)
+                            value, url, digest, nominal = witness
+                            entry.update(typical_uf=value, source_url=url, source_sha256=digest, nominal_uf=nominal)
                     if volts is None:
                         row["reason"] = "未能从实际网络解析唯一数值电压"
                     elif missing := [entry["ref"] for entry in row["capacitors"] if "typical_uf" not in entry]:
-                        row["reason"] = "缺少对应实际偏置的精确料号原厂曲线或标称值：" + "、".join(missing)
+                        row["reason"] = "缺少对应实际偏置的精确料号原厂曲线或原厂标称值：" + "、".join(missing)
                     else:
                         total = sum(entry["typical_uf"] for entry in row["capacitors"])
                         row.update(typical_total_uf=total, status="typical_only",

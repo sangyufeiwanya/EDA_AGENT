@@ -37,21 +37,25 @@ class ManufacturerSnapshotTests(unittest.TestCase):
 
     def test_exact_manufacturer_curve_is_retained_for_offline_and_voltage_is_recomputed(self):
         mpn = "CL10A225KA8NNNC"
-        data = (mpn + ' "graphType":"DCBias","dsDcFre":1000,"dsDcSign":1.0,'
+        data = (mpn + ' <th scope="row">Capacitance</th> <td>2200nF</td> "graphType":"DCBias","dsDcFre":1000,"dsDcSign":1.0,'
                 '"chartList":[{"asixYOption":"DeltaC","data":[{"x":"0","y":"0"},'
                 '{"x":"3.3","y":"-20"},{"x":"5","y":"-50"}]}]}').encode()
         with patch.object(envelope, "build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.read.return_value = data
-            first = envelope._typical_at_bias(mpn, 2.2, 3.3)
+            first = envelope._typical_at_bias(mpn, 3.3)
             opener.reset_mock(side_effect=True)
             opener.side_effect = AssertionError("offline source must not be called")
-            second = envelope._typical_at_bias(mpn, 2.2, 5)
+            second = envelope._typical_at_bias(mpn, 5)
             self.assertAlmostEqual(first[0], 1.76)
             self.assertAlmostEqual(second[0], 1.1)
             self.assertEqual(first[1:], second[1:])
-            self.assertIsNone(envelope._typical_at_bias(mpn, 2.2, 6))
+            self.assertIsNone(envelope._typical_at_bias(mpn, 6))
             opener.assert_not_called()
+            self.assertEqual(first[3], 2.2)
+            self.assertIsNone(envelope._samsung_cap_source(data.replace(b"Capacitance", b"Application"), mpn))
+            self.assertIsNone(envelope._samsung_cap_source(
+                data+b"<th>Capacitance</th><td>33pF</td>", mpn))
 
     def test_explicit_requirement_missing_evidence_blocks_but_typical_is_not_guaranteed(self):
         from test_indicator_polarity import part
@@ -76,7 +80,7 @@ class ManufacturerSnapshotTests(unittest.TestCase):
 
         with patch.object(envelope, "_typical_at_bias", return_value=None) as lookup:
             row, blockers, conflicts = evaluate()
-            lookup.assert_called_once_with(parts["C2"].mpn, 1.0, 3.3)
+            lookup.assert_called_once_with(parts["C2"].mpn, 3.3)
             self.assertEqual(row["status"], "insufficient")
             self.assertTrue(blockers)
             self.assertEqual(conflicts, [])
@@ -84,7 +88,7 @@ class ManufacturerSnapshotTests(unittest.TestCase):
             self.assertFalse(evaluate()[1])
             floor["explicit_effective"] = True
 
-        with patch.object(envelope, "_typical_at_bias", return_value=(0.65, "source", "a"*64)):
+        with patch.object(envelope, "_typical_at_bias", return_value=(0.65, "source", "a"*64, 1.0)):
             row, blockers, conflicts = evaluate()
             self.assertEqual(row["status"], "typical_only")
             self.assertFalse(blockers or conflicts)

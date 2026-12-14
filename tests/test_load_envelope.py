@@ -178,7 +178,7 @@ class LoadEnvelopeTests(unittest.TestCase):
         nets = [[("U7", "1"), ("C3", "2"), ("C9", "2")],
                 [("U7", "2"), ("C3", "1"), ("C9", "1")]]
         ev = {"C2": {"ratings": "1 µF ±10%, 25 V X7R"}}
-        points = {"url": "fixture", "sha256": "1"*64, "points": [(0,0),(3,-8),(4,-10),(5,-20)]}
+        points = {"url": "fixture", "sha256": "1"*64, "nominal_uf": 1, "points": [(0,0),(3,-8),(4,-10),(5,-20)]}
         with (patch.object(envelope, "_bias_curve", return_value=points),
               patch.object(envelope, "symbol_pins", side_effect=lambda p: [
                   {"number": n, "name": name, "style": 1} for n, name in p.pins.items()]),
@@ -187,9 +187,13 @@ class LoadEnvelopeTests(unittest.TestCase):
                 placements, nets, ev, {"C1": row}, parts, ["GND", "/power/VDD_3V3"]))
             self.assertIn("0.914", issues[0])
             self.assertIn("低于原厂", issues[0])
+            # Agent prose disagrees; the manufacturer's exact nameplate wins.
+            conflicting_ratings = {"C2": {"ratings": "2.2 µF ±10%, X7R voltage 25 V"}}
+            self.assertEqual(list(envelope.explicit_cap_conflicts(
+                placements, nets, conflicting_ratings, {"C1": row}, parts, ["GND", "+3.3V"])), issues)
+            points["nominal_uf"] = 2.2
             self.assertFalse(list(envelope.explicit_cap_conflicts(
-                placements, nets, {"C2": {"ratings": "2.2 µF ±10%, X7R voltage 25 V"}},
-                {"C1": row}, parts, ["GND", "+3.3V"])))
+                placements, nets, conflicting_ratings, {"C1": row}, parts, ["GND", "+3.3V"])))
             self.assertFalse(list(envelope.explicit_cap_conflicts(
                 placements, nets, ev, {"C1": row}, parts, ["GND", "UNKNOWN"])))
         body = ('CL10B105KA8NNNC "graphType":"DCBias","dsDcFre":1000,"dsDcSign":1.0,'

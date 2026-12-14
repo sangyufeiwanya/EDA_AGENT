@@ -150,7 +150,7 @@ backend = "codexcli"
 
 例如在 PowerShell 中运行 `$env:EDA_KICAD_PARTS_DIR = 'D:\EDA\shared-parts'`，再从同一终端启动 CLI 或 Web 服务。每个料号下的 `schematic` / `full` 文件首个冒号前是当前版本目录名。版本目录中有 `lcsc_Cxxxx.kicad_sym` 和 `lcsc_Cxxxx.pretty`，`source/` 保留原始导出。新版本不会覆盖旧版本。
 
-稳压器电容校核另存 `reports/regulator-cap-evidence.json`。原厂支持的直流偏置曲线按完整型号独立缓存，网络失败或无效响应不会入库。共享 KiCad 库已有符号和封装不等同于已有原厂曲线。原厂明确规定有效电容下限、但无法确认当前电压或对应型号曲线时，不放行；仅有典型曲线且未发现冲突会单独标记，不代表全温度和容差条件已通过。曲线快照位于共享库目录下的 `.electrical-evidence`，同一偏置曲线可用于重算不同实际电压。 目前自动取证支持三星 MLCC 的对应型号曲线；其他型号缺证时不冒用近似料号。
+稳压器电容校核另存 `reports/regulator-cap-evidence.json`。原厂标称容量和直流偏置曲线按完整型号独立缓存，网络失败或无效响应不会入库。共享 KiCad 库已有符号和封装不等同于已有原厂曲线。原厂明确规定有效电容下限、但无法确认当前电压或对应型号曲线时，不放行；仅有典型曲线且未发现冲突会单独标记，不代表全温度和容差条件已通过。曲线快照位于共享库目录下的 `.electrical-evidence`，同一偏置曲线可用于重算不同实际电压。 目前自动取证支持三星 MLCC 的对应型号曲线；其他型号缺证时不冒用近似料号。
 
 **手动在 KiCad 中使用**：在符号与封装库管理器中分别添加该版本的符号文件和 `.pretty` 目录，两个昵称均用 `lcsc_Cxxxx`；需要在其他工程中显示公共库的 3D 模型时，选 `full` 版本，并在 KiCad「配置路径」定义 `EDA_AGENT_PARTS` 为上述库根目录。软件不会修改用户全局库表。每个工程的复用、拒绝本机记录或远程导出情况可在 `reports/easyeda2kicad-Cxxxx.log` 核对。
 
