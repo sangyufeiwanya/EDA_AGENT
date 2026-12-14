@@ -9,6 +9,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
+from .failure_control import RecoverableStageError, recovery_decision
 from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
@@ -965,6 +966,23 @@ def draw_function_block(state: State) -> dict:
         }
         issue = InterfaceIssue(reason=str(error), networks=error.networks)
         return {**updates, **request_interface_repair(state, block.id, record, issue, draft_mismatch=mismatch)}
+    except RecoverableStageError as error:
+        decision = recovery_decision(error, record.get("drawing_recovery"),
+                                     revision=record.get("drawing_revision_start", 0), attempt=attempt)
+        record["drawing_recovery"] = decision
+        if decision["route"] == "repair_candidate" and not (strap or usage):
+            return {**updates, **retry_block(state, block.id, record, "drawing", str(error))}
+        explanation = {
+            "verify_evidence": "电源角色证据待核实，停在绘图检查点，不重绘",
+            "check_stalled_repair": "同一校验阻塞的端点与电气证据未变化，停止重复重绘",
+            "repair_candidate": "显式修复未通过校验，保留原图",
+        }[decision["route"]]
+        record["drawing_findings"] = [str(error)]
+        status = "failed" if inputs.autonomy == 3 or strap or usage else "needs_human_review"
+        if progress := inputs.review_progress:
+            progress(f"{block.id} · {explanation}")
+        return {**updates, **save_block(state, block.id, record, action="drawing", status=status,
+                    failed_stage="draw_function_block", reason=f"{block.id}：{explanation} · {error}")}
     except DesignError as error:
         if strap or usage:
             # Never fall through to an unrelated agent redraw after a rejected explicit operation.

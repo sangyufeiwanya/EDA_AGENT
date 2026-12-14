@@ -111,6 +111,66 @@ class PinContractTests(unittest.TestCase):
             with self.subTest(fault=fault), patch.object(self.materials, "parts", parts), self.assertRaises(DesignError):
                 pc.validate_drawing(d, self.materials)
 
+    def test_rail_aliases_preserve_polarity_and_unknown_does_not_pass(self):
+        for positive, negative in (("+5VA", "NEG5V"), ("POS_5V", "-5VD"),
+                                   ("VDD", "VEE"), ("+VA5", "5V_NEG")):
+            with self.subTest(positive=positive, negative=negative):
+                d = drawing()
+                d.nets[0].name, d.nets[1].name = positive, negative
+                pc.validate_drawing(d, self.materials)
+                d.nets[0].pins[0], d.nets[1].pins[0] = d.nets[1].pins[0], d.nets[0].pins[0]
+                with self.assertRaises(pc.RecoverableStageError) as caught:
+                    pc.validate_drawing(d, self.materials)
+                self.assertTrue(all(f.kind == "candidate_defect" for f in caught.exception.findings))
+        for ambiguous in ("VOUT", "VIN", "+VNEG", "+VEE", "-VDD"):
+            with self.subTest(ambiguous=ambiguous):
+                d = drawing()
+                d.nets[0].name = ambiguous
+                with self.assertRaises(pc.RecoverableStageError) as caught:
+                    pc.validate_drawing(d, self.materials)
+                self.assertTrue(all(f.kind == "evidence_gap" for f in caught.exception.findings))
+
+    def test_workflow_routes_evidence_gap_and_stalled_redraw_without_budget_exhaustion(self):
+        state = dict(inputs=workflow.RunInputs("fixture", self.output, task="fixture", autonomy=3),
+                     artifacts={}, schematic_project=self.project, snapshot=self.project.snapshot(),
+                     library=self.lib, materials=self.materials,
+                     agent_backends={"schematic_design": QoderCLI(("fake",), None)},
+                     max_schematic_rounds=5, block_plan=self.plan.model_dump(), block_queue=["supplies"],
+                     block_records={"supplies": dict(codes=list(self.materials.parts))},
+                     schematic_design={"materials": self.evidence})
+        scenarios = [drawing(True), drawing(True), drawing()]
+        scenarios[1].placements[0].x += 1
+        scenarios[1].nets[0].name = "+5VA"
+        scenarios[2].nets[0].name = "VOUT"
+
+        def draw(_backend, _context, folder, _cwd, attempt):
+            reply = BlockReply(drawing=scenarios[draw.calls], summary="fixture", missing_materials=[])
+            draw.calls += 1
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder/f"drawing-{attempt:02d}.json").write_text(reply.model_dump_json())
+            return reply
+        draw.calls = 0
+        with (patch.object(workflow, "draw_block", side_effect=draw),
+              patch.object(MaterialLibrary, "audit", return_value=[])):
+            state.update(workflow.draw_function_block(state))
+            self.assertEqual(state["block_records"]["supplies"]["drawing_recovery"]["route"], "repair_candidate")
+            step = workflow.draw_function_block(state)
+            self.assertEqual(step["status"], "failed")
+            record = step["block_records"]["supplies"]
+            self.assertEqual(record["drawing_recovery"]["route"], "check_stalled_repair")
+            self.assertEqual(record["drawing_attempt"], 2)
+            self.assertFalse((self.output/"blocks").exists())
+            # An explicit retry starts a fresh budget and checkpoints are preserved.
+            record["drawing_revision_start"] = record["drawing_attempt"]
+            state.update(step)
+            state.pop("status")
+            step = workflow.draw_function_block(state)
+            self.assertEqual(step["status"], "failed")
+            record = step["block_records"]["supplies"]
+            self.assertEqual(record["drawing_attempt"], 3)
+            self.assertEqual(record["drawing_recovery"]["route"], "verify_evidence")
+            self.assertIn("证据待核实", step["reason"])
+
     def test_other_contract_is_data_driven_and_uses_no_template_names(self):
         sensor = pc.PinContract("SYNTH", "https://example.invalid/synthetic", "fixture table",
                                 {"1": ("RETURN", "地"), "2": ("SUPPLY", "正电源")})
