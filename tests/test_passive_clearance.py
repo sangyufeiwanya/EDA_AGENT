@@ -148,6 +148,35 @@ class ClearanceTests(unittest.TestCase):
             clearance.move_passive(self.raw, self.materials, conflict, set())
         self.assertEqual(self.raw, adc_fixture())
 
+    def test_bounded_expansion_requires_native_equality_and_preserves_raw_draft(self):
+        state = self.state()
+        with patch.object(clearance, "_RADIUS", 1), patch.object(clearance, "_EXPANDED_RADIUS", 48):
+            result, record = self.run_reply(state)
+        self.assertEqual(record.get("status"), "saved", record.get("drawing_findings"))
+        moves = record["placement_preflight"]["moves"]
+        self.assertTrue(moves)
+        self.assertTrue(all(m["search"] == "expanded" for m in moves))
+        self.assertEqual(record["placement_preflight"]["verified_sheets"], self.paths)
+        xml = state["kicad"].export_netlist(self.out / self.project.primary)
+        self.assertEqual(exported_partition_findings({**state, **result}, xml), [])
+
+    def test_failed_geometry_checkpoint_replays_only_once_without_agent(self):
+        state = self.state()
+        record = state["block_records"]["adc"]
+        record.update(drawing_response=5, placement_preflight=dict(attempt=5, status="failed",
+            reason="无安全空位", conflicts=[{"pins": [["U1","39"],["C9","2"]]}], verified_sheets=[]))
+        folder = self.out / "reports/blocks/adc"
+        folder.mkdir(parents=True, exist_ok=True)
+        raw = BlockReply(drawing=self.raw, summary="fixture", missing_materials=[]).model_dump_json()
+        (folder / "drawing-05.json").write_text(raw, encoding="utf-8")
+        self.assertIsNone(clearance.replay_clearance_reply(record, folder, 7))
+        with patch.object(workflow, "draw_block", side_effect=AssertionError("no agent call")):
+            result = workflow.draw_function_block(state)
+        saved = result["block_records"]["adc"]
+        self.assertEqual(saved.get("status"), "saved", saved.get("drawing_findings"))
+        self.assertEqual((folder / "drawing-06.json").read_text(encoding="utf-8"), raw)
+        self.assertEqual(saved["placement_preflight"]["verified_sheets"], self.paths)
+
     def test_other_rotated_passive_conflict_and_no_connect_are_deterministic(self):
         other = CompactDrawing(placements=[dict(ref=f"R{i}", part="C98220", value="10k", x=20.32, y=y, rotation=90)
                                            for i, y in enumerate((20.32, 30.48), 1)],

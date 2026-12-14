@@ -1,9 +1,12 @@
 """Bounded clearance correction for fresh, electrically checked block replies only."""
 
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree.ElementTree import ParseError
+
+from pydantic import ValidationError
 
 from . import sexp
 from .board import load_netlist_xml
@@ -19,13 +22,15 @@ from .spec import DesignError
 _GRID = 1.27
 _RADIUS = 20  # One inch from the original snapped centre, not a page-wide re-layout.
 _MAX_MOVES = 8
+_EXPANDED_RADIUS = 48  # 60.96 mm, bounded to the same drawing and its margins.
 
 
-def _offsets():
+@lru_cache(maxsize=4)
+def _offsets(radius: int, inner: int = 0):
     # Stable nearest-first order independent of placement order or Python hash seed.
-    offsets = [(i, j) for i in range(-_RADIUS, _RADIUS + 1) for j in range(-_RADIUS, _RADIUS + 1)
-               if 0 < i*i + j*j <= _RADIUS**2]
-    return sorted(offsets, key=lambda v: (v[0]**2 + v[1]**2, abs(v[1]), v))
+    offsets = [(i, j) for i in range(-radius, radius + 1) for j in range(-radius, radius + 1)
+               if inner**2 < i*i + j*j <= radius**2]
+    return tuple(sorted(offsets, key=lambda v: (v[0]**2 + v[1]**2, abs(v[1]), v)))
 
 
 def _envelope(center, anchors, length):
@@ -39,7 +44,7 @@ def _envelope(center, anchors, length):
 
 
 def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: StubConflict,
-                 locked: set[str]) -> tuple[CompactDrawing, dict]:
+                 locked: set[str], *, allow_expanded: bool = False) -> tuple[CompactDrawing, dict]:
     """Move one implicated, verified small two-terminal passive; never change a pin or orientation."""
     implicated = {ref for ref, _ in conflict.pins}
     counts = Counter(p.ref for p in drawing.placements)
@@ -62,10 +67,13 @@ def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: 
             candidates.append((size, placed.ref, index))
     if not candidates:
         raise DesignError(f"{conflict} 没有允许移动的已确认小型双脚无源器件。")
-    offsets = _offsets()
-    # Prefer space for full stubs. A shorter envelope still has to pass the
-    # unchanged renderer and an actual KiCad endpoint comparison before publishing.
-    for length in (5.08, _GRID):
+    # Exhaust the local radius before moving farther. Each candidate must
+    # pass the unchanged renderer and the native KiCad endpoint comparison.
+    regions = [(5.08, _RADIUS, 0), (_GRID, _RADIUS, 0)]
+    if allow_expanded:
+        regions += [(5.08, _EXPANDED_RADIUS, _RADIUS), (_GRID, _EXPANDED_RADIUS, _RADIUS)]
+    for length, radius, inner in regions:
+        offsets = _offsets(radius, inner)
         bounds = [_envelope(center, anchors, length) for center, anchors in geometry]
         for _, ref, index in sorted(candidates):
             item = drawing.placements[index]
@@ -77,6 +85,8 @@ def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: 
                 nx, ny = sexp.mm(x + dx), sexp.mm(y + dy)
                 if not (20 <= nx <= 270 and 20 <= ny <= 175):
                     continue
+                if inner and not (20 <= left+dx and right+dx <= 270 and 20 <= top+dy and bottom+dy <= 175):
+                    continue
                 if any(not (right+dx+_GRID <= x1 or x2+_GRID <= left+dx
                             or bottom+dy+_GRID <= y1 or y2+_GRID <= top+dy) for x1, y1, x2, y2 in others):
                     continue
@@ -84,8 +94,10 @@ def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: 
                 placements[index] = item.model_copy(update={"x": nx, "y": ny})
                 return drawing.model_copy(update={"placements": placements}), {
                     "ref": ref, "part": item.part, "unit": item.unit, "rotation": item.rotation,
-                    "from_mm": [item.x, item.y], "to_mm": [nx, ny]}
-    raise DesignError(f"{conflict} 在原位周围 {_RADIUS * _GRID:g} mm 内无安全空位，未更改图页。")
+                    "from_mm": [item.x, item.y], "to_mm": [nx, ny],
+                    "search": "expanded" if inner else "local"}
+    limit = _EXPANDED_RADIUS if allow_expanded else _RADIUS
+    raise DesignError(f"{conflict} 在原位周围 {limit * _GRID:g} mm 内无安全空位，未更改图页。")
 
 
 def verify_candidate_pages(tool: KiCad, snapshot: SchematicSnapshot, references: dict, block: Block,
@@ -102,6 +114,30 @@ def verify_candidate_pages(tool: KiCad, snapshot: SchematicSnapshot, references:
             if issues:
                 raise DesignError(f"{file} 候选图页真实网表未通过：" + "；".join(msg for _, msg, _ in issues[:5]))
             report["verified_sheets"].append(file)
+
+
+def replay_clearance_reply(record: dict, folder: Path, attempt: int) -> BlockReply | None:
+    """Reuse the raw reply from a failed geometry-only checkpoint one time."""
+    preflight = record.get("placement_preflight") or {}
+    prior = record.get("drawing_revision_start")
+    if (not prior or attempt != prior + 1 or preflight.get("attempt") != prior
+            or record.get("drawing_response") != prior or preflight.get("status") != "failed"
+            or not preflight.get("conflicts") or preflight.get("verified_sheets")
+            or "无安全空位" not in preflight.get("reason", "")):
+        return None
+    try:
+        content = (folder / f"drawing-{prior:02d}.json").read_bytes()
+        reply = BlockReply.model_validate_json(content)
+        if reply.drawing is None or reply.interface_issue or reply.missing_materials:
+            return None
+        # Preserve the source byte-for-byte. The workflow follows its usual
+        # electrical/material gates and records any normalized proposal separately.
+        with (folder / f"drawing-{attempt:02d}.json").open("xb") as target:
+            target.write(content)
+    except (OSError, ValidationError):
+        return None
+    return reply
+
 
 
 def recover_clearance(state: dict, plan: BlockPlan, block: Block, reply: BlockReply, record: dict,
@@ -130,7 +166,7 @@ def recover_clearance(state: dict, plan: BlockPlan, block: Block, reply: BlockRe
                 raise DesignError(f"{conflict} 只允许对有 KiCad 实测条件的新绘图回执自动避让。")
             if len(report["moves"]) >= _MAX_MOVES:
                 raise DesignError(f"{conflict} 已达到 {_MAX_MOVES} 个器件的局部避让上限。")
-            adjusted, move = move_passive(reply.drawing, state["materials"], conflict, locked)
+            adjusted, move = move_passive(reply.drawing, state["materials"], conflict, locked, allow_expanded=True)
             reply = reply.model_copy(update={"drawing": adjusted})
             locked.add(move["ref"])
             report["moves"].append(move)

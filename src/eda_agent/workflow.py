@@ -29,7 +29,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                acquisition_findings, block_library, block_port_contract, commit_block, concrete_net,
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
-from .schematic_clearance import recover_clearance
+from .schematic_clearance import recover_clearance, replay_clearance_reply
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -864,6 +864,11 @@ def draw_function_block(state: State) -> dict:
             reply, audit = strap_repair.recover(state, plan, block, record, strap, context)
             if inputs.review_progress:
                 inputs.review_progress(reply.summary)
+        elif (not updates and inputs.schematic is None and not inputs.layout_only
+              and (replayed := replay_clearance_reply(record, folder, attempt)) is not None):
+            reply = replayed
+            if inputs.review_progress:
+                inputs.review_progress(f"{block.id} · 重放原始排版失败回执并重验其电气连接")
         else:
             reply = draw_block(state["agent_backends"]["schematic_design"], context, folder, inputs.output, attempt)
         if reply.drawing is not None and not (strap or usage):
