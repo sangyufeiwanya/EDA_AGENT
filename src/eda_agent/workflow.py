@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from .failure_control import RecoverableStageError, StageFinding, recovery_decision
-from . import (assembly, catalog_identity, decoupling, decoupling_addition, design_revision, device_witness, feedback, final_bom, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, catalog_identity, decoupling, decoupling_addition, schematic_visual_correction, design_revision, device_witness, feedback, final_bom, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -2060,6 +2060,21 @@ def preview_schematic(state: State) -> dict:
     result = {"artifacts": artifacts, "preview_attempts": [*state.get("preview_attempts", []), report]}
     if blockers:
         reason = f"视觉复核发现 {len(blockers)} 项错误，见 {report_path}"
+        if ("block_plan" in state and state["artifacts"].get("netlist")
+                and state["artifacts"].get("erc_report") and inputs.schematic_only and inputs.schematic is None
+                and {item.check for item in preview.findings if item.severity == "error"} == {"text_overlap"}):
+            try:
+                final, records, more, accepted = schematic_visual_correction.complete(state, preview, number + 1)
+            except (DesignError, OSError, ValueError, KeyError) as error:
+                report["repair_route"] = "preserved_native_design"
+                return {**result, **design_revision.hold("preview_schematic",
+                        reason + f"；受控图面候选未通过，保留已验收电路：{error}")}
+            accepted_result = {"snapshot": final, "block_records": records,
+                "artifacts": {**artifacts, **more}, "preview_attempts": [*result["preview_attempts"], accepted],
+                "erc": {**state["erc"], "report": more["erc_report"]}}
+            if inputs.autonomy != 1:
+                accepted_result["status"] = "passed"
+            return accepted_result
         locked = design_revision.locked(state)
         for key, record in state.get("block_records", {}).items():
             if seal := record.get("rail_revision"):

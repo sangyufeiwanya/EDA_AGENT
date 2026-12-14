@@ -122,12 +122,12 @@ class StubConflict(DesignError):
 
 
 def _stub_ends(anchors: dict[_Pin, tuple[_Point, _Point]], drawing: CompactDrawing,
-               reference_labels: dict[str, str]) -> dict[_Pin, _Point]:
+               reference_labels: dict[str, str], max_steps: int = 4) -> dict[_Pin, _Point]:
     """Route on the serialized, rotated pin geometry, not nominal symbol centres."""
     owners = {pin: net.name for net in drawing.nets for pin in net.pins}
     # NC pins reserve a point, not a common net. Connected pins reserve their
     # entire orthogonal segment, including the label and optional power flag.
-    steps = {pin: 4 if pin in owners else 0 for pin in anchors}
+    steps = {pin: max_steps if pin in owners else 0 for pin in anchors}
 
     def describe(pin: _Pin) -> str:
         ref, number = pin
@@ -164,7 +164,8 @@ def _stub_ends(anchors: dict[_Pin, tuple[_Point, _Point]], drawing: CompactDrawi
 
 
 def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, materials: MaterialLibrary,
-                   *, instance: str | None = None, reference_labels: dict[str, str] | None = None) -> Schematic:
+                   *, instance: str | None = None, reference_labels: dict[str, str] | None = None,
+                   geometry_scale: float = 1, stub_steps: int = 4) -> Schematic:
     tree = sexp.parse(schematic.source)
     electrical = ("symbol", "wire", "label", "global_label", "hierarchical_label", "junction", "sheet",
                   "bus", "bus_entry", "no_connect")
@@ -206,6 +207,8 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
             raise DesignError(f"{designator} 含重叠编号的引脚，请使用原生图元编辑方式")
 
         x, y = placement_center(placement)
+        if geometry_scale != 1:
+            x,y=(mm(round(v*geometry_scale/1.27)*1.27) for v in (x,y))
         rotation = placement.rotation
         ident = sexp.uid(project, schematic.root_id, ref, placement.unit)
         placed = node("symbol", node("lib_id", part.symbol_id), node("at", x, y, rotation), node("unit", placement.unit),
@@ -275,7 +278,8 @@ def render_drawing(schematic: Schematic, project: str, drawing: CompactDrawing, 
         definition[1] = "power:PWR_FLAG"
         sexp.child(tree, "lib_symbols").append(definition)
 
-    ends = _stub_ends(anchors, drawing, reference_labels)
+    ends = (_stub_ends(anchors, drawing, reference_labels) if stub_steps == 4
+            else _stub_ends(anchors, drawing, reference_labels, stub_steps))
     for net in drawing.nets:
         if not net.shared and len(net.pins) < 2 and net.name not in flags:
             raise DesignError(f"局部网络 {net.name} 至少需要两个引脚，跨块网络请标记 shared")
