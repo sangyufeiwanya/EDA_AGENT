@@ -140,22 +140,45 @@ def _optional_path(payload: dict, key: str, *, kind: str, label: str) -> Path | 
     return path
 
 
-def _retry_output(previous: Path, output: str | Path | None) -> Path:
-    """The default stays beside the old project; explicit outputs are new direct children only."""
+def _windows_retry_budget(path: Path) -> bool:
+    # Win32 subprocess cwd has a separate bound from Python filesystem APIs.
+    # Leave headroom for temporary tool directories and UTF-16 surrogate pairs.
+    return os.name != "nt" or len(str(path).encode("utf-16-le")) // 2 <= 220
+
+
+def _retry_output(previous: Path, output: str | Path | None, *, lineage_root: Path | None = None,
+                  parent_id: str = "") -> Path:
+    """Keep explicit outputs within the current project or its verified lineage root."""
+    default = Path(next_output_path(previous, "retry")) if output is None else None
+    if default is not None and _windows_retry_budget(default):
+        return default
     if output is None:
-        return Path(next_output_path(previous, "retry"))
-    if not isinstance(output, (str, Path)):
-        raise DesignError("重试输出目录必须是路径字符串")
-    path = Path(output)
-    # Check lexical containment first. Do not resolve an arbitrary remote share or follow
-    # a dangling final symlink. RunStore.restore creates the new directory exclusively.
+        if lineage_root is None:
+            raise DesignError("续跑路径过长且原始任务目录不可验证，请在较短项目路径重试")
+        base = f"r-{parent_id[:8]}" if re.fullmatch(r"[a-f0-9]{12}", parent_id) else "r"
+        path = lineage_root / base
+        i = 1
+        while path.exists() or path.is_symlink() or path.is_junction():
+            i += 1
+            path = lineage_root / f"{base}-{i}"
+    else:
+        if not isinstance(output, (str, Path)):
+            raise DesignError("重试输出目录必须是路径字符串")
+        path = Path(output)
+        if path.parent == Path("."):
+            path = previous / path.name
+    owners = {previous}
+    if lineage_root is not None:
+        owners.add(lineage_root)
     if (not re.fullmatch(r"[\w-][\w.-]{0,79}", path.name) or path.name.endswith(".")
-            or path.is_reserved() or path.parent not in (Path("."), previous)):
-        raise DesignError("重试输出须为原工程下的新一级子目录，例如 run-01")
+            or path.is_reserved() or path.parent not in owners):
+        raise DesignError("续跑输出须为当前工程或经验证的最初工程下的新一级子目录")
+    if not _windows_retry_budget(path):
+        raise DesignError("Windows 续跑路径过长；请使用原始工程下的短目录名，或将工程放到更短的位置")
     try:
-        root = previous.resolve(strict=True)
+        root = path.parent.resolve(strict=True)
         target = root / path.name
-        if not root.is_dir() or root != previous or target.is_symlink() or target.is_junction() or target.exists():
+        if not root.is_dir() or root != path.parent or target.is_symlink() or target.is_junction() or target.exists():
             raise DesignError("重试输出目录已存在或原工程路径已改变")
     except (ValueError, OSError, RuntimeError) as error:
         raise DesignError("重试输出目录无效或不可访问") from error
@@ -754,6 +777,45 @@ class JobManager:
                 raise DesignError("action 必须是 pause 或 resume")
             return job
 
+    def _retry_lineage_root(self, previous: Job) -> Path | None:
+        """Walk recorded lineage, rejecting broken, cyclic, unrelated and aliased history."""
+        active = previous
+        seen = {active.id}
+        try:
+            if active.output.resolve(strict=True) != active.output or not active.output.is_dir():
+                return None
+            while active.parent_run is not None:
+                parent = self._jobs.get(active.parent_run)
+                if (parent is None or parent.id in seen or not parent.request
+                        or parent.request.project != previous.request.project
+                        or parent.output.resolve(strict=True) != parent.output or not parent.output.is_dir()):
+                    return None
+                if not active.output.is_relative_to(parent.output):
+                    # Legacy default retries are siblings with a constrained name.
+                    stem = re.sub(r"(?:-retry(?:-\d+)?)+$", "", parent.output.name) or parent.output.name
+                    sibling = (active.output.parent == parent.output.parent and
+                               re.fullmatch(re.escape(stem) + r"-retry(?:-\d+)?", active.output.name))
+                    # A prior compact retry can belong directly to an older recorded ancestor.
+                    ancestor, visited = parent, set(seen)
+                    compact = False
+                    while ancestor.parent_run and ancestor.id not in visited:
+                        visited.add(ancestor.id)
+                        ancestor = self._jobs.get(ancestor.parent_run)
+                        if ancestor is None or not ancestor.request or ancestor.request.project != previous.request.project:
+                            break
+                        if active.output.parent == ancestor.output and active.output != ancestor.output:
+                            compact = True
+                            break
+                    if not sibling and not compact:
+                        return None
+                if active.output == parent.output:
+                    return None
+                seen.add(parent.id)
+                active = parent
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return active.output
+
     def retry(self, job_id: str, stage: str, *, agent_config: Path | None = None,
               output: str | Path | None = None, material_substitution: dict | None = None,
               material_confirmation: dict | None = None, material_accessory: dict | None = None,
@@ -770,7 +832,8 @@ class JobManager:
                 raise DesignError("请在运行到达暂停点后重试阶段")
             if not previous.request or stage not in previous.retry_stages:
                 raise DesignError("该阶段没有可用的检查点")
-            request = replace(previous.request, output=_retry_output(previous.output, output))
+            request = replace(previous.request, output=_retry_output(previous.output, output,
+                              lineage_root=self._retry_lineage_root(previous), parent_id=previous.id))
             options = (material_substitution, material_confirmation, material_accessory, strap_repair,
                        material_usage, design_revision, rail_revision, drawing_feedback, reviewed_symbol_revision, address_revision)
             if sum(item is not None for item in options) > 1:
