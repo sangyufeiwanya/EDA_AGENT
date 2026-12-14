@@ -117,7 +117,7 @@ def replay_geometry(state: dict) -> dict:
         for block, drawing in eligible:
             old = records[block.id]
             snapshot, refs = commit_block(stage, snapshot, plan, block, drawing, materials,
-                                          previous_refs=old["references"])
+                                          previous_refs=old["references"], instance_strap_moves=old.get("instance_strap_moves"))
             if refs != old["references"] or list(refs) != old["sheets"] or snapshot.pages != original.pages:
                 raise DesignError(f"{block.id} 的实际位号、图页或实例路径改变，未替换原图")
             hashes, updated = {}, []

@@ -142,7 +142,7 @@ def complete(state, plan, block, record, proposal):
     staged = old.symbol_path.with_suffix(".reviewed-symbol.tmp")
 
     def verify(candidate, refs):
-        verify_candidate_pages(tool, candidate, refs, block, drawing, audit)
+        verify_candidate_pages(tool, candidate, refs, block, drawing, audit, record.get("instance_strap_moves"))
         with TemporaryDirectory(prefix=".reviewed-symbol-", dir=inputs.output) as tmp:
             isolated = Path(tmp)
             for name, sheet in candidate.files.items():
@@ -162,7 +162,7 @@ def complete(state, plan, block, record, proposal):
     old_page_bytes[project.primary] = (inputs.output / project.primary).read_bytes()
     try:
         result, refs = commit_block(project, snapshot, plan, block, drawing, materials,
-                                    previous_refs=record["references"], before_write=verify)
+                                    previous_refs=record["references"], before_write=verify, instance_strap_moves=record.get("instance_strap_moves"))
         staged.write_bytes(revised_bytes)
         staged.replace(old.symbol_path)
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

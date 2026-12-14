@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import ValidationError
 
-from . import reviewed_led_repair
+from . import i2c_address_revision, reviewed_led_repair
 from .agent_backends import read_config
 from .agent_stream import redact_log
 from .assembly import bind_accessory
@@ -625,6 +625,9 @@ def run_workflow_job(job: Job, inputs: RunInputs) -> None:
                 if acquisition_findings(inputs.task, plan):
                     stage = "plan_schematic_blocks"
                     job.add_event("数据手册核对发现 ADC 架构不支持并行采样，将保留已保存图页并修订后续功能块")
+        elif stage == "review_schematic" and state.get("pending_address_revision"):
+            for key in ("status", "failed_stage", "reason", "handoff"):
+                state.pop(key, None)
         elif stage == state.get("failed_stage") == "plan_schematic_blocks":
             for key in ("status", "failed_stage", "reason", "handoff"):
                 state.pop(key, None)
@@ -756,7 +759,8 @@ class JobManager:
               material_confirmation: dict | None = None, material_accessory: dict | None = None,
               strap_repair: dict | None = None, material_usage: dict | None = None,
               design_revision: dict | None = None, rail_revision: dict | None = None,
-              drawing_feedback: dict | None = None, reviewed_symbol_revision: dict | None = None) -> Job:
+              drawing_feedback: dict | None = None, reviewed_symbol_revision: dict | None = None,
+              address_revision: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -768,7 +772,7 @@ class JobManager:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
             options = (material_substitution, material_confirmation, material_accessory, strap_repair,
-                       material_usage, design_revision, rail_revision, drawing_feedback, reviewed_symbol_revision)
+                       material_usage, design_revision, rail_revision, drawing_feedback, reviewed_symbol_revision, address_revision)
             if sum(item is not None for item in options) > 1:
                 raise DesignError("换型、补证、附件、固定模式修复、双页修订和负轨修订只能提交一项")
             prepare = None
@@ -810,6 +814,14 @@ class JobManager:
                         and "summarize" in previous.retry_stages):
                     raise DesignError("仅允许绑定原失败检查点内已验收的库修订")
                 prepare = partial(reviewed_led_repair.bind_revision, proposal=reviewed_symbol_revision)
+            if address_revision is not None:
+                if not (stage == previous.failed_stage == "review_schematic" and previous.status == "needs_human_review"
+                        and request.mode == "new" and request.schematic_only and agent_config is None
+                        and "summarize" in previous.retry_stages):
+                    raise DesignError("仅允许从原配置和实际地址冲突检查点修订一个器件实例")
+                proposal = i2c_address_revision.normalize(address_revision)
+                prepare = partial(i2c_address_revision.bind_revision, proposal=proposal)
+                required_file = (i2c_address_revision.REPORT, proposal["report_sha256"])
             if drawing_feedback is not None:
                 if not (stage == previous.failed_stage == "draw_function_block" and previous.status == "failed"
                         and request.mode == "new" and request.schematic_only and agent_config is None
@@ -826,7 +838,7 @@ class JobManager:
             try:
                 plan_failed = previous.status == "error" and stage == "plan_schematic_blocks"
                 block_failed = previous.status in {"failed", "needs_human_review"} and stage in BLOCK_PHASES
-                copy_final = stage == previous.failed_stage and (plan_failed or block_failed) and (
+                copy_final = stage == previous.failed_stage and (plan_failed or block_failed or address_revision is not None) and (
                     "summarize" in previous.retry_stages
                 )
                 self.store.copy_checkpoint(previous.id, job.id, stage,
@@ -1056,6 +1068,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                                                      strap_repair=payload.get("strap_repair"),
                                                       drawing_feedback=payload.get("drawing_feedback"),
                                                       reviewed_symbol_revision=payload.get("reviewed_symbol_revision"),
+                                                     address_revision=payload.get("address_revision"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

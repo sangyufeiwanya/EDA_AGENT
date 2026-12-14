@@ -101,14 +101,14 @@ def move_passive(drawing: CompactDrawing, materials: MaterialLibrary, conflict: 
 
 
 def verify_candidate_pages(tool: KiCad, snapshot: SchematicSnapshot, references: dict, block: Block,
-                 drawing: CompactDrawing, report: dict):
+                 drawing: CompactDrawing, report: dict, moves: dict | None = None):
     """Verify each exact candidate page, isolated from stale or incomplete neighboring blocks."""
     with TemporaryDirectory(prefix=".placement-", dir=tool.output) as root:
         trial = KiCad(tool.executable, Path(root), tool.library_root)
         for copy, (file, refs) in enumerate(references.items()):
             page = trial.output / Path(file).name
             page.write_text(snapshot.files[Path(file)].source, encoding="utf-8")
-            physical = instantiated_drawing(drawing, block, copy, refs)
+            physical = instantiated_drawing(drawing, block, copy, refs, (moves or {}).get(file))
             xml = load_netlist_xml(trial.export_netlist(page, name=f"check-{copy + 1}"))
             issues = partition_findings({file: physical}, xml)
             if issues:
@@ -154,7 +154,7 @@ def recover_clearance(state: dict, plan: BlockPlan, block: Block, reply: BlockRe
     conflict = first
 
     def check(snapshot, refs):
-        verify_candidate_pages(tool, snapshot, refs, block, reply.drawing, report)
+        verify_candidate_pages(tool, snapshot, refs, block, reply.drawing, report, record.get("instance_strap_moves"))
         path = drawing_report(inputs.output, block, {**record, "normalized_placements": attempt})
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(reply.model_dump_json(indent=2), encoding="utf-8")
@@ -173,7 +173,7 @@ def recover_clearance(state: dict, plan: BlockPlan, block: Block, reply: BlockRe
             try:
                 snapshot, refs = commit_block(state["schematic_project"], state["snapshot"], plan, block,
                                               adjusted, state["materials"], previous_refs=record.get("references"),
-                                              before_write=check)
+                                              before_write=check, instance_strap_moves=record.get("instance_strap_moves"))
             except StubConflict as following:
                 conflict = following
                 continue

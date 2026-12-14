@@ -400,7 +400,8 @@ def _stage(state, stage, plan, actions):
         changes = [a for a in approved if a["file"] in old["sheets"]]
         if not changes:
             continue
-        _require(block.copies == 1 and not old.get("design_revision") and not old.get("pending_design_findings"),
+        _require(block.copies == 1 and not old.get("design_revision") and not old.get("pending_design_findings")
+                 and not old.get("instance_strap_moves"),
                  "不能改动复用页或封签页的 ERC 元数据")
         file = Path(old["sheets"][0])
         drawing = accepted_drawing(output, block, old)

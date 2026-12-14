@@ -567,8 +567,9 @@ def concrete_net(name: str, block: Block, copy: int) -> str:
     return CHANNEL_SLOT.sub(lambda match: str(first + int(match[1]) - 1), name).replace("{copy}", str(copy + 1))
 
 
-def instantiated_drawing(drawing: CompactDrawing, block: Block, copy: int, refs: dict[str, str]) -> CompactDrawing:
-    return drawing.model_copy(update={
+def instantiated_drawing(drawing: CompactDrawing, block: Block, copy: int, refs: dict[str, str], moves: list[dict] | None = None) -> CompactDrawing:
+    from .i2c_address_revision import apply_moves
+    expanded = drawing.model_copy(update={
         "placements": [p.model_copy(update={"ref": refs[p.ref]}) for p in drawing.placements],
         "nets": [net.model_copy(update={"name": concrete_net(net.name, block, copy),
                                        "pins": [(refs.get(ref, ref), pin) for ref, pin in net.pins]})
@@ -577,6 +578,7 @@ def instantiated_drawing(drawing: CompactDrawing, block: Block, copy: int, refs:
         "power_flags": [concrete_net(name, block, copy) for name in drawing.power_flags],
         "verified_pin_notes": {refs[ref]: note for ref, note in drawing.verified_pin_notes.items() if ref in refs},
     })
+    return apply_moves(expanded, moves)
 
 
 def drawing_digest(drawing: CompactDrawing) -> str:
@@ -615,7 +617,8 @@ def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot
                 source = snapshot.files.get(Path(file))
                 if not source or sha256(source.source.encode("utf-8")).hexdigest() != record.get("sheet_digests", {}).get(file):
                     continue
-                page = instantiated_drawing(drawing, block, copy, record["references"][file])
+                page = instantiated_drawing(drawing, block, copy, record["references"][file],
+                                            record.get("instance_strap_moves", {}).get(file))
                 drawings[file] = {"title": block.title, "scope": block.scope, **page.model_dump(mode="json")}
     return drawings
 
@@ -623,6 +626,7 @@ def review_block_drawings(output: Path, plan: BlockPlan, records: dict, snapshot
 def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: BlockPlan, block: Block,
                  drawing: CompactDrawing, materials: MaterialLibrary, *,
                  previous_refs: dict[str, dict[str, str]] | None = None,
+                 instance_strap_moves: dict[str, list[dict]] | None = None,
                  before_write: Callable[[SchematicSnapshot, dict], None] | None = None) -> tuple[SchematicSnapshot, dict]:
     """Validate every sheet of this block before atomically linking it from the existing root."""
     shared = {net.name for net in drawing.nets if net.shared}
@@ -633,10 +637,13 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
     root = sexp.parse(snapshot.files[project.primary].source)
     uid = snapshot.files[project.primary].root_id
     node, token = sexp.node, sexp.Symbol
+    moves = instance_strap_moves or {}
     if len(plan.blocks) == block.copies == 1:
+        physical = instantiated_drawing(drawing, block, 0, {item.ref: item.ref for item in drawing.placements},
+                                        moves.get(project.primary.as_posix()))
         blank = sexp.parse(blank_schematic(project.name).source)
         sexp.set_child(blank, "uuid", uid)
-        page = render_drawing(parse_schematic(sexp.dumps(blank)), project.name, drawing, materials,
+        page = render_drawing(parse_schematic(sexp.dumps(blank)), project.name, physical, materials,
                               instance=f"/{uid}")
         page = materials.embed(page)
         result = project.snapshot({project.primary: page})
@@ -673,7 +680,7 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
             existing[prefix] += 1
             refs[placement.ref] = f"{prefix}{existing[prefix]}"
         references[file.as_posix()] = refs
-        renamed = instantiated_drawing(drawing, block, copy, refs)
+        renamed = instantiated_drawing(drawing, block, copy, refs, moves.get(file.as_posix()))
         if any(before.name != after.name for before, after in zip(drawing.nets, renamed.nets, strict=True)):
             validate_drawing(renamed, materials)
         sheet_id = sexp.uid(project.name, "block", file.as_posix())

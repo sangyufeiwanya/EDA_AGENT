@@ -157,7 +157,8 @@ def exported_partition_findings(state: dict, netlist: Path) -> list[Finding]:
                 findings.append((file, f"{block.id} 副本 {copy+1} 图页或位号映射缺失、重复", False))
                 continue
             page = pages[file][0]
-            physical = instantiated_drawing(drawing, block, copy, refs)
+            physical = instantiated_drawing(drawing, block, copy, refs,
+                                            record.get("instance_strap_moves", {}).get(file))
             drawings[file] = physical
             tree = sexp.parse(snapshot.files[page.file].source)
             units, pins = Counter(), Counter()

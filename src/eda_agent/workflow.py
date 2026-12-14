@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry, reviewed_led_repair
+from . import bus_straps, frozen_geometry, i2c_address_revision, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -95,6 +95,7 @@ class State(TypedDict, total=False):
     schematic_draft: int
     edit_attempt: int
     review_attempt: int
+    pending_address_revision: dict | None
     review_retries: int
     review_retry: bool
     schematic_design: dict
@@ -1036,6 +1037,7 @@ def draw_function_block(state: State) -> dict:
         try:
             snapshot, references = commit_block(project, state["snapshot"], plan, block, reply.drawing, materials,
                                                 previous_refs=record.get("references"),
+                                                instance_strap_moves=record.get("instance_strap_moves"),
                                                 before_write=preflight if strap or usage or changed or seal_record else None)
         except StubConflict as conflict:
             if strap or usage:
@@ -1477,16 +1479,32 @@ def _template_repairs(state: State, stage: str) -> dict:
 
 
 def review_schematic(state: State) -> dict:
+    address_update = {}
+    if proposal := state.get("pending_address_revision"):
+        try:
+            snapshot, records, report = i2c_address_revision.complete(state, proposal)
+        except (DesignError, OSError, ValueError, KeyError) as error:
+            return {"pending_address_revision": None, "status": "needs_human_review",
+                    "failed_stage": "review_schematic", "reason": f"I²C 实例地址修订未通过：{error}"}
+        address_update = {"pending_address_revision": None, "snapshot": snapshot, "block_records": records,
+                          "artifacts": {**unverified_artifacts(state["artifacts"]), "i2c_address_revision": report},
+                          "erc": None, "schematic_review": None}
+        state = {**state, **address_update}
+        progress = state["inputs"].review_progress
+        if progress:
+            progress(f"{proposal['ref']} · 已按实际网表仅修订实例地址为 {proposal['address']}，重新审核整图")
+        write_block_report(state["inputs"].output, state["block_plan"], records, None,
+                           state["schematic_design"]["materials"])
     if hold := rail_revision.verify_seal(state, "review_schematic"):
-        return hold
+        return {**address_update, **hold}
     if hold := design_revision.verify_seal(state, "review_schematic"):
-        return hold
+        return {**address_update, **hold}
     if repairs := _template_repairs(state, "review_schematic"):
-        return repairs
+        return {**address_update, **repairs}
     try:
         replay = replay_geometry(state)
     except DesignError as error:
-        return {"failed_stage": "review_schematic", "reason": str(error),
+        return {**address_update, "failed_stage": "review_schematic", "reason": str(error),
                 "status": "failed" if state["inputs"].autonomy == 3 else "needs_human_review"}
     if replay:
         if "snapshot" in replay:
@@ -1496,8 +1514,8 @@ def review_schematic(state: State) -> dict:
                            state["schematic_design"]["materials"])
     update = _erc_metadata(state, "review_schematic")
     if update.get("status"):
-        return {**replay, **update}
-    return {**replay, **update, **_review_current_schematic({**state, **update})}
+        return {**address_update, **replay, **update}
+    return {**address_update, **replay, **update, **_review_current_schematic({**state, **update})}
 
 
 def _erc_metadata(state: State, stage: str) -> dict:
