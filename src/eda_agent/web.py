@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import ValidationError
 
+from . import reviewed_led_repair
 from .agent_backends import read_config
 from .agent_stream import redact_log
 from .assembly import bind_accessory
@@ -755,7 +756,7 @@ class JobManager:
               material_confirmation: dict | None = None, material_accessory: dict | None = None,
               strap_repair: dict | None = None, material_usage: dict | None = None,
               design_revision: dict | None = None, rail_revision: dict | None = None,
-              drawing_feedback: dict | None = None) -> Job:
+              drawing_feedback: dict | None = None, reviewed_symbol_revision: dict | None = None) -> Job:
         with self._lock:
             previous = self.get(job_id)
             if self._active not in {None, job_id}:
@@ -767,7 +768,7 @@ class JobManager:
                 raise DesignError("该阶段没有可用的检查点")
             request = replace(previous.request, output=_retry_output(previous.output, output))
             options = (material_substitution, material_confirmation, material_accessory, strap_repair,
-                       material_usage, design_revision, rail_revision, drawing_feedback)
+                       material_usage, design_revision, rail_revision, drawing_feedback, reviewed_symbol_revision)
             if sum(item is not None for item in options) > 1:
                 raise DesignError("换型、补证、附件、固定模式修复、双页修订和负轨修订只能提交一项")
             prepare = None
@@ -803,6 +804,12 @@ class JobManager:
                     raise DesignError("固定模式修复参数无效：" + error.errors(include_input=False)[0]["msg"]) from error
                 prepare = partial(bind_repair, proposal=proposal, task=request.task or "")
                 required_file = (proposal.source, proposal.sha256)
+            if reviewed_symbol_revision is not None:
+                if not (stage == previous.failed_stage == "resolve_block_materials" and previous.status == "failed"
+                        and request.mode == "new" and request.schematic_only and agent_config is None
+                        and "summarize" in previous.retry_stages):
+                    raise DesignError("仅允许绑定原失败检查点内已验收的库修订")
+                prepare = partial(reviewed_led_repair.bind_revision, proposal=reviewed_symbol_revision)
             if drawing_feedback is not None:
                 if not (stage == previous.failed_stage == "draw_function_block" and previous.status == "failed"
                         and request.mode == "new" and request.schematic_only and agent_config is None
@@ -1048,6 +1055,7 @@ class EDARequestHandler(BaseHTTPRequestHandler):
                                                      rail_revision=payload.get("rail_revision"),
                                                      strap_repair=payload.get("strap_repair"),
                                                       drawing_feedback=payload.get("drawing_feedback"),
+                                                      reviewed_symbol_revision=payload.get("reviewed_symbol_revision"),
                                                      agent_config=_optional_path(payload, "agent_config", kind="file",
                                                                                  label="后端配置文件"))
                     return self._json(updated.snapshot(events=False), status=201 if updated.id != job.id else 200)

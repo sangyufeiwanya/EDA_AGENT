@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry
+from . import bus_straps, frozen_geometry, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -420,6 +420,28 @@ def resolve_block_materials(state: State) -> dict:
         return rail_revision.hold("resolve_block_materials")
     if state["block_records"].get(state["block_queue"][0], {}).get("design_revision"):
         return design_revision.hold("resolve_block_materials")
+    current = state["block_queue"][0]
+    if state["block_records"].get(current, {}).get("pending_reviewed_symbol_revision"):
+        inputs = state["inputs"]
+        plan = BlockPlan.model_validate(state["block_plan"])
+        block = next(item for item in plan.blocks if item.id == current)
+        record = dict(state["block_records"][current])
+        if claim := record.pop("pending_reviewed_symbol_revision", None):
+            try:
+                snapshot, report = reviewed_led_repair.complete(state, plan, block, record, claim)
+            except (DesignError, OSError, ValueError, KeyError) as error:
+                return save_block(state, block.id, record, action="materials", status="failed",
+                                  failed_stage="resolve_block_materials", reason=f"{block.id}：{error}")
+            artifacts = {**unverified_artifacts(state["artifacts"]), "reviewed_symbol_revision": report}
+            record["superseded_material_request"] = {key: record.get(key) for key in ("requested", "pending_materials", "materials_findings")}
+            # The full independent review reruns all remaining checks on the new source.
+            record.update(status="saved", requested=[], pending_materials=[], materials_findings=[], drawing_findings=[])
+            queue = state["block_queue"][1:]
+            if inputs.review_progress:
+                inputs.review_progress(f"{block.id} · 已校正符号物理脚号，整套原生网表端点未变，重新进入电气审核")
+            return save_block(state, block.id, record, action=next_block_action(state["block_records"], queue),
+                              block_queue=queue, snapshot=snapshot, erc=None, schematic_review=None,
+                              revise_schematic=False, artifacts=artifacts)
     inputs, plan, block, record, attempt, folder = block_state(state, "materials")
     if record.get("pending_design_findings"):
         return save_block(state, block.id, record, action="drawing")

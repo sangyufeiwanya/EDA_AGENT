@@ -32,5 +32,33 @@
       "K": "1"
     },
     "evidence": "Package Dimensions: the numbered diode schematic places pin 1 at the cathode bar and pin 2 on the triangle/anode side. Cover and selection guide name the exact orderable part."
+  },
+  {
+    "lcsc_part": "C19273152",
+    "mpn": "YLED0603Y",
+    "capability": "indicator_pad_polarity",
+    "color": "yellow",
+    "supplier": "https://www.lcsc.com/product-detail/C19273152.html",
+    "pdf": "https://datasheet.lcsc.com/datasheet/pdf/a0f1b38c03862a450827a85710199164.pdf?productCode=C19273152",
+    "sha256": "96e28c28ca07dcdb5bdca63834c678fcf16b6a5033df3cb904eeb5b77aec60ac",
+    "page": 1,
+    "manufacturer": "YONGYUTAI",
+    "revision": "Rev. 2.0",
+    "roles": {
+      "A": "1",
+      "K": "2"
+    },
+    "evidence": "The numbered package drawing and diode schematic put pad 1 at the anode and labelled pad 2− at the cathode. The polarity-mark end is on pad 2.",
+    "symbol_number_repair": {
+      "old_roles": {
+        "A": "2",
+        "K": "1"
+      },
+      "symbol_sha256": [
+        "b52021fb166608fca30f2a56c06faad8e6b0209dd5bf40464cf675ec9ef1c9ad",
+        "27d0fc64e4fb2eead7757862fee128200556dc39e67c68b3327cba31a55f220a"
+      ],
+      "footprint_sha256": "253db31b8618c12b9ee09ec6fea4baa32e26ecc50a025f9ed4ea974b29e563ed"
+    }
   }
 ]
