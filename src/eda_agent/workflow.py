@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from .failure_control import RecoverableStageError, StageFinding, recovery_decision
-from . import (assembly, catalog_identity, decoupling, design_revision, device_witness, feedback, final_bom, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
+from . import (assembly, catalog_identity, decoupling, decoupling_addition, design_revision, device_witness, feedback, final_bom, indicator_polarity, load_envelope, material_usage, pin_contracts, rail_revision, sexp,
                sourcing, spi_clock, strap_repair)
 from .ads8588s import ads8588s_findings, repair_serial_plan, saved_ads8588s_findings
 from .agent_backends import DESIGN_STAGES, MAX_SCHEMATIC_ROUNDS, AgentBackend, AgentStage, read_config, resolve_stage_backends
@@ -1981,6 +1981,17 @@ def verify_schematic(state: State) -> dict:
             stage = "verify_schematic"
             reason = f"厂家去耦器件核查未通过，见 {report}"
             messages = [entry["reason"] for entry in issues]
+            if target := decoupling_addition.eligible(state, bypass):
+                try:
+                    snapshot, records, receipt = decoupling_addition.complete(state, netlist, erc.report, target)
+                except (DesignError, OSError, KeyError, ValueError) as error:
+                    return {**result, **design_revision.hold(stage,
+                            f"{reason}；局部补料未获证明，未提交或重画：{error}")}
+                next_state = {**state, "snapshot": snapshot, "block_records": records,
+                              "artifacts": {**artifacts, "decoupling_addition": receipt}}
+                if inputs.review_progress:
+                    inputs.review_progress(f"去耦缺项已局部补齐并核对接线，重新运行发布前核查：{receipt}")
+                return {"snapshot": snapshot, "block_records": records, **verify_schematic(next_state)}
             if ("block_plan" in state and not inputs.layout_only and all(e["file"] for e in issues)):
                 return {**result, **repair_saved_blocks(state, stage, reason,
                         [(entry["file"], entry["reason"], False) for entry in issues])}
