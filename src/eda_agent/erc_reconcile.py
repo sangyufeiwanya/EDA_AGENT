@@ -29,10 +29,20 @@ from .spec import DesignError
 MCU, VCAP, BEAD, LDO = "C28730", "C377773", "C14709", "C6186"
 BUCK, COIL, PUMP, AMP, REF = "C5219334", "C2041333", "C11338", "C24460", "C11341"
 ADCS = {"C575544", "C1543171"}
-CAPS = {VCAP: "CL21A225KBQNNNE", "C116808": "1210B106K500NT", "C14663": "CC0603KRX7R9BB104",
+LEGACY_BUCK, INVERTER, RECTIFIER = "C13530", "C54792", "C7428237"
+INPUT_HEADER, INPUT_FUSE, INPUT_PMOS = "C8465", "C42924293", "C22382280"
+BUCK_COIL, INV_COIL, FILTER_R = "C169398", "C48496", "C22859"
+VCAP_CAPS = {VCAP, "C23630"}
+SYMBOL_OUTPUTS = {"vcap_output", "switch_output"}
+CAPS = {VCAP: "CL21A225KBQNNNE", "C23630": "CL10A225KO8NNNC", "C116808": "1210B106K500NT", "C14663": "CC0603KRX7R9BB104",
         "C45783": "CL21A226MAQNNNE", "C559769": "CC0603KRX7R9BB105", "C100042": "CC0603KRX7R9BB103"}
 DEVICES = {
     **{code: (mpn, 2) for code, mpn in CAPS.items()},
+    LEGACY_BUCK: ("TPS54160DGQR", 11), INVERTER: ("TPS63700DRCR", 11),
+    RECTIFIER: ("SS36(SMA)", 2), INPUT_HEADER: ("WJ500V-5.08-2P", 2),
+    INPUT_FUSE: ("MSMD075-60V", 2), INPUT_PMOS: ("SQ2309CES-T1_GE3", 3),
+    BUCK_COIL: ("SWRB1204S-470MT", 2), INV_COIL: ("SWPA5040S4R7MT", 2),
+    FILTER_R: ("0603WAF100JT5E", 2),
     "C3656802": ("74HCT4051PW-Q100118", 16),
     MCU: ("STM32F407VET6", 100), BEAD: ("BLM18PG121SN1D", 2),
     LDO: ("AMS1117-3.3", 4), BUCK: ("LMR38020FSDDAR", 9), COIL: ("SRR1260-150M", 2),
@@ -40,6 +50,8 @@ DEVICES = {
     "C575544": ("ADS8588SIPMR", 64), "C1543171": ("ADS8588SIPM", 64), "C110074": ("OPA2192IDR", 8),
 }
 SOURCES = {
+    "TI SLVS795C Table 6-1 (PH switching output)": "https://www.ti.com/lit/ds/symlink/tps54160.pdf#page=4",
+    "TI SLVS530D Fig. 2 (IN, VIN, SW, OUT)": "https://www.ti.com/lit/ds/symlink/tps63700.pdf#page=9",
     "ST DS8626 Rev 12 §3.16, Tables 8,16, Fig 21": "https://www.st.com/resource/en/datasheet/stm32f407ve.pdf",
     **{mpn: f"https://www.lcsc.com/product-detail/{code}.html" for code, mpn in CAPS.items()},
     "Nexperia 74HCT4051-Q100 §6": "https://assets.nexperia.com/documents/data-sheet/74HC_HCT4051_Q100.pdf",
@@ -119,7 +131,7 @@ class _Circuit:
                     not re.fullmatch(rf"VCAP_?{i}", p["name"].upper()) or p["type"] not in {"power_in", "power_out"}):
                 return False
             (cap, contact), = self.groups[key] - {(ref, pin)}
-            if self.codes.get(cap) != VCAP or not self.capacitor(cap, contact):
+            if self.codes.get(cap) not in VCAP_CAPS or not self.capacitor(cap, contact):
                 return False
             caps[pin] = cap
         if len(set(caps.values())) != 2 or self.nets.get((ref, "99")) != GND:
@@ -194,6 +206,68 @@ class _Circuit:
                 return  # REFSEL high would turn this supposed load into a second source.
         self.action("remove_flag", ref, ["1"], f"{sources[0]}.6 → {ref}.3；{ref}.1 OUTA 回接 .2，已有真实驱动")
 
+    def switch_variants(self, check_existing=False):
+        def link(ref, pin):
+            return self.nets.get((ref, pin))
+        def peers(group, code, pin=None):
+            return [r for r,p in self.groups[group]
+                    if self.codes.get(r)==code and (pin is None or p==pin)]
+        def passives(group, code):
+            result=[]
+            for ref in sorted(set(peers(group,code))):
+                hits={p for r,p in self.groups[group] if r==ref}
+                if hits=={"1"} or hits=={"2"}:
+                    result.append((ref,"2" if hits=={"1"} else "1"))
+            return result
+        def typed_power_in(ref,pin):
+            ts=[p["type"] for p in symbol_pins(self.parts[ref]) if p["number"]==pin]
+            return ts==["power_in"]
+
+        positive_sources=set()
+        for ref, code in self.codes.items():
+            if code!=LEGACY_BUCK:
+                continue
+            vin,sw=(link(ref,p) for p in ("2","10"))
+            if not vin or not sw or len({vin,sw,GND})!=3 or link(ref,"9")!=GND or link(ref,"11")!=GND:
+                continue
+            coil, rect=passives(sw,BUCK_COIL),peers(sw,RECTIFIER,"1")
+            mos=peers(vin,INPUT_PMOS,"2")
+            if not (len(coil)==len(rect)==len(mos)==1 and link(rect[0],"2")==GND):
+                continue
+            out,drain=link(*coil[0]),link(mos[0],"3")
+            fuse=passives(drain,INPUT_FUSE) if drain else []
+            if len(fuse)!=1 or drain is None or (raw := link(*fuse[0])) is None:
+                continue
+            header=peers(raw,INPUT_HEADER,"1")
+            if (not out or len({vin,sw,GND,out,drain,raw})!=6 or len(header)!=1 or link(header[0],"2")!=GND
+                    or not all(self.owner.get(r)==self.owner[ref]
+                               for r in (coil[0][0],rect[0],mos[0],fuse[0][0],header[0]))):
+                continue
+            positive_sources.add(out)
+            if not self.flags[vin]:
+                self.action("filtered_supply",ref,["2"],f"{header[0]}.1 → {fuse[0][0]} → {mos[0]} D/S → {ref}.2 VIN")
+            if check_existing or typed_power_in(ref,"10"):
+                self.action("switch_output",ref,["10"],f"{ref}.10 PH → {coil[0][0]}；{rect[0]} K→PH、A→GND")
+        for ref, code in self.codes.items():
+            if code!=INVERTER:
+                continue
+            power,vin,sw,out=(link(ref,p) for p in ("5","3","6","8"))
+            if (power not in positive_sources or None in (vin,sw,out)
+                    or len({power,vin,sw,out,GND})!=5 or any(link(ref,p)!=GND for p in ("2","7","11"))
+                    or link(ref,"4")!=vin):
+                continue
+            coil,rect=passives(sw,INV_COIL),peers(sw,RECTIFIER,"1")
+            resistor=passives(vin,FILTER_R)
+            if not (len(coil)==len(rect)==len(resistor)==1 and link(rect[0],"2")==out
+                    and link(*coil[0])==GND and link(*resistor[0])==power
+                    and all(self.owner.get(r)==self.owner[ref] for r in (coil[0][0],rect[0],resistor[0][0]))
+                    and any(self.capacitor(r,p) for r,p in self.groups[vin])):
+                continue
+            if not self.flags[vin]:
+                self.action("filtered_supply",ref,["3"],f"完整降压输出 → {resistor[0][0]} 10Ω → {ref}.3 VIN；{ref}.5 IN另供电")
+            if check_existing or typed_power_in(ref,"6"):
+                self.action("switch_output",ref,["6"],f"{ref}.6 SW → {coil[0][0]} 到地；{rect[0]} K→SW、A→OUT")
+
     def proposals(self):
         mcus = [r for r, p in self.parts.items() if p.code == MCU]
         verified = len(mcus) == 1 and self.codes.get(mcus[0]) == MCU
@@ -207,6 +281,7 @@ class _Circuit:
                 self.filtered(ref, ["2"], False)
             if code == AMP:
                 self.follower(ref)
+        self.switch_variants()
         return self.actions
 
 
@@ -224,6 +299,76 @@ def _fingerprints(issues):
                           sort_keys=True)
     return Counter((path, h["severity"], h["type"], h.get("description"), tuple(sorted(map(identity, h["items"]))))
                    for path, h in issues)
+
+
+def _verified_flag_warning_transitions(state, graph, approved, before, after):
+    """Permit one diagnostic re-pairing at a proven flag; retain both warning records."""
+    remaining_old, remaining_new = list(before), list(after)
+    observed = []
+
+    def pin(item):
+        m = re.match(r"^Symbol ([^ ]+) .+? ([0-9]+) \[", item.get("description", ""))
+        return (m[1],m[2]) if m else None
+
+    def present(issues):
+        return Counter(_fingerprints(issues))
+
+    original_fingerprints, new_fingerprints = present(before), present(after)
+    old_deltas = original_fingerprints - new_fingerprints
+    new_deltas = new_fingerprints - original_fingerprints
+    for change in approved:
+        if change["action"] != "filtered_supply":
+            continue
+        file = change["file"]
+        sheet = state["snapshot"].files[Path(file)]
+        paths = {p.instance_path for p in state["snapshot"].pages if p.file.as_posix() == file}
+        if len(paths) != 1:
+            continue
+        path = next(iter(paths))
+        group = graph.nets.get((change["ref"],change["pins"][0]))
+        if not group:
+            continue
+        members = graph.groups[group]
+        flag_uuid = sexp.uid(state["schematic_project"].name, sheet.root_id, change["network"], "power-flag")
+        flag = f"#FLG{int(flag_uuid[:8], 16):010d}"
+
+        def warning(row, diff):
+            scope,hit=row
+            return (scope.rstrip("/")==path and hit["type"]=="pin_to_pin" and hit["severity"]=="warning"
+                    and len(hit["items"])==2 and bool(_fingerprints([row]) & diff))
+
+        replacement = []
+        for row in remaining_new:
+            if not warning(row,new_deltas):
+                continue
+            pa = [(pin(item),item) for item in row[1]["items"]]
+            marker = [item for endpoint,item in pa if endpoint == (flag,"1")
+                      and "[Power output, Line]" in item.get("description","")]
+            retained = [(endpoint,item) for endpoint,item in pa if endpoint in members
+                        and ", Unspecified," in item.get("description","")]
+            if len(marker)==len(retained)==1 and retained[0][1].get("uuid"):
+                replacement.append((row,*retained[0]))
+
+        if len(replacement)!=1:
+            continue
+        row, physical, kept=replacement[0]
+        matches=[]
+        for prev in remaining_old:
+            if not warning(prev,old_deltas):
+                continue
+            items=prev[1]["items"]
+            if sum(i==kept for i in items)!=1:
+                continue
+            other=next(i for i in items if i!=kept)
+            if pin(other) in members - {physical} and ", Passive," in other.get("description",""):
+                matches.append(prev)
+        if len(matches)!=1:
+            continue
+        remaining_old.remove(matches[0])
+        remaining_new.remove(row)
+        observed.append({"file":file,"network":change["network"],"verified_flag":flag,
+                         "before":matches[0][1],"after":row[1]})
+    return remaining_old, remaining_new, observed
 
 
 def _match(state, actions, issues):
@@ -262,8 +407,8 @@ def _set_roles(symbol, pins, role):
 
 
 def _review_symbol(state, materials, stage, actions, audit, report):
-    part = materials.parts[MCU]
-    pins = [a["pins"][0] for a in actions if a["action"] == "vcap_output"]
+    part = materials.parts[actions[0]["code"]]
+    pins = [a["pins"][0] for a in actions]
     raw = part.symbol_path
     _require(raw.resolve().is_relative_to(state["inputs"].output.resolve()) and not raw.is_symlink(),
              "只能修订工程内的符号副本")
@@ -275,12 +420,15 @@ def _review_symbol(state, materials, stage, actions, audit, report):
     target = stage / file
     target.parent.mkdir(parents=True, exist_ok=True)
     sexp.write(target, lib)
-    audit["symbol"] = dict(original=raw.relative_to(state["inputs"].output).as_posix(),
+    info = dict(original=raw.relative_to(state["inputs"].output).as_posix(),
                            original_sha256=sha256(raw.read_bytes()).hexdigest(), reviewed=file.as_posix(),
                            reviewed_sha256=sha256(target.read_bytes()).hexdigest(),
                            previous_revision=part.revision_report, pins=pins, before="power_in", after="power_out")
-    materials.parts[MCU] = replace(part, symbol_path=target, symbol=symbol, revision_report=report)
-    materials.register(materials.parts[MCU])
+    audit.setdefault("symbols", {})[part.code] = info
+    if part.code == MCU:
+        audit["symbol"] = info  # historical report reader
+    materials.parts[part.code] = replace(part, symbol_path=target, symbol=symbol, revision_report=report)
+    materials.register(materials.parts[part.code])
     return file
 
 
@@ -288,7 +436,7 @@ def _physical(page, materials, changes, project):
     tree = sexp.parse(page.source)
     defs = sexp.child(tree, "lib_symbols")
     authorized = {sexp.uid(project, page.root_id, a["network"], "power-flag")
-                  for a in changes if a["action"] != "vcap_output"}
+                  for a in changes if a["action"] not in SYMBOL_OUTPUTS}
     for item in sexp.children(tree, "symbol"):
         if (sexp.child(item, "lib_id")[1] == "power:PWR_FLAG" and
                 str(sexp.child(item, "uuid")[1]) in authorized):
@@ -296,8 +444,11 @@ def _physical(page, materials, changes, project):
     for symbol in sexp.children(defs, "symbol"):
         if symbol[1] == "power:PWR_FLAG":
             defs.remove(symbol)
-        elif MCU in materials.parts and symbol[1] == materials.parts[MCU].symbol_id:
-            _set_roles(symbol, [a["pins"][0] for a in changes if a["action"] == "vcap_output"], "power_in")
+        else:
+            pins=[a["pins"][0] for a in changes if a["action"] in SYMBOL_OUTPUTS
+                  and symbol[1]==materials.parts[a["code"]].symbol_id]
+            if pins:
+                _set_roles(symbol,pins,"power_in")
     return tree
 
 
@@ -381,6 +532,9 @@ def _stage(state, stage, plan, actions):
     approved, remaining = _match(state, actions, _issues(original, stage.output / baseline.report))
     if not approved:
         return {}
+    code_by_ref = {p["ref"]:p["part"] for page in review_block_drawings(output,plan,state["block_records"],original).values()
+                   for p in page["placements"]}
+    approved=[{**a,"code":code_by_ref[a["ref"]]} if a["action"] in SYMBOL_OUTPUTS else a for a in approved]
     audit = dict(sources=SOURCES, changes=approved, baseline=baseline.summary(), sheets={},
                  baseline_xml=_validate(state, tool, path, "before"),
                  note="仅证实引脚角色和直流路径；不等同于负载、稳压环路或去耦达标。"
@@ -392,8 +546,12 @@ def _stage(state, stage, plan, actions):
     materials.library = copy(state["library"])
     materials.library.symbol_paths = dict(materials.library.symbol_paths)
     materials.library.footprint_paths = dict(materials.library.footprint_paths)
-    if any(a["action"] == "vcap_output" for a in approved):
-        files.append(_review_symbol(state, materials, stage.output, approved, audit, report))
+    groups = defaultdict(list)
+    for a in approved:
+        if a["action"] in SYMBOL_OUTPUTS:
+            groups[a["code"]].append(a)
+    for items in groups.values():
+        files.append(_review_symbol(state, materials, stage.output, items, audit, report))
     snapshot = original
     for block in plan.blocks:
         old = records[block.id]
@@ -424,10 +582,13 @@ def _stage(state, stage, plan, actions):
         after = sha256(snapshot.files[file].source.encode()).hexdigest()
         row = records[block.id] = {**old, "sheet_digests": {file.as_posix(): after}, "erc_reconciliation": report,
                                    "drawing_digest": drawing_digest(candidate)}
+        switches=[a for a in changes if a["action"]=="switch_output"]
+        if switches:
+            row["erc_switch_roles"]=switches
         if flags != drawing.power_flags:
             row["erc_response"] = old.get("drawing_response") or old["drawing_attempt"]
             row["erc_receipt_tag"] = Path(report).stem.removeprefix("erc-reconciliation-")
-            row["erc_markers"] = [a for a in changes if a["action"] != "vcap_output"]
+            row["erc_markers"] = [a for a in changes if a["action"] not in SYMBOL_OUTPUTS]
             receipt = drawing_report(stage.output, block, row)
             receipt.parent.mkdir(parents=True, exist_ok=True)
             reply = BlockReply(summary="仅按实际供电路径修订 ERC 标记；器件和所有网络不变", missing_materials=[],
@@ -446,17 +607,22 @@ def _stage(state, stage, plan, actions):
     # Retain the *original* receipts as the independent authority for every physical pin.
     audit["reviewed_xml"] = _validate({**state, "snapshot": snapshot, "materials": materials}, tool, path, "reviewed")
     after = tool.check("erc", path)
-    _require(_fingerprints(_issues(snapshot, stage.output / after.report)) == _fingerprints(remaining),
+    after_rows = _issues(snapshot,stage.output / after.report)
+    graph = _Circuit(review_block_drawings(output, plan, state["block_records"], original), state["materials"])
+    expected_unchanged, actual_unchanged, transitions = _verified_flag_warning_transitions(
+        state, graph, approved, remaining, after_rows)
+    _require(_fingerprints(actual_unchanged) == _fingerprints(expected_unchanged),
              "ERC 变化超出已核验引脚；不接受新增、转移或意外消失的问题")
+    if transitions:
+        audit["warning_repairings"] = transitions
     audit["reviewed"] = after.summary()
     (stage.output / report).write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
     files.append(Path(report))
-    if "symbol" in audit:
-        info = audit["symbol"]
+    for code,info in audit.get("symbols",{}).items():
         _require(sha256((output / info["original"]).read_bytes()).hexdigest() == info["original_sha256"],
                  "核验过程中原符号库已变化")
-        materials.parts[MCU] = replace(materials.parts[MCU], symbol_path=output / info["reviewed"])
-        materials.register(materials.parts[MCU])
+        materials.parts[code] = replace(materials.parts[code], symbol_path=output / info["reviewed"])
+        materials.register(materials.parts[code])
     _publish(state, stage.output, materials, records, snapshot, files)
     if state["inputs"].review_progress:
         state["inputs"].review_progress(f"核验供电链路与引脚角色，修正 {len(approved)} 项 ERC 元数据，不改接线。{audit['note']}")
@@ -467,7 +633,7 @@ def _stage(state, stage, plan, actions):
 def reconcile(state):
     inputs, records = state["inputs"], state.get("block_records", {})
     if (not records or state.get("block_queue") or not state.get("block_plan") or inputs.schematic is not None
-            or inputs.layout_only or not ({BEAD, VCAP, AMP} & state["materials"].parts.keys())):
+            or inputs.layout_only or not ({BEAD, *VCAP_CAPS, AMP, LEGACY_BUCK, INVERTER} & state["materials"].parts.keys())):
         return {}
     plan = BlockPlan.model_validate(state["block_plan"])
     pages = review_block_drawings(inputs.output, plan, records, state["snapshot"])
@@ -479,6 +645,13 @@ def reconcile(state):
     # Check the continued authority of prior annotations. A later redesign
     # must not inherit an old PWR_FLAG if its physical source disappeared.
     for record in records.values():
+        if switches := record.get("erc_switch_roles"):
+            check = _Circuit(pages, state["materials"])
+            check.switch_variants(check_existing=True)
+            for old in switches:
+                _require(any(all(old[k]==a[k] for k in ("action","ref","file","pins","network"))
+                             for a in check.actions),
+                         "原开关脚输出标注缺少继续使用的实际功率回路证据")
         if not record.get("erc_markers") or record.get("erc_response") != record.get("drawing_response"):
             continue
         check = _Circuit(pages, state["materials"])
