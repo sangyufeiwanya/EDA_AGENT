@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reviewed_led_repair
+from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reference_power_revision, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -96,6 +96,7 @@ class State(TypedDict, total=False):
     edit_attempt: int
     review_attempt: int
     pending_address_revision: dict | None
+    pending_power_topology_revision: dict | None
     review_retries: int
     review_retry: bool
     schematic_design: dict
@@ -1522,6 +1523,23 @@ def _template_repairs(state: State, stage: str) -> dict:
 
 
 def review_schematic(state: State) -> dict:
+    if proposal := state.get("pending_power_topology_revision"):
+        try:
+            snapshot, records, report = reference_power_revision.complete(state, proposal)
+        except (DesignError, OSError, ValueError, KeyError) as error:
+            return {"pending_power_topology_revision": None, "status": "needs_human_review",
+                    "failed_stage": "review_schematic", "reason": f"功率回路修订未通过：{error}"}
+        inputs = state["inputs"]
+        progress = inputs.review_progress
+        artifacts = unverified_artifacts(state["artifacts"])
+        artifacts.pop("reference_power_topology", None)
+        reason = "已验证功率开关回路修订；输入/输出电容、反馈补偿和整图尚未复核"
+        if progress:
+            progress(reason)
+        write_block_report(inputs.output, state["block_plan"], records, None, state["schematic_design"]["materials"])
+        return {"pending_power_topology_revision": None, "status": "needs_human_review",
+                "failed_stage": "review_schematic", "reason": reason, "snapshot": snapshot, "block_records": records,
+                "artifacts": {**artifacts, "reference_power_revision": report}, "erc": None, "schematic_review": None}
     address_update = {}
     if proposal := state.get("pending_address_revision"):
         try:
