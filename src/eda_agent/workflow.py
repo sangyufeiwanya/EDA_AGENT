@@ -1589,11 +1589,22 @@ def verify_schematic(state: State) -> dict:
                 return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                         "failed_stage": "verify_schematic",
                         "reason": "最终 KiCad 网表未找到与连续轻载证据绑定的实际稳压器：" + "、".join(misses)}
-            if conflicts := list(load_envelope.exported_cap_conflicts(native, owners, power_scopes,
-                    state.get("schematic_design", {}).get("materials", {}), state["materials"])):
+            cap_evidence = []
+            conflicts = list(load_envelope.exported_cap_conflicts(native, owners, power_scopes,
+                    state.get("schematic_design", {}).get("materials", {}), state["materials"], cap_evidence))
+            unverified = load_envelope.blocking_cap_evidence(cap_evidence)
+            if cap_evidence or conflicts:
+                report = "reports/regulator-cap-evidence.json"
+                (inputs.output / report).write_text(json.dumps({
+                    "netlist_sha256": sha256(netlist.read_bytes()).hexdigest(),
+                    "evidence": cap_evidence, "conflicts": conflicts, "blocking_unverified": unverified,
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
+                artifacts["regulator_cap_evidence"] = report
+            if conflicts or unverified:
+                reason = "最终 KiCad 网表电容与原厂窗口不符" if conflicts else "最终 KiCad 网表电容的有效值下限尚未核实"
                 return {**result, "status": "failed" if inputs.autonomy == 3 else "needs_human_review",
                         "failed_stage": "verify_schematic",
-                        "reason": "最终 KiCad 网表输出电容与原厂窗口不符：" + "；".join(conflicts)}
+                        "reason": reason + "：" + "；".join(conflicts or unverified)}
     verified_led = {code: proof for row in state.get("block_records", {}).values()
                     for code, proof in row.get("verified_led_pad_sources", {}).items()}
     if indicator_polarity.requested(inputs.task) and not inputs.layout_only and "block_plan" in state:
