@@ -690,7 +690,8 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
         root.append(node("sheet", node("at", x, y), node("size", 55, 11),
                          node("stroke", node("width", 0), node("type", token("default"))),
                          node("fill", node("color", 0, 0, 0, 0)), node("uuid", sheet_id),
-                         node("property", "Sheetname", title, node("at", x, y - 2, 0), effects),
+                         node("property", "Sheetname", portable_plot_sheet_name(title, file),
+                              node("at", x, y - 2, 0), effects),
                          node("property", "Sheetfile", file.as_posix(), node("at", x, y + 13, 0), effects),
                          node("instances", node("project", project.name, node("path", f"/{uid}", node("page", str(number)))))))
     updates[project.primary] = parse_schematic(sexp.dumps(root))
@@ -700,6 +701,17 @@ def commit_block(project: SchematicProject, snapshot: SchematicSnapshot, plan: B
     for file, page in updates.items():
         project.write_schematic(file, page)
     return result, references
+
+
+def portable_plot_sheet_name(title: str, file: Path) -> str:
+    """KiCad uses the hierarchical sheet name as part of native plot filenames."""
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title)
+    clean = " ".join(clean.split()).rstrip(". ")
+    # A stable per-sheet suffix prevents two different unsafe names
+    # from becoming the same filename after normalizing punctuation.
+    if clean != title:
+        return f"{clean or 'Sheet'} ({file.stem})"
+    return title
 
 
 def write_block_report(output: Path, plan: dict, records: dict, current: str | None, materials: dict) -> None:

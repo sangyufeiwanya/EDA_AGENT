@@ -21,6 +21,18 @@ from eda_agent.spec import DesignError
 
 
 class BlockDeliveryTests(unittest.TestCase):
+    def test_generated_sheet_names_are_safe_for_native_plot_filenames(self):
+        from eda_agent.schematic_blocks import portable_plot_sheet_name
+
+        self.assertEqual(portable_plot_sheet_name("电源转换 3.3V", Path("power-01.kicad_sch")),
+                         "电源转换 3.3V")
+        a = portable_plot_sheet_name("Power: 5V / 3.3V", Path("power-01.kicad_sch"))
+        b = portable_plot_sheet_name("Power? 5V | 3.3V", Path("power-02.kicad_sch"))
+        self.assertEqual(a, "Power 5V 3.3V (power-01)")
+        self.assertEqual(b, "Power 5V 3.3V (power-02)")
+        self.assertEqual(portable_plot_sheet_name('<:"/\\|?*>.', Path("fixture.kicad_sch")),
+                         "Sheet (fixture)")
+
     def test_decorated_literal_is_still_a_required_physical_port(self):
         plan = BlockPlan.model_validate({"interface": "fixture", "decisions": [], "blocks": [
             dict(id=bid, title=bid, scope="fixture", shared=nets, copies=copies,
