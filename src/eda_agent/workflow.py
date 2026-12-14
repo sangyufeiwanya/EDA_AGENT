@@ -30,7 +30,7 @@ from .schematic_blocks import (BLOCK_LIMIT, BLOCK_REPORT, Block, BlockInterfaceM
                                draw_block, drawing_digest, drawing_report, plan_blocks,
                                review_block_drawings, revise_interface, shared_sheet_owners, source_block, write_block_report)
 from .schematic_clearance import recover_clearance, replay_clearance_reply, verify_candidate_pages
-from . import bus_straps, frozen_geometry, i2c_address_revision, reviewed_led_repair
+from . import bus_straps, frozen_geometry, i2c_address_revision, reference_power, reviewed_led_repair
 from .schematic_drawing import StubConflict, normalize_pin_edges
 from .schematic_preview import render_and_inspect
 from .schematic_project import SchematicProject, SchematicSnapshot, stage_schematic_project
@@ -1591,6 +1591,26 @@ def _verified_board_review_routes(state, design):
     return {sources[0]: {"support_circuits": "pulse_coordination"}} if len(sources) == 1 else {}
 
 
+def check_reference_power(state: State, netlist: Path, artifacts: dict, stage: str) -> dict:
+    """Re-prove physical switching loops at release as well as before AI review."""
+    inputs, project = state["inputs"], state["schematic_project"]
+    topology = reference_power.inspect(load_netlist_xml(netlist), state["materials"],
+                 decoupling.component_owners(state["snapshot"], project.name))
+    witness = {"netlist_sha256": sha256(netlist.read_bytes()).hexdigest(), "branches": topology}
+    (inputs.output / reference_power.REPORT).write_text(
+        json.dumps(witness, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    artifacts["reference_power_topology"] = reference_power.REPORT
+    blockers = [f"{r['ref']} · {i['reason']}" for r in topology for i in r["issues"]]
+    if not blockers:
+        return {}
+    reason = "原生网表未通过原厂电源参考拓扑核查：" + "；".join(blockers)
+    if inputs.review_progress:
+        inputs.review_progress(reason)
+    return {"status": "needs_human_review", "failed_stage": stage, "reason": reason,
+            "artifacts": {k: v for k, v in artifacts.items() if k != "schematic_review"},
+            "schematic_review": None}
+
+
 def _review_current_schematic(state: State) -> dict:
     inputs, artifacts = state["inputs"], {**state["artifacts"], "schematic_review": REVIEW_REPORT}
     previous = state.get("schematic_design", {})
@@ -1614,10 +1634,14 @@ def _review_current_schematic(state: State) -> dict:
     has_supply_profile = bool(plan) and any(contract.footprint_pattern and code in state["materials"].parts
                              for code, contract in pin_contracts.CONTRACTS.items())
     bus_known = bool(plan and bus_straps.applicable(state["materials"]))
-    if plan and (bus_known or led_proofs or has_ldo_proof or has_supply_profile or spi_clock.applicable(state["materials"])
+    reference_power_known = bool(plan and reference_power.applicable(state["materials"]))
+    if plan and (bus_known or led_proofs or has_ldo_proof or has_supply_profile or reference_power_known
+                 or spi_clock.applicable(state["materials"])
                  or device_witness.applicable(state["materials"])):
         project = state["schematic_project"]
         netlist = state["kicad"].export_netlist(project.output / project.primary, name=f"review-physical-{attempt:02d}")
+        if reference_power_known and (failure := check_reference_power(state, netlist, artifacts, "review_schematic")):
+            return failure
         if bus_known:
             checked = bus_straps.inspect(load_netlist_xml(netlist), state["materials"],
                                            decoupling.component_owners(state["snapshot"], project.name))
@@ -1806,6 +1830,9 @@ def verify_schematic(state: State) -> dict:
         return {**result, **schematic_feedback(state, reason, [reason, *erc.blocking_details[:15]],
                                                 stage="verify_schematic")}
     netlist = kicad.export_netlist(path)
+    if "block_plan" in state and not inputs.layout_only and reference_power.applicable(state["materials"]):
+        if failure := check_reference_power(state, netlist, artifacts, "verify_schematic"):
+            return {**result, **failure}
     if "block_plan" in state and not inputs.layout_only:
         records = state["block_records"]
         power_scopes = {file: records[block.id].get("ldo_operating_evidence", {})
